@@ -25,6 +25,7 @@ DEPENDABOT = ROOT / ".github/dependabot.yml"
 PUBLISH_SCRIPT = ROOT / "scripts/publish-preview-release.sh"
 KIND_INTEGRATION = ROOT / "scripts/test-kind-integration.sh"
 EXISTING_KIND_INTEGRATION = ROOT / "scripts/test-existing-kind-integration.sh"
+AZURE_INGRESS_INTEGRATION = ROOT / "scripts/test-azure-ingress-integration.sh"
 VERSION_SCRIPT = ROOT / "scripts/publish-version-release.sh"
 TOOLCHAIN = ROOT / "cli/rust-toolchain.toml"
 CLI_JUSTFILE = ROOT / "cli/Justfile"
@@ -765,6 +766,197 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         remove_registry = cleanup.index('docker rm -f "$registry"')
         self.assertLess(disconnect, uninstall)
         self.assertLess(uninstall, remove_registry)
+
+    def test_azure_ingress_cleanup_is_conditional_complete_and_recoverable(self):
+        script = AZURE_INGRESS_INTEGRATION.read_text(encoding="utf-8")
+        cleanup = script.split("cleanup() {", 1)[1].split(
+            "\n}\ntrap cleanup EXIT", 1
+        )[0]
+        self.assertIn('--if-match "$etag"', cleanup)
+        self.assertIn("az group wait --deleted", cleanup)
+        self.assertIn("cleanup_succeeded=true", cleanup)
+        self.assertIn('if [[ $cleanup_succeeded == true ]]', cleanup)
+        self.assertIn('retained Azure ingress test workspace: $project', cleanup)
+        self.assertNotIn("|| matching=[]", cleanup)
+        self.assertIn('export KUBECONFIG="$project/kubeconfig"', script)
+        self.assertNotIn(': > "$KUBECONFIG"', script)
+        verification = script.split(
+            'phase "uninstalling and checking owned cleanup"', 1
+        )[1]
+        self.assertIn("az network dns record-set a list", verification)
+        self.assertIn('az group exists', verification)
+        self.assertIn(
+            '"$repo_root/build/ly" delete --context "$context" "$project/services/app"',
+            verification,
+        )
+        self.assertIn('"certificates.cert-manager.io/$certificate_name"', verification)
+        self.assertIn("clusterissuers.cert-manager.io/letsencrypt-prod", verification)
+        self.assertIn("--ignore-not-found -o name", verification)
+        self.assertNotIn('az resource show --ids "$zone_id/A/$record"', verification)
+
+    def test_azure_ingress_cleanup_retains_recovery_state_on_failures(self):
+        source = AZURE_INGRESS_INTEGRATION.read_text(encoding="utf-8")
+        cleanup = "cleanup() {" + source.split("cleanup() {", 1)[1].split(
+            "\n}\ntrap cleanup EXIT", 1
+        )[0] + "\n}"
+        harness = f"""set -euo pipefail
+{cleanup}
+az() {{
+  printf '%s\\n' "$*" >> "$CALLS"
+  if [[ $1 == network && $2 == dns && $3 == record-set && $4 == a && $5 == list ]]; then
+    printf '[]\\n'
+  elif [[ $1 == group && $2 == exists ]]; then
+    if [[ $* == *"--name cluster-group"* ]]; then
+      printf '%s\\n' "$CLUSTER_GROUP_EXISTS"
+    else
+      printf 'true\\n'
+    fi
+  elif [[ $1 == group && $2 == show ]]; then
+    printf '{{"tags":{{"lampyr-installation-id":"%s"}}}}\\n' "$GROUP_OWNER"
+  fi
+}}
+repo_root=$ROOT
+project=$PROJECT
+LAMPYR_HOME=$PROJECT/data
+cluster=cluster
+resource_group=cluster-group
+subscription_id=11111111-1111-1111-1111-111111111111
+zone_subscription=$subscription_id
+zone_group=dns
+zone_name=example.com
+zone_id=/subscriptions/$subscription_id/resourceGroups/dns/providers/Microsoft.Network/dnsZones/$zone_name
+ingress_inventory=
+uninstalled=false
+install_attempted=true
+cleanup
+"""
+        for name, installation, group_owner, cluster_group_exists, \
+                expected_failure, diagnostic in (
+            (
+                "corrupt state",
+                "{",
+                "a" * 32,
+                "true",
+                True,
+                "installation state",
+            ),
+            (
+                "unowned ingress group",
+                json.dumps({"id": "a" * 32}),
+                "customer",
+                "true",
+                True,
+                "not owned",
+            ),
+            (
+                "absent core group",
+                json.dumps({"id": "a" * 32}),
+                "a" * 32,
+                "false",
+                False,
+                "",
+            ),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                project = work / "project"
+                installation_record = (
+                    project / "data/installations/azure/cluster/host/installation.json"
+                )
+                installation_record.parent.mkdir(parents=True)
+                installation_record.write_text(installation)
+                calls = work / "calls"
+                result = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-c", harness],
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "ROOT": str(ROOT),
+                        "PROJECT": str(project),
+                        "CALLS": str(calls),
+                        "GROUP_OWNER": group_owner,
+                        "CLUSTER_GROUP_EXISTS": cluster_group_exists,
+                    },
+                )
+                if expected_failure:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(project.exists())
+                    self.assertIn("retained Azure ingress test workspace", result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(project.exists())
+                if name == "corrupt state":
+                    self.assertIn("resource group matching cluster-ingress-*", result.stderr)
+                    self.assertIn("installation id unavailable", result.stderr)
+                commands = calls.read_text() if calls.exists() else ""
+                if name != "corrupt state":
+                    self.assertIn("--name cluster-group", commands)
+                if name == "unowned ingress group":
+                    self.assertFalse(any(
+                        line.startswith("group delete")
+                        and (
+                            "cluster-ingress-" in line
+                            or "--name cluster-group" in line
+                        )
+                        for line in commands.splitlines()
+                    ))
+
+    def test_azure_ingress_waits_for_exact_replacement_certificates(self):
+        script = AZURE_INGRESS_INTEGRATION.read_text(encoding="utf-8")
+        self.assertIn('"$repo_root/build/ly" build "$project/services/app"', script)
+        self.assertIn("LAMPYR_E2E_NODE_VM_SIZE", script)
+        self.assertIn("nodeVmSize:$node_vm_size", script)
+        self.assertIn('"$repo_root/build/ly" push', script)
+        self.assertIn('"$repo_root/build/ly" deploy', script)
+        self.assertLess(
+            script.index("vendor_id"),
+            script.index('phase "installing production ingress"'),
+        )
+        self.assertIn('lampyr.workspace.yaml', script)
+        self.assertNotIn("must be pinned by sha256 digest", script)
+        self.assertNotIn("apiVersion: serving.knative.dev/v1", script)
+        self.assertIn("timeout 15s openssl s_client", script)
+        self.assertIn("trusted_https()", script)
+        self.assertGreaterEqual(script.count('trusted_https "$'), 3)
+        self.assertIn("--retry-all-errors", script)
+        reconciliation = script.split(
+            'phase "forcing certificate reconciliation"', 1
+        )[1].split(
+            'phase "changing the Knative domain', 1
+        )[0]
+        self.assertIn("endpoint_serial()", script)
+        self.assertIn('served_serial=$(endpoint_serial', reconciliation)
+        self.assertIn('[[ ${served_serial:-} == "$serial" ]]', reconciliation)
+        domain_change = script.split(
+            'phase "changing the Knative domain', 1
+        )[1].split(
+            'phase "uninstalling and checking owned cleanup"', 1
+        )[0]
+        self.assertIn('ready_certificate "$changed_hostname"', domain_change)
+        self.assertIn("--approve-provider-manifests &", domain_change)
+        self.assertIn("secret_preserved=true", domain_change)
+        self.assertIn('[[ $secret_preserved == true ]]', domain_change)
+        self.assertIn('-checkhost "$changed_hostname"', domain_change)
+        self.assertIn("contains a wildcard SAN", domain_change)
+        self.assertIn("az network dns record-set a list", domain_change)
+        self.assertNotIn('az resource show --ids "$zone_id/A/$old_record"', domain_change)
+        cleanup = script.split(
+            'phase "uninstalling and checking owned cleanup"', 1
+        )[1]
+        self.assertIn("--ignore-not-found --output name", cleanup)
+        self.assertIn('"$secret_name" "$changed_secret"', cleanup)
+        self.assertIn("Service TLS Secret remains", cleanup)
+
+    def test_azure_ingress_docs_cover_managed_cert_manager_and_self_signed_dns(self):
+        guide = (ROOT / "docs/cluster-aks.md").read_text(encoding="utf-8")
+        self.assertIn("HTTP-01", guide)
+        self.assertIn("--resolve", guide)
+        self.assertIn("--cacert", guide)
+        self.assertIn("exact Service certificate", guide)
+        self.assertIn("not wildcard names", guide)
+        self.assertNotIn("--insecure", guide)
 
     def test_archive_attestations_and_verification(self):
         subjects = {
