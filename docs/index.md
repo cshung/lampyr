@@ -50,6 +50,7 @@ reference](cli/event.md) for the commands.
 | Check host requirements | [Local requirements](requirements.md) |
 | Build the CLI | [Contributing](contributing.md#build-from-source) |
 | Create a cluster | [Kind](cluster-kind.md), [k3d](cluster-k3d.md), [AKS](cluster-aks.md) |
+| Configure HTTPS certificates | [Ingress TLS](ingress-tls.md) |
 | Deploy your first service | [Walkthrough](walkthrough.md) |
 | Compare supported templates | [Runtime examples](examples.md) |
 | Develop locally | [`ly scaffold`](cli/scaffold.md), [`ly dev`](cli/dev.md) |

@@ -12,6 +12,7 @@ const expectedFiles = [
 	'cluster-kind/index.html',
 	'cluster-k3d/index.html',
 	'cluster-aks/index.html',
+	'ingress-tls/index.html',
 	'designs/product-design/index.html',
 	'designs/project-plan/index.html',
 	'lampyr-service/index.html',

@@ -180,16 +180,10 @@ kubeconfig. `kubectl` then asks `ly` for short-lived Entra tokens; host
 On Unix hosts, Lampyr protects both the installation directory and its Azure
 CLI cache with owner-only (`0700`) permissions before every use.
 
-Azure ingress uses a self-signed issuer unless `ingress.tls.mode` is `acme` or
-`issuer`. ACME requires a user-owned public Azure DNS zone. Lampyr
-uses HTTP-01 through Kourier, so cert-manager receives no Azure DNS
-credentials. `issuer` accepts an `issuerRef` for an existing cert-manager
-`ClusterIssuer`. Add `azureDnsZoneResourceId` when Lampyr should also manage
-the stable public IP and wildcard records. Knative creates one exact-host
-cert-manager `Certificate` and Secret for each Service. The wildcard DNS
-records route Service names; certificates do not contain wildcard names.
-Namespaced `Issuer` resources are not supported by this Knative certificate
-controller.
+Ingress TLS defaults to self-signed certificates. ACME uses HTTP-01 through
+Kourier, and `issuer` references an existing cert-manager `ClusterIssuer`.
+See [Ingress TLS](../ingress-tls.md) for the shared behavior and the
+[AKS walkthrough](../cluster-aks.md#choose-ingress-tls) for Azure DNS setup.
 
 ## fiberd-k8s-controller
 

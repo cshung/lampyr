@@ -104,14 +104,21 @@ the `lampyr.local/...` cache tag printed by `ly build` as the destination.
 Kind publishes ingress on dynamically assigned `127.0.0.1` ports by default,
 so it does not collide with existing local clusters or web servers. Use the URL
 printed by `ly deploy`; it works from this machine and not from the network.
-Its certificate is self-signed:
+
+Kind defaults to the `localhost` domain and Lampyr's self-signed
+`ClusterIssuer`. Each public Service gets an exact certificate, such as
+`app.default.localhost`. For a local smoke test:
 
 ```bash
 curl -k https://app.default.localhost:PRINTED_PORT/test
 ```
 
+`-k` accepts the local self-signed certificate. It is not needed when using a
+trusted issuer.
+
 To request fixed ports, set `httpPort` and `httpsPort` in provider
 configuration; see [`ly cluster`](cli/cluster.md).
+See [Ingress TLS](ingress-tls.md) for the certificate flow and other TLS modes.
 
 To add Knative Eventing and an InMemoryChannel-backed
 Broker, install explicitly with:

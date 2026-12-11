@@ -73,6 +73,7 @@ export default defineConfig({
 				{
 					label: 'Create a cluster',
 					items: [
+						{ label: 'Ingress TLS', slug: 'ingress-tls' },
 						{ label: 'Local Kind cluster', slug: 'cluster-kind' },
 						{ label: 'Local k3d cluster', slug: 'cluster-k3d' },
 						{ label: 'Azure AKS cluster', slug: 'cluster-aks' },

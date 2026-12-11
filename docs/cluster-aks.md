@@ -105,12 +105,12 @@ Pods run by default. From a checkout, which has none, add the
 `just preview-mirror-images destination=REGISTRY/lampyr` writes to
 `build/preview-azure.yaml`; see [Preview images](contributing.md#preview-images).
 
-The configuration above keeps the default self-signed issuer and does not
-require a domain. Knative requests an exact certificate for each Service when
-you deploy it. To use trusted ACME ingress, set a domain in an existing
-public Azure DNS zone and add these settings. ACME requires the Lampyr-managed
-or an existing cert-manager installation. It validates each exact Service
-hostname through HTTP-01 on Kourier.
+## Choose ingress TLS
+
+The configuration above uses self-signed certificates. It needs no DNS setup
+and is suitable for testing.
+
+For publicly trusted HTTPS, use a domain in an existing public Azure DNS zone:
 
 ```yaml
 domain: services.example.com
@@ -119,19 +119,21 @@ ingress:
   tls:
     mode: acme
     email: platform@example.com
-    issuer: letsencrypt-prod
 ```
 
-Lampyr creates a static public IP and wildcard A records in the configured
-zone. The wildcard records route future Service hostnames to Kourier, where
-cert-manager completes HTTP-01 validation. TLS certificates contain exact
-Service hostnames, not wildcard names. Lampyr does not create, change, or
-delete the zone, and cert-manager receives no Azure DNS credentials.
+Lampyr creates a stable public IP and wildcard A records beneath `domain`.
+The records route Service hostnames to Kourier. cert-manager validates each
+hostname through HTTP-01 and issues an exact certificate for that Service.
+Certificates contain exact Service hostnames, not wildcard names.
+Lampyr does not modify or delete the DNS zone, and cert-manager receives no
+Azure DNS credentials.
 
-To use an existing cert-manager `ClusterIssuer`, replace the `tls` block:
+To use an existing cert-manager `ClusterIssuer` instead:
 
 ```yaml
+domain: services.example.com
 ingress:
+  azureDnsZoneResourceId: /subscriptions/SUBSCRIPTION_ID/resourceGroups/DNS_RESOURCE_GROUP/providers/Microsoft.Network/dnszones/example.com
   tls:
     mode: issuer
     issuerRef:
@@ -140,11 +142,10 @@ ingress:
       group: cert-manager.io
 ```
 
-Add `azureDnsZoneResourceId` beside `tls` when Lampyr should also manage the
-public IP and wildcard DNS records. Knative creates each cert-manager
-`Certificate` in the Service namespace and cert-manager writes its Secret
-there. This Knative certificate controller does not support namespaced
-`Issuer` resources.
+Omit `azureDnsZoneResourceId` only when the public ingress address and DNS
+records are managed outside the Azure provider. Namespaced cert-manager
+`Issuer` resources are not supported.
+See [Ingress TLS](ingress-tls.md) for the provider-neutral certificate flow.
 
 The default installation uses resource group and cluster name `lampyr`, region
 `westus3`, one `Standard_D4s_v5` node, Ubuntu 24.04, and Kubernetes context
@@ -294,11 +295,11 @@ INGRESS_IP=$(
 printf '%s\n' "$INGRESS_IP"
 ```
 
-Test the deployed route directly against the ingress address. For the default
-self-signed issuer, read the exact Service certificate:
+For the default self-signed issuer, read the exact Service certificate and
+use it to verify the route:
 
 ```bash
-ingress_ca=$(mktemp)
+service_certificate=$(mktemp)
 certificate_secret=$(
   kubectl --context aks-lampyr -n default \
     get certificates.cert-manager.io --output json |
@@ -308,11 +309,11 @@ certificate_secret=$(
 kubectl --context aks-lampyr -n default \
   get secret "$certificate_secret" \
   --output 'go-template={{index .data "tls.crt" | base64decode}}' \
-  > "$ingress_ca"
-curl --fail --cacert "$ingress_ca" \
+  > "$service_certificate"
+curl --fail --cacert "$service_certificate" \
   --resolve "$SERVICE_HOST:443:$INGRESS_IP" \
   "https://$SERVICE_HOST/test"
-rm "$ingress_ca"
+rm "$service_certificate"
 ```
 
 The response is:
@@ -321,9 +322,8 @@ The response is:
 {"message":"hello from Hyperlight edge","path":"/test"}
 ```
 
-With ACME ingress enabled, Lampyr waits for wildcard DNS, the issuer, and
-Kourier before installation succeeds. Each Service waits for its own exact
-certificate. The URL that `ly deploy` prints uses the trusted custom domain:
+With ACME or a trusted existing issuer, use the URL printed by `ly deploy`
+without bypassing certificate verification:
 
 ```bash
 curl --fail "$SERVICE_URL/test"
@@ -352,12 +352,11 @@ ly cluster uninstall \
 
 Omit `--delete-cluster` to retain AKS. The Azure resource group and external
 registry are retained in either case; inspect them for remaining billable
-resources and remove published images when they are no longer needed. Lampyr
-uses a dedicated resource group for its ingress public IP. It
-removes that group, its recorded DNS records, and its issuer. Deleting a Service removes its generated Certificate and
-Secret when Lampyr installed cert-manager. A separately managed cert-manager
-must enable Certificate Secret owner references. Lampyr preserves the Azure
-DNS zone and user-managed issuers.
+resources and remove published images when they are no longer needed.
+
+Lampyr removes its ingress public-IP resource group, recorded DNS records,
+owned issuer, and generated Service TLS Secrets. It preserves the Azure DNS
+zone and user-managed issuers.
 
 Keep the Workspace after uninstall. The local provider installation records
 its generated infrastructure source there and needs it for reconciliation or
