@@ -792,6 +792,18 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         self.assertIn('"certificates.cert-manager.io/$certificate_name"', verification)
         self.assertIn("clusterissuers.cert-manager.io/letsencrypt-prod", verification)
         self.assertIn("--ignore-not-found -o name", verification)
+        self.assertIn("certificate_crd=$(", verification)
+        self.assertIn("cert_manager_namespace=$(", verification)
+        self.assertIn(
+            "get crd/certificates.cert-manager.io \\\n"
+            "    --ignore-not-found --output name",
+            verification,
+        )
+        self.assertIn(
+            "get namespace/cert-manager \\\n"
+            "      --ignore-not-found --output name",
+            verification,
+        )
         self.assertNotIn('az resource show --ids "$zone_id/A/$record"', verification)
 
     def test_azure_ingress_cleanup_retains_recovery_state_on_failures(self):

@@ -539,8 +539,11 @@ if [[ $(az group exists --subscription "$subscription_id" \
   exit 1
 fi
 kubectl --context "$context" get namespace kube-system >/dev/null
-if kubectl --context "$context" get \
-  crd/certificates.cert-manager.io >/dev/null 2>&1; then
+certificate_crd=$(
+  kubectl --context "$context" get crd/certificates.cert-manager.io \
+    --ignore-not-found --output name
+)
+if [[ -n $certificate_crd ]]; then
   remaining_tls_resources=$(
     kubectl --context "$context" get \
       clusterissuers.cert-manager.io/letsencrypt-prod \
@@ -550,7 +553,13 @@ if kubectl --context "$context" get \
     echo "owned ingress Issuer remains after uninstall" >&2
     exit 1
   fi
-elif kubectl --context "$context" get namespace cert-manager >/dev/null 2>&1; then
+else
+  cert_manager_namespace=$(
+    kubectl --context "$context" get namespace/cert-manager \
+      --ignore-not-found --output name
+  )
+fi
+if [[ -n ${cert_manager_namespace:-} ]]; then
   echo "cert-manager namespace remains without its Certificate CRD" >&2
   exit 1
 fi
