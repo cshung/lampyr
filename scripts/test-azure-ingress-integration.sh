@@ -57,6 +57,10 @@ export KUBECONFIG="$project/kubeconfig"
 uninstalled=false
 install_attempted=false
 ingress_inventory=
+sentinel_record="lampyr-e2e-$(printf '%s' "$suffix" | sha256sum | cut -c1-12)"
+sentinel_ip=192.0.2.123
+sentinel_created=false
+sentinel_expected=
 
 zone_name=${zone_id##*/}
 read -r zone_subscription zone_group < <(
@@ -98,6 +102,44 @@ default_record() {
 
 phase() {
   printf '\n[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+sentinel_record_state() {
+  az network dns record-set a show \
+    --subscription "$zone_subscription" \
+    --resource-group "$zone_group" \
+    --zone-name "$zone_name" \
+    --name "$sentinel_record" -o json |
+    jq -cS '{aRecords:(.aRecords // []),metadata:(.metadata // {}),ttl:.ttl}'
+}
+
+assert_sentinel_unchanged() {
+  local phase=$1 current
+  current=$(sentinel_record_state)
+  if [[ $current != "$sentinel_expected" ]]; then
+    echo "unowned DNS sentinel changed during $phase" >&2
+    exit 1
+  fi
+}
+
+remove_sentinel_record() {
+  local existing
+  existing=$(
+    az network dns record-set a list \
+      --subscription "$zone_subscription" \
+      --resource-group "$zone_group" \
+      --zone-name "$zone_name" -o json |
+      jq -r --arg name "$sentinel_record" \
+        '.[] | select(.name == $name) | .name'
+  ) || return
+  if [[ -n $existing ]]; then
+    az network dns record-set a delete \
+      --subscription "$zone_subscription" \
+      --resource-group "$zone_group" \
+      --zone-name "$zone_name" \
+      --name "$sentinel_record" --yes >/dev/null || return
+  fi
+  sentinel_created=false
 }
 
 cleanup() {
@@ -254,6 +296,12 @@ cleanup() {
       remaining_resources+=("resource group $resource_group")
     fi
   fi
+  if [[ ${sentinel_created:-false} == true ]]; then
+    if ! remove_sentinel_record; then
+      cleanup_failed
+      remaining_resources+=("unowned DNS sentinel $sentinel_record.$zone_name")
+    fi
+  fi
   if [[ $cleanup_succeeded == true ]]; then
     rm -rf "$project"
   else
@@ -265,6 +313,34 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+
+existing_sentinel=$(
+  az network dns record-set a list \
+    --subscription "$zone_subscription" \
+    --resource-group "$zone_group" \
+    --zone-name "$zone_name" -o json |
+    jq -r --arg name "$sentinel_record" \
+      '.[] | select(.name == $name) | .name'
+)
+if [[ -n $existing_sentinel ]]; then
+  echo "unowned DNS sentinel already exists: $sentinel_record.$zone_name" >&2
+  exit 1
+fi
+az network dns record-set a create \
+  --subscription "$zone_subscription" \
+  --resource-group "$zone_group" \
+  --zone-name "$zone_name" \
+  --name "$sentinel_record" \
+  --ttl 300 \
+  --metadata lampyr-e2e-sentinel=true >/dev/null
+sentinel_created=true
+az network dns record-set a add-record \
+  --subscription "$zone_subscription" \
+  --resource-group "$zone_group" \
+  --zone-name "$zone_name" \
+  --record-set-name "$sentinel_record" \
+  --ipv4-address "$sentinel_ip" >/dev/null
+sentinel_expected=$(sentinel_record_state)
 
 phase "building Azure provider and CLI"
 just --justfile "$repo_root/Justfile" build-ly azure::build
@@ -473,8 +549,10 @@ for retired in "$old_record" "$(default_record "$old_record")"; do
   fi
 done
 trusted_https "$changed_hostname"
+assert_sentinel_unchanged "domain reconciliation"
 
 if [[ $keep_resources == 1 ]]; then
+  remove_sentinel_record
   trap - EXIT
   phase "Azure ingress integration succeeded; retaining resources"
   printf 'workspace %s\ncluster %s\ncontext %s\nurl https://%s/\n' \
@@ -533,6 +611,8 @@ for record in "$old_record" "$(default_record "$old_record")" \
     exit 1
   fi
 done
+assert_sentinel_unchanged "uninstall"
+remove_sentinel_record
 if [[ $(az group exists --subscription "$subscription_id" \
   --name "$ingress_group") != false ]]; then
   echo "owned ingress resource group remains: $ingress_group" >&2

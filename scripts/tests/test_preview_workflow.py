@@ -785,6 +785,10 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         )[1]
         self.assertIn("az network dns record-set a list", verification)
         self.assertIn('az group exists', verification)
+        self.assertIn("sentinel_record", script)
+        self.assertIn('assert_sentinel_unchanged "domain reconciliation"', script)
+        self.assertIn('assert_sentinel_unchanged "uninstall"', verification)
+        self.assertIn("remove_sentinel_record", script)
         self.assertIn(
             '"$repo_root/build/ly" delete --context "$context" "$project/services/app"',
             verification,
