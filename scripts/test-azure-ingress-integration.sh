@@ -59,8 +59,10 @@ install_attempted=false
 ingress_inventory=
 sentinel_record="lampyr-e2e-$(printf '%s' "$suffix" | sha256sum | cut -c1-12)"
 sentinel_ip=192.0.2.123
+sentinel_owner="$cluster"
 sentinel_created=false
 sentinel_expected=
+sentinel_etag=
 
 zone_name=${zone_id##*/}
 read -r zone_subscription zone_group < <(
@@ -104,12 +106,16 @@ phase() {
   printf '\n[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
 }
 
-sentinel_record_state() {
+sentinel_record_json() {
   az network dns record-set a show \
     --subscription "$zone_subscription" \
     --resource-group "$zone_group" \
     --zone-name "$zone_name" \
-    --name "$sentinel_record" -o json |
+    --name "$sentinel_record" -o json
+}
+
+sentinel_record_state() {
+  sentinel_record_json |
     jq -cS '{aRecords:(.aRecords // []),metadata:(.metadata // {}),ttl:.ttl}'
 }
 
@@ -123,22 +129,21 @@ assert_sentinel_unchanged() {
 }
 
 remove_sentinel_record() {
-  local existing
-  existing=$(
-    az network dns record-set a list \
-      --subscription "$zone_subscription" \
-      --resource-group "$zone_group" \
-      --zone-name "$zone_name" -o json |
-      jq -r --arg name "$sentinel_record" \
-        '.[] | select(.name == $name) | .name'
-  ) || return
-  if [[ -n $existing ]]; then
-    az network dns record-set a delete \
-      --subscription "$zone_subscription" \
-      --resource-group "$zone_group" \
-      --zone-name "$zone_name" \
-      --name "$sentinel_record" --yes >/dev/null || return
+  local current current_owner current_etag
+  current=$(sentinel_record_json) || return
+  current_owner=$(jq -r '(.metadata // {})["lampyr-e2e-sentinel"] // ""' <<<"$current")
+  current_etag=$(jq -r '.etag // ""' <<<"$current")
+  if [[ $current_owner != "$sentinel_owner" ||
+    $current_etag != "$sentinel_etag" ]]; then
+    echo "refusing to delete changed DNS sentinel $sentinel_record.$zone_name" >&2
+    return 1
   fi
+  az network dns record-set a delete \
+    --subscription "$zone_subscription" \
+    --resource-group "$zone_group" \
+    --zone-name "$zone_name" \
+    --name "$sentinel_record" \
+    --if-match "$sentinel_etag" --yes >/dev/null || return
   sentinel_created=false
 }
 
@@ -332,7 +337,7 @@ az network dns record-set a create \
   --zone-name "$zone_name" \
   --name "$sentinel_record" \
   --ttl 300 \
-  --metadata lampyr-e2e-sentinel=true >/dev/null
+  --metadata "lampyr-e2e-sentinel=$sentinel_owner" >/dev/null
 sentinel_created=true
 az network dns record-set a add-record \
   --subscription "$zone_subscription" \
@@ -340,7 +345,12 @@ az network dns record-set a add-record \
   --zone-name "$zone_name" \
   --record-set-name "$sentinel_record" \
   --ipv4-address "$sentinel_ip" >/dev/null
-sentinel_expected=$(sentinel_record_state)
+sentinel_json=$(sentinel_record_json)
+sentinel_expected=$(
+  jq -cS '{aRecords:(.aRecords // []),metadata:(.metadata // {}),ttl:.ttl}' \
+    <<<"$sentinel_json"
+)
+sentinel_etag=$(jq -er .etag <<<"$sentinel_json")
 
 phase "building Azure provider and CLI"
 just --justfile "$repo_root/Justfile" build-ly azure::build
