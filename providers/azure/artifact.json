@@ -36,6 +36,7 @@
     "finalize": ["workspace-read", "state", "network", "auth-cache"],
     "inspect": ["workspace-read", "state", "network", "auth-cache"],
     "connect": ["workspace-read", "state", "network", "auth-cache"],
+    "credential": ["workspace-read", "state", "network", "auth-cache"],
     "delete": ["workspace-read", "state", "network", "auth-cache"],
     "source-create": ["workspace-read", "state"],
     "source-status": [],

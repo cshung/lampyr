@@ -12,6 +12,7 @@ import tempfile
 import time
 
 import hyperlight
+import lampyr_credential as credential_helper
 from lampyr_eventgrid import EventGrid
 from lampyr_ingress import Ingress
 OWNER_TAG = "lampyr-installation-id"
@@ -58,7 +59,7 @@ def validate_config(request):
         "subscriptionId", "tenantId", "resourceGroupName", "eventingResourceGroup",
         "location", "nodeVmSize", "nodeCount", "kubernetesVersion",
         "authenticationMode", "eventGridControllerImage", "eventGridAdapterImage",
-        "eventSources", "ingress", "teardown",
+        "eventSources", "ingress", "managedEntra", "teardown",
     }
     unknown = config.keys() - allowed
     if unknown:
@@ -71,7 +72,7 @@ def validate_config(request):
     for key in ("subscriptionId", "tenantId"):
         if key in config and not guid(config[key]):
             fail("invalid-config", f"{key} must be a GUID")
-    for key in ("interactive", "deleteCluster", "eventing", "teardown"):
+    for key in ("interactive", "deleteCluster", "eventing", "managedEntra", "teardown"):
         if key in config and type(config[key]) is not bool:
             fail("invalid-config", f"{key} must be a boolean")
     if config.get("authenticationMode", "browser") not in ("browser", "deviceCode"):
@@ -99,6 +100,10 @@ def validate_config(request):
         fail("invalid-config", "Invalid Kubernetes context")
     INGRESS.config(config)
     validate_event_sources(config.get("eventSources", {}))
+
+
+def managed_entra(config):
+    return credential_helper.managed_entra(config, fail)
 
 
 def validate_event_sources(sources):
@@ -394,11 +399,16 @@ def authenticate(request, expected=None, allow_login=True):
         if not allow_login:
             fail("authentication-failed", token.stderr.strip())
         interactive_login(config, identity["tenantId"], identity)
-        return authenticate(request, identity, False)
+        return authenticate(request, expected or identity, False)
     if token.returncode:
         fail("authentication-failed", token.stderr.strip())
-    if not json.loads(token.stdout).get("accessToken"):
+    access_token = json.loads(token.stdout).get("accessToken")
+    if not access_token:
         fail("authentication-failed", "Azure CLI returned no access token")
+    if managed_entra(config) or (expected and expected.get("principalId")):
+        identity["principalId"] = credential_helper.token_claim(access_token, "oid", guid, fail)
+    if expected and expected.get("principalId") and identity.get("principalId") != expected["principalId"]:
+        fail("identity-mismatch", "Azure identity principal changed since initialization")
     return identity
 
 
@@ -409,18 +419,35 @@ def load_parameters(workspace=None):
         "ingressResourceGroup",
         f"{parameters['clusterName']}-ingress-{parameters['installationId'][:10]}",
     )
+    parameters.setdefault("managedEntra", False)
+    parameters.setdefault("operatorPrincipalId", "")
     if "lampyrSourceDigest" in parameters:
         fail("invalid-source", "lampyrSourceDigest is reserved for binding a deployment to its current source")
     return parameters
 
 
+def legacy_managed_entra(workspace=None):
+    root = workspace or WORKSPACE
+    try:
+        parameters = json.loads((root / PARAMETERS).read_text(encoding="utf-8"))["parameters"]
+        source = (root / "main.bicep").read_text(encoding="utf-8")
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        return False
+    return "managedEntra" not in parameters and "aadProfile:" in source
+
+
 def validate_parameters(parameters):
+    parameters.setdefault("managedEntra", False)
+    parameters.setdefault("operatorPrincipalId", "")
     for name in ("resourceGroupName", "eventingResourceGroup", "ingressResourceGroup"):
         value = parameters[name]
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_().-]{1,90}", value) or value.endswith("."):
             fail("invalid-source", f"{name} is not an Azure resource group name")
-    if type(parameters["eventingEnabled"]) is not bool:
-        fail("invalid-source", "eventingEnabled must be a boolean")
+    for name in ("eventingEnabled", "managedEntra"):
+        if type(parameters[name]) is not bool:
+            fail("invalid-source", f"{name} must be a boolean")
+    if parameters["managedEntra"] != bool(parameters["operatorPrincipalId"]):
+        fail("invalid-source", "managedEntra/operatorPrincipalId mismatch")
     if type(parameters["nodeCount"]) is not int or not 1 <= parameters["nodeCount"] <= 100:
         fail("invalid-source", "nodeCount must be an integer from 1 to 100")
     dedicated = {
@@ -435,10 +462,16 @@ def settings(request, workspace=None, teardown=False):
     saved = state()
     if not saved or saved["installationId"] != request["installationId"]:
         fail("not-owned", "This workspace has no matching Azure installation state")
+    saved["legacyManagedEntra"] = (
+        "managedEntra" not in saved["parameters"]
+        and legacy_managed_entra()
+    )
     saved["parameters"].setdefault(
         "ingressResourceGroup",
         f"{saved['parameters']['clusterName']}-ingress-{saved['parameters']['installationId'][:10]}",
     )
+    saved["parameters"].setdefault("managedEntra", False)
+    saved["parameters"].setdefault("operatorPrincipalId", "")
     parameters = dict(saved["parameters"]) if teardown else load_parameters(workspace)
     validate_parameters(parameters)
     INGRESS.validate_scope(request["config"], parameters)
@@ -599,6 +632,7 @@ def initialize(request):
         versions = az("aks", "get-versions", "--subscription", identity["subscriptionId"], "--location", location)
         version = latest_version(versions)
     name = config["name"]
+    entra = managed_entra(config)
     parameters = {
         "installationId": request["installationId"], "subscriptionId": identity["subscriptionId"],
         "tenantId": identity["tenantId"], "clusterName": name,
@@ -606,6 +640,8 @@ def initialize(request):
         "location": location, "kubernetesVersion": version,
         "nodeVmSize": config.get("nodeVmSize", "Standard_D4s_v5"),
         "nodeCount": config.get("nodeCount", 1), "eventingEnabled": config.get("eventing", False),
+        "managedEntra": entra,
+        "operatorPrincipalId": identity["principalId"] if entra else "",
         "eventingResourceGroup": config.get("eventingResourceGroup", f"{name}-eventing-{request['installationId'][:10]}"),
         "ingressResourceGroup": f"{name}-ingress-{request['installationId'][:10]}",
     }
@@ -861,58 +897,16 @@ def inspect(request):
     }
 
 
-def connection_credentials(config):
-    if len(config.get("users", [])) != 1:
-        fail("invalid-connection", "AKS did not return exactly one credential")
-    user = config["users"][0]["user"]
-    if "auth-provider" in user:
-        fail("invalid-connection", "AAD AKS credentials are not supported by this provider")
-    elif user.get("client-certificate-data") and user.get("client-key-data"):
-        unknown = user.keys() - {"client-certificate-data", "client-key-data", "token"}
-        if unknown:
-            fail("invalid-connection", "AKS returned unsupported credential fields: " + ", ".join(sorted(unknown)))
-        # AKS can include a redundant token alongside its client certificate.
-        user.pop("token", None)
-    else:
-        fail("invalid-connection", "AKS did not return embedded client certificate credentials")
-
-
-
-
 def connect(request):
-    parameters, saved = settings(request, teardown=True)
-    import yaml
-    current = cluster(parameters)
-    if not current:
-        fail("not-found", "The AKS cluster does not exist")
-    owned(current, request, "AKS cluster")
-    context = request["config"].get("context", f"aks-{parameters['clusterName']}")
-    with tempfile.TemporaryDirectory(prefix=".lampyr-connection-", dir=".") as temporary:
-        path = Path(temporary) / "kubeconfig"
-        az(
-            "aks", "get-credentials", "--subscription", parameters["subscriptionId"],
-            "--resource-group", parameters["resourceGroupName"], "--name", parameters["clusterName"],
-            "--context", context, "--file", str(path), "--admin",
-        )
-        config = yaml.safe_load(path.read_text(encoding="utf-8"))
-    generated_context = config.get("current-context")
-    if generated_context != context:
-        contexts = config.get("contexts", [])
-        matching = [
-            item for item in contexts
-            if item.get("name") == generated_context
-        ]
-        if len(matching) != 1 or any(
-            item.get("name") == context for item in contexts
-        ):
-            fail(
-                "invalid-connection",
-                "Azure returned an unexpected kubeconfig context",
-            )
-        matching[0]["name"] = context
-        config["current-context"] = context
-    connection_credentials(config)
-    return config
+    return credential_helper.connect(request, settings, cluster, owned, az, fail)
+
+
+def connection_credentials(config, entra):
+    return credential_helper.connection_credentials(config, entra, fail)
+
+
+def credential(request):
+    return credential_helper.credential(request, settings, authenticate, run, fail)
 
 
 def wait_deleted(load, request, description, timeout, state):
@@ -1410,7 +1404,7 @@ def invoke(request):
             validate_config(request)
             result = {
                 "init": initialize, "apply": apply, "finalize": finalize, "inspect": inspect,
-                "connect": connect, "delete": delete,
+                "connect": connect, "credential": credential, "delete": delete,
             }[operation](request)
         return {"protocolVersion": 1, "status": "ok", "result": result}
     except ProviderError as error:

@@ -2,6 +2,7 @@
 // Copyright 2026 The Hyperlight Authors.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ pub struct Authorization {
     pub network: Option<NetworkPolicy>,
     pub resolv_conf: Option<String>,
     pub auth_cache: Option<Arc<Directory>>,
+    pub auth_lock: Option<Arc<File>>,
     pub docker: Option<Arc<crate::docker_bridge::DockerBridge>>,
 }
 
@@ -59,6 +61,7 @@ pub struct Provider {
     artifact: Artifact,
     progress: ProgressBar,
     _docker: Option<Arc<crate::docker_bridge::DockerBridge>>,
+    _auth_lock: Option<Arc<File>>,
 }
 
 impl Provider {
@@ -122,7 +125,9 @@ impl Provider {
                 }
                 Capability::State => authorization.state.is_some(),
                 Capability::Network => authorization.network.is_some(),
-                Capability::AuthCache => authorization.auth_cache.is_some(),
+                Capability::AuthCache => {
+                    authorization.auth_cache.is_some() && authorization.auth_lock.is_some()
+                }
                 Capability::Docker => authorization.docker.is_some(),
                 Capability::ProviderManifests => true,
             };
@@ -307,6 +312,7 @@ impl Provider {
             artifact,
             progress,
             _docker: docker,
+            _auth_lock: authorization.auth_lock,
         })
     }
 

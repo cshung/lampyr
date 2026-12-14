@@ -28,6 +28,7 @@ pub enum Operation {
     Finalize,
     Inspect,
     Connect,
+    Credential,
     Delete,
     Install,
     Health,
@@ -319,6 +320,7 @@ impl Artifact {
                         | Operation::Finalize
                         | Operation::Inspect
                         | Operation::Connect
+                        | Operation::Credential
                         | Operation::Delete
                         | Operation::SourceCreate
                         | Operation::SourceStatus

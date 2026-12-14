@@ -138,6 +138,8 @@ location: westus3
 nodeVmSize: Standard_D4s_v5
 nodeCount: 1
 authenticationMode: browser
+# Enable this when the subscription requires managed Entra ID.
+managedEntra: true
 fiberdImage: ghcr.io/hyperlight-dev/lampyr/fiberd:preview@sha256:FIBERD_DIGEST
 routerImage: ghcr.io/hyperlight-dev/lampyr/fiber-router:preview@sha256:ROUTER_DIGEST
 nodeSetupImage: ghcr.io/hyperlight-dev/lampyr/azure-node-setup:preview@sha256:NODE_SETUP_DIGEST
@@ -163,11 +165,14 @@ The Azure guest signs in using its dedicated per-installation cache. Host
 `az login` and host Azure environment credentials are not reused. The current
 `authenticationMode` values are `browser` (the default) and `deviceCode` for
 remote or headless environments where the browser cannot reach the callback.
-The current
-non-AAD AKS configuration returns embedded client-certificate credentials,
-which `ly` validates and merges directly into the standard kubeconfig. On
-Unix hosts, Lampyr protects both the installation directory and its Azure CLI
-cache with owner-only (`0700`) permissions before every use.
+By default, AKS uses its local cluster-user certificate account. Set
+`managedEntra: true` when the subscription requires managed Microsoft Entra
+ID. Entra mode disables local accounts, enables Azure RBAC, grants the signed-in
+operator AKS RBAC Cluster Admin, and stores a Lampyr exec credential in the
+kubeconfig. `kubectl` then asks `ly` for short-lived Entra tokens; host
+`kubelogin`, host `az login`, and long-lived admin certificates are not used.
+On Unix hosts, Lampyr protects both the installation directory and its Azure
+CLI cache with owner-only (`0700`) permissions before every use.
 
 ## fiberd-k8s-controller
 

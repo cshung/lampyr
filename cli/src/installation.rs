@@ -3,19 +3,51 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs::File, io::Read};
 
 use anyhow::{Context, Result, ensure};
 use hyperlight_unikraft::{AllowList, NetworkPolicy};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::artifact::{Artifact, Capability, Operation};
 use crate::host::Host;
 use crate::provider::{Authorization, Provider, Request};
 use crate::workspace::Directory;
+
+fn acquire_lock(
+    path: &Path,
+    cancellation: &crate::runtime::Cancellation,
+    description: &str,
+) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                ensure!(!cancellation.is_cancelled(), "{description} lock cancelled");
+                ensure!(
+                    Instant::now() < deadline,
+                    "another command is using the {description}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("lock {description}"));
+            }
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -137,6 +169,43 @@ impl Installation {
         artifact: Option<&Path>,
         cancellation: crate::runtime::Cancellation,
     ) -> Result<Self> {
+        Self::open_with_lock(
+            root,
+            provider,
+            name,
+            workspace_root,
+            artifact,
+            cancellation,
+            "installation.lock",
+        )
+    }
+
+    fn open_for_credential(
+        root: &Path,
+        provider: &str,
+        name: &str,
+        cancellation: crate::runtime::Cancellation,
+    ) -> Result<Self> {
+        Self::open_with_lock(
+            root,
+            provider,
+            name,
+            None,
+            None,
+            cancellation,
+            "credential.lock",
+        )
+    }
+
+    fn open_with_lock(
+        root: &Path,
+        provider: &str,
+        name: &str,
+        workspace_root: Option<&Path>,
+        artifact: Option<&Path>,
+        cancellation: crate::runtime::Cancellation,
+        lock_name: &str,
+    ) -> Result<Self> {
         crate::project::validate_name(provider)?;
         crate::project::validate_name(name)?;
         let selected_workspace = workspace_root
@@ -151,16 +220,11 @@ impl Installation {
             .join(name);
         let installation_root = Directory::private(&directory)?;
         let host_state = Arc::new(Directory::private(installation_root.root().join("host"))?);
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let lock = options.open(host_state.root().join("installation.lock"))?;
-        lock.try_lock()
-            .context("another command is using this installation")?;
+        let lock = acquire_lock(
+            &host_state.root().join(lock_name),
+            &cancellation,
+            "installation",
+        )?;
         let (mut record, workspace_root, created) =
             if let Some(value) = host_state.read_state("installation")? {
                 let record: Record =
@@ -356,6 +420,15 @@ impl Installation {
                     } else {
                         None
                     },
+                    auth_lock: if capabilities.contains(&Capability::AuthCache) {
+                        Some(Arc::new(acquire_lock(
+                            &parent.join("auth.lock"),
+                            &self.cancellation,
+                            "provider authentication cache",
+                        )?))
+                    } else {
+                        None
+                    },
                     docker: if capabilities.contains(&Capability::Docker) {
                         ensure!(
                             self.record.docker,
@@ -511,16 +584,20 @@ pub fn forget_auth(provider: &str, name: &str) -> Result<()> {
     if !root.try_exists()? {
         return Ok(());
     }
+
     let installation_root = Directory::private(&root)?;
     let directory = Directory::private(installation_root.root().join("host"))?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.root().join("installation.lock"))?;
-    lock.try_lock()
-        .context("another command is using this installation")?;
+    let cancellation = crate::runtime::Cancellation::default();
+    let _lock = acquire_lock(
+        &directory.root().join("installation.lock"),
+        &cancellation,
+        "installation",
+    )?;
+    let _auth_lock = acquire_lock(
+        &installation_root.root().join("auth.lock"),
+        &cancellation,
+        "provider authentication cache",
+    )?;
     let path = installation_root.root().join("auth");
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -531,6 +608,33 @@ pub fn forget_auth(provider: &str, name: &str) -> Result<()> {
         Err(error) => return Err(error).context("inspect provider authentication cache"),
     }
     Ok(())
+}
+
+pub fn cluster_credential(provider: &str, name: &str, host: &Host) -> Result<Value> {
+    let root = crate::service::platform_root(Path::new("."), None)?;
+    let installation =
+        Installation::open_for_credential(&root, provider, name, host.cancellation.clone())?;
+    ensure!(
+        installation.supports_operation(Operation::Credential)?,
+        "provider does not issue Kubernetes credentials"
+    );
+    let credential = installation.invoke(
+        Operation::Credential,
+        json!({"name":name,"interactive":false}),
+        host,
+    )?;
+    ensure!(
+        credential["apiVersion"] == "client.authentication.k8s.io/v1"
+            && credential["kind"] == "ExecCredential"
+            && credential["status"]["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+            && credential["status"]["expirationTimestamp"]
+                .as_str()
+                .is_some_and(|expires| !expires.is_empty()),
+        "provider returned an invalid Kubernetes exec credential"
+    );
+    Ok(credential)
 }
 
 #[cfg(test)]

@@ -155,7 +155,7 @@ def checked_metadata(manifest):
             raise ValueError("provider snapshot repository requires a snapshot index")
         repository_name(repository)
     operations = manifest["operations"]
-    allowed_operations = {"describe", "init", "apply", "finalize", "inspect", "connect", "delete",
+    allowed_operations = {"describe", "init", "apply", "finalize", "inspect", "connect", "credential", "delete",
                           "source-create", "source-status", "source-delete"}
     allowed_capabilities = {"workspace-read", "workspace-scaffold", "state", "network",
                             "auth-cache", "docker", "provider-manifests"}

@@ -15,6 +15,8 @@ param eventingEnabled bool
 param eventingResourceGroup string
 param ingressResourceGroup string
 param lampyrSourceDigest string
+param managedEntra bool = false
+param operatorPrincipalId string = ''
 param ingressDnsEnabled bool = false
 param clusterOidcIssuerEnabled bool = false
 param clusterWorkloadIdentityEnabled bool = false
@@ -27,6 +29,37 @@ var tags = {
   'lampyr-installation-id': installationId
 }
 
+var clusterProperties = {
+  dnsPrefix: clusterName
+  kubernetesVersion: kubernetesVersion
+  enableRBAC: true
+  agentPoolProfiles: [
+    {
+      name: 'nodepool1'
+      count: nodeCount
+      mode: 'System'
+      osSKU: 'Ubuntu2404'
+      osType: 'Linux'
+      type: 'VirtualMachineScaleSets'
+      vmSize: nodeVmSize
+    }
+  ]
+  networkProfile: {
+    networkPlugin: 'azure'
+    networkPluginMode: 'overlay'
+    networkDataplane: 'cilium'
+    networkPolicy: 'cilium'
+  }
+  oidcIssuerProfile: {
+    enabled: eventingEnabled || clusterOidcIssuerEnabled
+  }
+  securityProfile: {
+    workloadIdentity: {
+      enabled: eventingEnabled || clusterWorkloadIdentityEnabled
+    }
+  }
+}
+
 resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = {
   name: clusterName
   location: location
@@ -34,40 +67,24 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = {
   identity: {
     type: 'SystemAssigned'
   }
-  properties: {
-    dnsPrefix: clusterName
-    kubernetesVersion: kubernetesVersion
-    enableRBAC: true
+  properties: union(clusterProperties, managedEntra ? {
     aadProfile: {
       managed: true
-      enableAzureRBAC: false
+      enableAzureRBAC: true
     }
-    disableLocalAccounts: false
-    agentPoolProfiles: [
-      {
-        name: 'nodepool1'
-        count: nodeCount
-        mode: 'System'
-        osSKU: 'Ubuntu2404'
-        osType: 'Linux'
-        type: 'VirtualMachineScaleSets'
-        vmSize: nodeVmSize
-      }
-    ]
-    networkProfile: {
-      networkPlugin: 'azure'
-      networkPluginMode: 'overlay'
-      networkDataplane: 'cilium'
-      networkPolicy: 'cilium'
-    }
-    oidcIssuerProfile: {
-      enabled: eventingEnabled || clusterOidcIssuerEnabled
-    }
-    securityProfile: {
-      workloadIdentity: {
-        enabled: eventingEnabled || clusterWorkloadIdentityEnabled
-      }
-    }
+    disableLocalAccounts: true
+  } : {})
+}
+
+resource operatorAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (managedEntra) {
+  name: guid(cluster.id, installationId, 'entra-operator')
+  scope: cluster
+  properties: {
+    principalId: operatorPrincipalId
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      'b1ff04bb-8a4e-4dc4-8eb5-8693973ce19b'
+    )
   }
 }
 

@@ -1103,6 +1103,22 @@ fn provider_artifacts_may_finalize_infrastructure() {
 }
 
 #[test]
+fn provider_artifacts_may_issue_short_lived_cluster_credentials() {
+    let (root, mut manifest) = artifact();
+    manifest.operations.insert(
+        Operation::Credential,
+        BTreeSet::from([
+            Capability::WorkspaceRead,
+            Capability::State,
+            Capability::Network,
+            Capability::AuthCache,
+        ]),
+    );
+    save(&root, &manifest);
+    assert!(Artifact::load(root.path(), "test").is_ok());
+}
+
+#[test]
 fn event_source_kinds_reject_kubernetes_workloads_and_builtin_sources() {
     for (api_version, kind) in [
         ("v1", "Pod"),

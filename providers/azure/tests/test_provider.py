@@ -1,3 +1,4 @@
+import base64
 import copy
 import importlib.util
 import json
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eventgrid"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ingress"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "credential"))
 sys.modules["hyperlight"] = types.SimpleNamespace(call=Mock())
 spec = importlib.util.spec_from_file_location("azure_provider", Path(__file__).resolve().parents[1] / "provider.py")
 provider = importlib.util.module_from_spec(spec)
@@ -276,7 +278,17 @@ class ProviderTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("aadProfile: {", source)
         self.assertIn("managed: true", source)
+        self.assertIn("param managedEntra bool", source)
+        self.assertIn("disableLocalAccounts: true", source)
+        self.assertIn(provider.credential_helper.AKS_RBAC_CLUSTER_ADMIN_ROLE, source)
         self.assertNotIn("ingressWorkloadIdentityEnabled", source)
+
+    def test_managed_entra_is_opt_in(self):
+        self.assertFalse(provider.managed_entra({}))
+        self.assertTrue(provider.managed_entra({"managedEntra": True}))
+        for value in (None, "true", 1):
+            with self.subTest(value=value), self.assertRaises(provider.ProviderError):
+                provider.managed_entra({"managedEntra": value})
 
     def test_foreign_wildcard_records_fail_before_azure_deployment(self):
         zone = (
@@ -675,6 +687,66 @@ class ProviderTests(unittest.TestCase):
                 provider.authenticate(self.request, self.auth)
             self.assertEqual(error.exception.code, "identity-mismatch")
             self.assertEqual(command.call_count, 1)
+
+    def test_managed_entra_principal_is_populated_before_identity_comparison(self):
+        principal = "22222222-2222-2222-2222-222222222222"
+        account = {
+            "id": "subscription",
+            "tenantId": "tenant",
+            "user": {"name": "test-identity", "type": "user"},
+            "environmentName": "AzureCloud",
+            "state": "Enabled",
+        }
+        payload = base64.urlsafe_b64encode(
+            json.dumps({"oid": principal}).encode(),
+        ).decode().rstrip("=")
+        token = {"accessToken": f"e30.{payload}.signature"}
+        request = copy.deepcopy(self.request)
+        request["config"]["managedEntra"] = True
+        expected = dict(
+            self.auth,
+            principalId=principal,
+            authenticationMode="browser",
+        )
+        with patch.object(provider, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, json.dumps(account), ""),
+            subprocess.CompletedProcess([], 0, json.dumps(token), ""),
+        ]):
+            self.assertEqual(provider.authenticate(request, expected), expected)
+
+    def test_managed_entra_reauthentication_preserves_the_saved_principal(self):
+        old_principal = "22222222-2222-2222-2222-222222222222"
+        new_principal = "33333333-3333-3333-3333-333333333333"
+        account = {
+            "id": "subscription",
+            "tenantId": "tenant",
+            "user": {"name": "test-identity", "type": "user"},
+            "environmentName": "AzureCloud",
+            "state": "Enabled",
+        }
+        payload = base64.urlsafe_b64encode(
+            json.dumps({"oid": new_principal}).encode(),
+        ).decode().rstrip("=")
+        request = copy.deepcopy(self.request)
+        request["config"]["managedEntra"] = True
+        expected = dict(
+            self.auth,
+            principalId=old_principal,
+            authenticationMode="browser",
+        )
+        with patch.object(provider, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, json.dumps(account), ""),
+            subprocess.CompletedProcess([], 1, "", "interaction_required"),
+            subprocess.CompletedProcess([], 0, json.dumps(account), ""),
+            subprocess.CompletedProcess(
+                [], 0,
+                json.dumps({"accessToken": f"e30.{payload}.signature"}),
+                "",
+            ),
+        ]), patch.object(provider, "interactive_login"):
+            with self.assertRaises(provider.ProviderError) as error:
+                provider.authenticate(request, expected)
+        self.assertEqual(error.exception.code, "identity-mismatch")
 
     def test_login_is_attempted_once_not_repeated_for_an_unrecoverable_session(self):
         request = copy.deepcopy(self.request)
@@ -1401,7 +1473,7 @@ class ProviderTests(unittest.TestCase):
         }}}}]}
         with patch.object(provider, "az") as az:
             with self.assertRaises(provider.ProviderError) as error:
-                provider.connection_credentials(config)
+                provider.connection_credentials(config, True)
             self.assertEqual(error.exception.code, "invalid-connection")
             az.assert_not_called()
 
@@ -1409,21 +1481,21 @@ class ProviderTests(unittest.TestCase):
         certificate = {"client-certificate-data": "Y2VydA==", "client-key-data": "a2V5"}
         with patch.object(provider, "az") as az:
             config = {"users": [{"user": dict(certificate, token="redundant")}]}
-            provider.connection_credentials(config)
+            provider.connection_credentials(config, False)
             self.assertEqual(config["users"][0]["user"], certificate)
             az.assert_not_called()
         config = {"users": [{"user": dict(certificate, **{"exec": {"command": "untrusted"}})}]}
         with self.assertRaises(provider.ProviderError):
-            provider.connection_credentials(config)
+            provider.connection_credentials(config, False)
         for missing in certificate:
             with self.subTest(missing=missing):
                 user = dict(certificate, token="retained")
                 del user[missing]
                 config = {"users": [{"user": user.copy()}]}
                 with self.assertRaises(provider.ProviderError):
-                    provider.connection_credentials(config)
+                    provider.connection_credentials(config, False)
 
-    def test_connect_uses_admin_credentials_for_managed_aad(self):
+    def test_connect_uses_local_user_certificate_credentials_by_default(self):
         cluster = {"tags": {provider.OWNER_TAG: OWNER}}
 
         def azure(*args, **kwargs):
@@ -1432,8 +1504,12 @@ class ProviderTests(unittest.TestCase):
                     "current-context": "aks-test-admin",
                     "contexts": [{
                         "name": "aks-test-admin",
-                        "context": {"cluster": "lampyr", "user": "clusterAdmin"},
+                        "context": {"cluster": "lampyr", "user": "clusterUser"},
                     }],
+                    "users": [{"name": "clusterUser", "user": {
+                        "client-certificate-data": "Y2VydA==",
+                        "client-key-data": "a2V5",
+                    }}],
                 }),
                 encoding="utf-8",
             )
@@ -1453,11 +1529,84 @@ class ProviderTests(unittest.TestCase):
             provider,
             "az",
             side_effect=azure,
-        ) as az, patch.object(
-            provider,
-            "connection_credentials",
-        ):
+        ) as az:
             connection = provider.connect(self.request)
-        self.assertIn("--admin", az.call_args.args)
+        self.assertNotIn("--admin", az.call_args.args)
         self.assertEqual(connection["current-context"], "aks-test")
         self.assertEqual(connection["contexts"][0]["name"], "aks-test")
+
+    def test_connect_uses_entra_exec_credentials_when_enabled(self):
+        self.saved["parameters"]["managedEntra"] = True
+        cluster = {"tags": {provider.OWNER_TAG: OWNER}}
+
+        def azure(*args, **kwargs):
+            Path(args[args.index("--file") + 1]).write_text(
+                json.dumps({
+                    "current-context": "aks-test",
+                    "contexts": [{
+                        "name": "aks-test",
+                        "context": {"cluster": "lampyr", "user": "clusterUser"},
+                    }],
+                    "users": [{"name": "clusterUser", "user": {"exec": {
+                        "apiVersion": "client.authentication.k8s.io/v1",
+                        "command": "kubelogin",
+                        "args": [
+                            "get-token", "--server-id",
+                            provider.credential_helper.AKS_SERVER_ID,
+                        ],
+                    }}}],
+                }),
+                encoding="utf-8",
+            )
+
+        with patch.object(provider, "settings", return_value=(self.parameters | {
+            "managedEntra": True,
+        }, self.saved)), patch.object(
+            provider, "cluster", return_value=cluster,
+        ), patch.object(provider, "owned"), patch.object(
+            provider, "az", side_effect=azure,
+        ) as az:
+            provider.connect(self.request)
+        self.assertNotIn("--admin", az.call_args.args)
+        self.assertIn("--format", az.call_args.args)
+        self.assertIn("exec", az.call_args.args)
+
+    def test_legacy_managed_entra_installation_requires_source_migration(self):
+        self.saved["legacyManagedEntra"] = True
+        with patch.object(
+            provider,
+            "settings",
+            return_value=(self.parameters, self.saved),
+        ), patch.object(provider, "az") as az:
+            with self.assertRaises(provider.ProviderError) as error:
+                provider.connect(self.request)
+        self.assertEqual(error.exception.code, "infrastructure-upgrade-required")
+        az.assert_not_called()
+
+    def test_credential_returns_a_noninteractive_exec_credential(self):
+        self.saved["parameters"]["managedEntra"] = True
+        token = subprocess.CompletedProcess(
+            [], 0,
+            stdout=json.dumps({
+                "accessToken": "cluster-token",
+                "expires_on": 1893456000,
+            }),
+            stderr="",
+        )
+        with patch.object(
+            provider,
+            "settings",
+            return_value=(self.parameters | {"managedEntra": True}, self.saved),
+        ), patch.object(
+            provider,
+            "authenticate",
+            return_value=self.auth,
+        ), patch.object(
+            provider,
+            "run",
+            return_value=token,
+        ):
+            result = provider.credential(self.request)
+        self.assertEqual(result["kind"], "ExecCredential")
+        self.assertEqual(result["status"]["token"], "cluster-token")
+        self.assertEqual(result["status"]["expirationTimestamp"], "2030-01-01T00:00:00Z")

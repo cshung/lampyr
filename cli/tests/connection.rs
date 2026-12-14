@@ -52,6 +52,27 @@ fn returned_connections_cannot_execute_commands_or_read_host_credentials() {
 }
 
 #[test]
+fn lampyr_exec_credentials_are_exact_and_cannot_run_arbitrary_commands() {
+    let exec = connection::exec_credential("azure", "lampyr").unwrap();
+    let mut trusted = config();
+    trusted["users"][0]["user"] = exec;
+    assert!(connection::validate(&trusted.to_string(), "owned").is_err());
+    connection::validate_exec(&trusted.to_string(), "owned", "azure", "lampyr").unwrap();
+    for (path, value) in [
+        ("/users/0/user/exec/command", json!("/bin/sh")),
+        ("/users/0/user/exec/args/3", json!("kind")),
+        ("/users/0/user/exec/interactiveMode", json!("IfAvailable")),
+    ] {
+        let mut changed = trusted.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(
+            connection::validate_exec(&changed.to_string(), "owned", "azure", "lampyr").is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn connections_are_bound_to_the_expected_context_and_embed_their_credentials() {
     assert!(connection::validate(&config().to_string(), "different").is_err());
     for (path, value) in [

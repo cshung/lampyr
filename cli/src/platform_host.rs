@@ -100,10 +100,16 @@ impl Context {
         let source = config["kubeconfig"]
             .as_str()
             .context("kubeconfig must be text")?;
+        let verification_source = config["verificationKubeconfig"].as_str().unwrap_or(source);
         let context = config["context"].as_str().context("context must be text")?;
-        crate::connection::validate(source, context)?;
+        if verification_source != source {
+            crate::connection::validate_exec(source, context, &self.provider, &self.name)?;
+            crate::connection::validate_ephemeral_token(verification_source, context)?;
+        } else {
+            crate::connection::validate(source, context)?;
+        }
         let mut private = tempfile::NamedTempFile::new()?;
-        private.write_all(source.as_bytes())?;
+        private.write_all(verification_source.as_bytes())?;
         let namespace = host.capture(
             host.command("kubectl")?
                 .arg("--kubeconfig")
@@ -130,15 +136,17 @@ impl Context {
                 "provider kubeconfig targets a replaced Kubernetes cluster"
             );
         }
-        crate::connection::persist(
-            &crate::connection::config_path()?,
-            source,
-            &crate::connection::Profile {
-                context,
-                installation_id: &self.installation_id,
-                select: config["select"].as_bool().unwrap_or(false),
-            },
-        )?;
+        let profile = crate::connection::Profile {
+            context,
+            installation_id: &self.installation_id,
+            select: config["select"].as_bool().unwrap_or(false),
+        };
+        let path = crate::connection::config_path()?;
+        if verification_source != source {
+            crate::connection::persist_exec(&path, source, &profile, &self.provider, &self.name)?;
+        } else {
+            crate::connection::persist(&path, source, &profile)?;
+        }
         self.state.write_state(
             "cluster-identity",
             &json!({"uid":uid,"context":context,"released":false}),

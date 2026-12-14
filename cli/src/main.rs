@@ -249,6 +249,13 @@ enum AuthCommand {
         #[arg(long)]
         name: String,
     },
+    #[command(hide = true)]
+    Token {
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -329,6 +336,12 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             lampyr_cli::installation::forget_auth(&provider, &name)?;
             println!("forgot the dedicated {provider} authentication cache for {name}");
+        }
+        Command::Auth {
+            command: AuthCommand::Token { provider, name },
+        } => {
+            let credential = lampyr_cli::installation::cluster_credential(&provider, &name, &host)?;
+            println!("{}", serde_json::to_string(&credential)?);
         }
         Command::Cluster { command } => run_cluster(command, &host)?,
         Command::Observability { command } => {

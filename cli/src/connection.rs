@@ -24,8 +24,27 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".kube/config"))
 }
 
-pub fn merge(mut existing: Value, source: &str, profile: &Profile<'_>) -> Result<Value> {
-    let mut incoming = validate(source, profile.context)?;
+pub fn merge(existing: Value, source: &str, profile: &Profile<'_>) -> Result<Value> {
+    let incoming = validate(source, profile.context)?;
+    merge_validated(existing, incoming, profile)
+}
+
+pub(crate) fn merge_exec(
+    existing: Value,
+    source: &str,
+    profile: &Profile<'_>,
+    provider: &str,
+    name: &str,
+) -> Result<Value> {
+    let incoming = validate_exec(source, profile.context, provider, name)?;
+    merge_validated(existing, incoming, profile)
+}
+
+fn merge_validated(
+    mut existing: Value,
+    mut incoming: Value,
+    profile: &Profile<'_>,
+) -> Result<Value> {
     ensure!(
         !profile.installation_id.is_empty(),
         "installation identity is required"
@@ -236,6 +255,18 @@ pub fn persist(path: &Path, source: &str, profile: &Profile<'_>) -> Result<()> {
     update(path, |existing| merge(existing, source, profile))
 }
 
+pub(crate) fn persist_exec(
+    path: &Path,
+    source: &str,
+    profile: &Profile<'_>,
+    provider: &str,
+    name: &str,
+) -> Result<()> {
+    update(path, |existing| {
+        merge_exec(existing, source, profile, provider, name)
+    })
+}
+
 pub fn release(path: &Path, context: &str, installation_id: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => update(path, |existing| remove(existing, context, installation_id)),
@@ -245,6 +276,28 @@ pub fn release(path: &Path, context: &str, installation_id: &str) -> Result<()> 
 }
 
 pub fn validate(source: &str, expected_context: &str) -> Result<Value> {
+    validate_with(source, expected_context, false, None)
+}
+
+pub(crate) fn validate_ephemeral_token(source: &str, expected_context: &str) -> Result<Value> {
+    validate_with(source, expected_context, true, None)
+}
+
+pub fn validate_exec(
+    source: &str,
+    expected_context: &str,
+    provider: &str,
+    name: &str,
+) -> Result<Value> {
+    validate_with(source, expected_context, false, Some((provider, name)))
+}
+
+fn validate_with(
+    source: &str,
+    expected_context: &str,
+    token: bool,
+    exec: Option<(&str, &str)>,
+) -> Result<Value> {
     ensure!(
         source.len() <= crate::runtime::PAYLOAD_LIMIT,
         "provider kubeconfig exceeds 64 KiB"
@@ -309,13 +362,99 @@ pub fn validate(source: &str, expected_context: &str) -> Result<Value> {
     );
     embedded(&cluster["cluster"], "certificate-authority-data")?;
     allowed(&context["context"], &["cluster", "user", "namespace"])?;
-    allowed(
-        &user["user"],
-        &["client-certificate-data", "client-key-data"],
-    )?;
-    embedded(&user["user"], "client-certificate-data")?;
-    embedded(&user["user"], "client-key-data")?;
+    if token {
+        allowed(&user["user"], &["token"])?;
+        ensure!(
+            user["user"]["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty()),
+            "ephemeral kubeconfig token must be nonempty"
+        );
+    } else if let Some((provider, name)) = exec {
+        validate_exec_credential(&user["user"], provider, name)?;
+    } else {
+        allowed(
+            &user["user"],
+            &["client-certificate-data", "client-key-data"],
+        )?;
+        embedded(&user["user"], "client-certificate-data")?;
+        embedded(&user["user"], "client-key-data")?;
+    }
     Ok(config)
+}
+
+pub fn exec_credential(provider: &str, name: &str) -> Result<Value> {
+    crate::project::validate_name(provider)?;
+    crate::project::validate_name(name)?;
+    let command = std::env::current_exe()?;
+    Ok(json!({"exec":{
+        "apiVersion":"client.authentication.k8s.io/v1",
+        "command":command.to_str().context("Lampyr executable path must be UTF-8")?,
+        "args":["auth","token","--provider",provider,"--name",name],
+        "interactiveMode":"Never",
+        "provideClusterInfo":false
+    }}))
+}
+
+pub(crate) fn replace_user(config: &Value, user: Value) -> Result<Value> {
+    let mut config = config.clone();
+    let users = config["users"]
+        .as_array_mut()
+        .context("provider kubeconfig has no users")?;
+    ensure!(
+        users.len() == 1,
+        "provider kubeconfig must contain exactly one user"
+    );
+    users[0]["user"] = user;
+    Ok(config)
+}
+
+fn validate_exec_credential(user: &Value, provider: &str, name: &str) -> Result<()> {
+    allowed(user, &["exec"])?;
+    let exec = &user["exec"];
+    allowed(
+        exec,
+        &[
+            "apiVersion",
+            "command",
+            "args",
+            "interactiveMode",
+            "provideClusterInfo",
+        ],
+    )?;
+    ensure!(
+        exec["apiVersion"] == "client.authentication.k8s.io/v1"
+            && exec["interactiveMode"] == "Never"
+            && exec["provideClusterInfo"] == false,
+        "provider kubeconfig has invalid Lampyr exec credential settings"
+    );
+    let command = exec["command"]
+        .as_str()
+        .context("provider kubeconfig exec command must be text")?;
+    ensure!(
+        Path::new(command) == std::env::current_exe()?.as_path(),
+        "provider kubeconfig cannot execute another program"
+    );
+    let args: Vec<&str> = exec["args"]
+        .as_array()
+        .context("provider kubeconfig exec args must be an array")?
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .context("provider kubeconfig exec args must be text")
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        args.len() == 6
+            && args[0] == "auth"
+            && args[1] == "token"
+            && args[2] == "--provider"
+            && args[3] == provider
+            && args[4] == "--name"
+            && args[5] == name,
+        "provider kubeconfig has invalid Lampyr exec credential arguments"
+    );
+    Ok(())
 }
 
 fn allowed(value: &Value, keys: &[&str]) -> Result<()> {
