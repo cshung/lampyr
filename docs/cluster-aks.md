@@ -94,6 +94,7 @@ fiberdImage: ghcr.io/hyperlight-dev/lampyr/fiberd:preview@sha256:FIBERD_DIGEST
 routerImage: ghcr.io/hyperlight-dev/lampyr/fiber-router:preview@sha256:ROUTER_DIGEST
 nodeSetupImage: ghcr.io/hyperlight-dev/lampyr/azure-node-setup:preview@sha256:NODE_SETUP_DIGEST
 authenticationMode: browser
+managedEntra: true
 zygoteRegistries:
   - $REGISTRY/lampyr-templates
 EOF
@@ -177,6 +178,14 @@ Conditional Access policies still apply.
 Browser authentication is the default. For a remote or headless environment
 where the browser cannot reach the localhost callback, set
 `authenticationMode: deviceCode` in `azure.yaml` instead.
+
+`managedEntra: true` enables managed Microsoft Entra ID, disables AKS local
+accounts, enables Azure RBAC, and grants the signed-in operator AKS RBAC
+Cluster Admin. The saved kubeconfig contains a Lampyr exec credential:
+`kubectl` asks `ly` for short-lived Entra tokens from the provider's private
+Azure CLI cache. Host `kubelogin`, host `az login`, and `--admin` credentials
+are not used. Omit the setting only in subscriptions that permit the default
+local certificate account.
 
 Installation creates AKS `lampyr`, or reconciles it when it already exists.
 Nodes must provide containerd 2 and KVM through CDI. New installations use

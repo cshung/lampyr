@@ -927,6 +927,7 @@ cleanup
         self.assertIn('"$repo_root/build/ly" build "$project/services/app"', script)
         self.assertIn("LAMPYR_E2E_NODE_VM_SIZE", script)
         self.assertIn("nodeVmSize:$node_vm_size", script)
+        self.assertIn("managedEntra:true", script)
         self.assertIn('"$repo_root/build/ly" push', script)
         self.assertIn('"$repo_root/build/ly" deploy', script)
         self.assertLess(

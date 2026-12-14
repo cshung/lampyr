@@ -387,6 +387,7 @@ jq -n \
     nodeSetupImage:$node_setup,
     nodeVmSize:$node_vm_size,
     authenticationMode:$authentication_mode,
+    managedEntra:true,
     controllerManifest:$controller_manifest,
     grantImage:$grant_image,
     helperImage:$helper_image,
