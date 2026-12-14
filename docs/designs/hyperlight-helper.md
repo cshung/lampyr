@@ -227,7 +227,7 @@ it held, or Fiberd to bound how long a Fiber may go unreleased.
 
 - Each park adds a memory layer for the pages no earlier layer holds (those the
   Fiber wrote since its last snapshot), and an earlier layer stays while it
-  still backs a mapped page; hyperlight 0.19 caps a snapshot at 30 data layers.
+  still backs a mapped page; hyperlight 0.20 caps a snapshot at 30 data layers.
   A Fiber whose every park-and-resume cycle keeps pages no later cycle rewrites
   can no longer be parked after about 28 cycles; one that keeps nothing levels
   off well below the cap. A clone, which starts from the warm snapshot, is

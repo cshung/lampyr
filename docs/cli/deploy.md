@@ -63,9 +63,9 @@ longer used.
 A cluster from before this release ran snapshots in its `fiberdImage` home.
 The reinstall this release requires replaces that home with grant Pods, which
 restore snapshots with the `lampyr-hluk-helper` an installation names as
-`helperImage`; it links Hyperlight-Unikraft v0.21.0, and a release's platform
-installs its own when an install is not given one. Snapshots from v0.20.1 or
-earlier are incompatible with v0.21.0. Rebuild provider artifacts first,
+`helperImage`; it links Hyperlight-Unikraft v0.22.1, and a release's platform
+installs its own when an install is not given one. Snapshots from v0.21.0 or
+earlier are incompatible with v0.22.1. Rebuild provider artifacts first,
 since `ly cluster install` refuses ones built for an older runtime, and use
 `--provider-artifact` when the installation uses one. Then reinstall, and
 rebuild and redeploy each service.

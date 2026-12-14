@@ -117,9 +117,9 @@ snapshot, Lampyr copies the root file system and `hluk` binary to a temporary
 privileged builder Pod. The Pod creates the snapshot. Lampyr copies the
 snapshot back and deletes the Pod.
 
-The CLI library, runtime executable and kernel use Hyperlight-Unikraft v0.21.0
+The CLI library, runtime executable and kernel use Hyperlight-Unikraft v0.22.1
 release pins. Rebuild snapshots from earlier releases or custom source builds;
-v0.21.0 cannot restore snapshots from v0.20.1 or earlier. Deployment snapshots
+v0.22.1 cannot restore snapshots from v0.21.0 or earlier. Deployment snapshots
 use `linux-amd64-kvm`; native dev snapshots are separate and must not be copied
 between architectures or hypervisors.
 

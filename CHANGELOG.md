@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- `ly`, the providers and `lampyr-hluk-helper` use Hyperlight-Unikraft v0.22.1 (hyperlight-host 0.20), and build with Rust 1.95. Templates, deployment snapshots and provider artifacts from earlier releases are refused: rebuild them with `ly build`, rebuild provider artifacts, and reinstall so grant Pods get the new helper image. Provider snapshots use hyperlight-host 0.20's layout (config v6, memory layers only). A serving guest left with nothing to wait on now ends with exit status 1 instead of idling; a server waiting in `accept()` is unaffected.
 - Releases use the signed, digest-pinned Azure/fiberd v0.4.0 and Azure/fiberd-k8s-controller v0.1.0 images. Lampyr no longer builds or publishes copies of these images. Platform archives keep the matching controller install manifest and template tools.
 
 ## [0.1.1] - 2026-11-07

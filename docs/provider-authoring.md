@@ -303,7 +303,7 @@ index and manifest schema versions must be the integer `2`, not `2.0`.
 Publication validates the source graph once and revalidates its staged copy.
 Enclosing provider metadata is checked against the loader's required fields,
 types, identity, runtime, memory, capability and environment/source constraints.
-Prepared release artifacts must also use runtime version `0.21.0`, as required
+Prepared release artifacts must also use runtime version `0.22.1`, as required
 by the current CLI.
 Different runtimes, provider versions, programs or logical provider metadata
 cannot be combined. Repeated compatibility tuples, unsafe paths/symlinks, oversized inputs
@@ -530,7 +530,7 @@ Specify the minimum capabilities that each operation requires.
   "protocolVersion": 1,
   "id": "example",
   "version": "0.1.0",
-  "runtimeVersion": "0.21.0",
+  "runtimeVersion": "0.22.1",
   "memoryMiB": 512,
   "environment": {
     "PATH": "/usr/local/bin:/usr/bin:/bin"
