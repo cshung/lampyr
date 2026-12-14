@@ -48,16 +48,15 @@ const PARK_NOTE: &str = "lampyr-helper.json";
 /// The guest's timers and sockets end the wait early, and so does a
 /// KILL's nudge (nudge.rs), so this is how often an idle fiber's thread
 /// wakes for nothing, and how long a PARK waits for it at most, well
-/// inside PARK_REACH. A KILL waits as long when its nudges cannot end the
-/// wait: when the guest is not parked on a socket, or has no network, the
-/// wait is a sleep, and when nudging is off there are none. Each wake
-/// costs a W read, so a short one costs CPU for every idle fiber: at
-/// 10ms, a thousand of them took about 1.7 CPUs.
+/// inside PARK_REACH. Each wake costs a W read, so a short one costs CPU
+/// for every idle fiber: at 10ms, a thousand of them took about 1.7 CPUs.
 const IDLE_STEP: Duration = Duration::from_millis(250);
-/// How often KILL interrupts the guest and nudges its thread again, until
-/// the fiber ends: an interrupt is dropped between entries, and a nudge
-/// sent just before the thread waits is lost.
+/// How often KILL interrupts the guest again, until the fiber ends: an
+/// interrupt is dropped between entries.
 const AGAIN: Duration = Duration::from_millis(10);
+/// How long a step waits while a fiber is born, between checks that its
+/// app listens.
+const BIRTH_STEP: Duration = Duration::from_millis(2);
 /// How long a PARK waits for the fiber to take it. A fiber takes commands
 /// between steps, and a step returns only once the guest blocks, so a
 /// guest that spins never lets one in: the PARK is answered with an ERROR
@@ -388,8 +387,7 @@ fn watch_park_pausing(
 /// entries does nothing, hyperlight drops one made before an entry's guest
 /// call starts (so one made before a restore's resume entry has started
 /// does nothing either), and one made while the vCPU is not running
-/// returns false, though it still cancels the call once the vCPU runs. A
-/// nudge sent just before the thread waits is lost too.
+/// returns false, though it still cancels the call once the vCPU runs.
 /// hyperlight-unikraft asks for interrupts until one lands or the restore
 /// returns, and for none during a guest call that should run after it. A
 /// killed fiber makes no call it needs: whatever it calls next is broken
@@ -432,8 +430,6 @@ fn interrupt(shared: &Shared) -> bool {
             handle.kill();
         }
     }
-    // After the interrupt: a nudge that lands while the vCPU runs then
-    // finds the call cancelled, rather than one hyperlight runs again.
     shared.nudge.nudge();
     true
 }
@@ -1127,8 +1123,8 @@ fn restore(
                 warm_hit,
             )));
         }
-        match sandbox
-            .step(Duration::from_millis(2))
+        match crate::driver::block_on(sandbox.step_until(Instant::now() + BIRTH_STEP))
+            .context("start the guests' Tokio runtime")?
             .context("run the guest")?
         {
             Yield::Exited { status } => {
@@ -1200,9 +1196,10 @@ fn serve(
                     return ("exit:137".to_string(), None);
                 }
                 // A PARK queued ahead of a KILL. The KILL's nudge may have
-                // handed the guest an EINTR that a park would keep, so the
-                // guest is never saved once it is killed (nudge.rs), and
-                // the fiber ends as the KILL behind it would end it.
+                // dropped the guest's step, which leaves the sandbox
+                // poisoned and unfit to save, so the guest is never saved
+                // once it is killed (nudge.rs), and the fiber ends as the
+                // KILL behind it would end it.
                 Ok(Msg::Park { answer, .. }) if shared.kill.load(Ordering::Acquire) => {
                     if answer.refuse() {
                         ctl.say(format!("ERROR {fence} park: the fiber is being killed"));
@@ -1266,9 +1263,20 @@ fn serve(
                 }
             }
         }
-        let stepped = {
-            let _waiting = shared.nudge.waiting();
-            live.sandbox.step(wait)
+        // A KILL's nudge drops the step, which poisons the sandbox; the
+        // KILL is taken next, and the warm pool's restore recovers it.
+        let deadline = Instant::now() + wait;
+        let stepped = crate::driver::block_on(async {
+            tokio::select! {
+                biased;
+                () = shared.nudge.nudged() => None,
+                stepped = live.sandbox.step_until(deadline) => Some(stepped),
+            }
+        });
+        let stepped = match stepped {
+            Ok(Some(stepped)) => stepped.map_err(anyhow::Error::from),
+            Ok(None) => continue,
+            Err(e) => Err(anyhow::Error::new(e).context("start the guests' Tokio runtime")),
         };
         // W is read even after a step that only waited: one that entered
         // the guest can return the same Blocked, so the two cannot be told
@@ -1297,9 +1305,8 @@ fn serve(
             }
         };
         // A KILL ends the fiber however the guest ended. Its handle.kill()
-        // can land just before an entry and be dropped, and its nudge then
-        // hand the guest an EINTR it does not expect, which the guest can
-        // exit or fail on before the next step looks for the KILL.
+        // can land during an entry the guest then fails or exits from,
+        // before the next step looks for the KILL.
         let killed = shared.kill.load(Ordering::Acquire);
         let end = if killed { "exit:137".to_string() } else { end };
         // A PARK that arrives now is answered as the fiber ends (run).

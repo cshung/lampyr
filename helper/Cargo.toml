@@ -17,17 +17,19 @@ anyhow = "1"
 # sock_diag, and SO_COOKIE, SO_ACCEPTCONN and fstat on the guest's
 # listening sockets; already in the tree through hyperlight-unikraft.
 rustix = { version = "1", features = ["fs", "net"] }
-# SO_BINDTODEVICE, which rustix does not read, and pthread_kill and
-# sigaction, to wake a fiber's thread out of a step's wait (src/nudge.rs);
-# already in the tree through hyperlight.
+# SO_BINDTODEVICE, which rustix does not read; already in the tree
+# through hyperlight.
 libc = "0.2"
+# Drives the guests' steps (src/driver.rs) and wakes a fiber's thread out
+# of one (src/nudge.rs); already in the tree through hyperlight-unikraft.
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The library alone: the CLI's registry, TOML and archive clients are not
 # needed to restore a snapshot. The tag is the one `ly build` snapshots with
 # (cli/src/assets.rs), and the helper refuses snapshots from any other. Git,
 # not crates.io, because build.rs takes that commit from Cargo.lock.
-hyperlight-unikraft = { git = "https://github.com/hyperlight-dev/hyperlight-unikraft", tag = "v0.21.0", default-features = false }
+hyperlight-unikraft = { git = "https://github.com/hyperlight-dev/hyperlight-unikraft", tag = "v0.22.1", default-features = false }
 
 [dev-dependencies]
 # setrlimit, for the test that holds thousands of descriptors, and poll,

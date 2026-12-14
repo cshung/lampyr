@@ -20,6 +20,7 @@
 
 mod bindings;
 mod bridge;
+mod driver;
 mod facts;
 mod fiber;
 mod fleet;
@@ -216,8 +217,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let args = parse_args(args)?;
-    // Before any thread starts: see nudge::install.
-    nudge::install();
     // SAFETY: fiberd starts the helper with its end of the control
     // socketpair as fd 3, and nothing else in this process owns it.
     let ctl_file = unsafe { File::from_raw_fd(3) };

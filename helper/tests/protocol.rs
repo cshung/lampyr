@@ -945,12 +945,12 @@ fn restores_wait_for_a_slot_and_hopeless_ones_are_refused() {
 /// A PARK and a KILL sent together race, and the PARK is answered once
 /// whichever way it goes, and the fiber ends as killed. A PARK taken
 /// before the KILL is seen parks the fiber, and the KILL ends the parked
-/// fiber. One still queued when the step returns is refused, as the
-/// KILL's signal may have handed the guest an EINTR a park would keep:
-/// that is how it mostly goes, since the fiber is idle and the signal
-/// only ends its step's wait. One still queued when the step itself
-/// fails is answered as the fiber ends. Any of the three is accepted,
-/// so the race never fails the test.
+/// fiber. One still queued when the KILL arrives is refused, as the
+/// KILL's nudge may have dropped the step, which poisons the sandbox,
+/// and a park must not save a poisoned one: that is how it mostly goes,
+/// since the fiber is idle and the nudge ends its step's wait. One still
+/// queued when the step itself fails is answered as the fiber ends. Any
+/// of the three is accepted, so the race never fails the test.
 #[test]
 fn a_park_sent_with_a_kill_is_answered_and_the_fiber_killed() {
     let runs = tempfile::tempdir().unwrap();

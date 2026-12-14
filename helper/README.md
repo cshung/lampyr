@@ -207,16 +207,18 @@ without egress no fiber can reach another's port.
 - A fiber takes `PARK` and `KILL` between guest steps. An idle guest's
   step waits up to 250ms for its timers and sockets, so an idle fiber
   wakes only a few times a second. A `PARK` waits for the rest of that
-  step. A `KILL` wakes its thread at once with a signal (`SIGRTMAX`,
-  whose handler the helper installs and does nothing), unless the guest
-  is not parked on a socket or has no network, when the step is a sleep
-  the signal does not end. A `PARK` is not signalled, as the signal can
-  hand the guest an `EINTR` it does not expect, which a park would keep.
-  If the helper cannot handle `SIGRTMAX`, it says so once on stderr, and
-  a `KILL` waits out the step too. A guest that keeps running (a busy
-  loop) cannot be parked: the `PARK` is an `ERROR` after 5s and the fiber
-  keeps serving. `KILL` interrupts such a guest, and one that spins as its
-  `CLONE` or `RESUME` restores it, before it serves.
+  step. A `KILL` wakes its thread at once: the thread races each step
+  against a notification (a `tokio::sync::Notify`), and the `KILL`
+  drops the step. Dropping a step that is waiting poisons the sandbox,
+  so it can neither run nor be snapshotted until it is restored; that
+  suits a `KILL`, as the guest never runs again, and the warm pool's
+  restore clears it. A `PARK` keeps the guest, so it is not raced and
+  must never save a poisoned sandbox: a `PARK` still queued when a
+  `KILL` arrives is refused with an `ERROR`, as the `KILL` may have
+  dropped its step. A guest that keeps running (a busy loop) cannot be
+  parked: the `PARK` is an `ERROR` after 5s and the fiber keeps serving.
+  `KILL` interrupts such a guest, and one that spins as its `CLONE` or
+  `RESUME` restores it, before it serves.
 - A `PARK` that has not written its park within 14s of arriving, just
   inside fiberd's 15s wait for the answer, is an `ERROR`, and never
   `PARKED` after. When the write returns, a sync park's fiber serves again
@@ -224,7 +226,7 @@ without egress no fiber can reach another's port.
   the fiber waiting with it.
 - Each park adds a memory layer for the pages no earlier layer holds
   (those the fiber wrote since its last snapshot), and an earlier layer
-  stays while it still backs a mapped page; hyperlight 0.19 caps a
+  stays while it still backs a mapped page; hyperlight 0.20 caps a
   snapshot at 30 data layers. A fiber whose every park-and-resume cycle
   keeps pages no later cycle rewrites can no longer be parked after about
   28 cycles; one that keeps nothing levels off well below the cap. A
