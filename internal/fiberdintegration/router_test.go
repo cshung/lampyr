@@ -392,7 +392,7 @@ func TestBusyReusableFiberIsNotReleasedByIdleSweep(t *testing.T) {
 	if len(client.released) != 0 {
 		t.Fatal("an active stream/request was ended by idle cleanup")
 	}
-	finish(slotOK)
+	finish(LeaseOK)
 	router.endPool(pool, false, time.Now().Add(time.Hour))
 	router.releases.Wait()
 	if len(client.released) != 1 {

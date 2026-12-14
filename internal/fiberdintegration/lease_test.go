@@ -1,0 +1,848 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+package fiberdintegration
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	consumer "github.com/Azure/fiberd/sdk/go/client"
+	"github.com/hyperlight-dev/lampyr/internal/project"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+)
+
+type invalidReverifyEndpointHome struct {
+	*watchedCountingHome
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+type blockingValidReverifyHome struct {
+	*watchedCountingHome
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (home *blockingValidReverifyHome) Clone(
+	ctx context.Context,
+	token, session string,
+	deadline time.Duration,
+	payload []byte,
+) (consumer.Fiber, error) {
+	if home.calls.Add(1) == 2 {
+		close(home.entered)
+		<-home.release
+	}
+	return home.watchedCountingHome.Clone(ctx, token, session, deadline, payload)
+}
+
+func (home *invalidReverifyEndpointHome) Clone(
+	ctx context.Context,
+	token, session string,
+	deadline time.Duration,
+	payload []byte,
+) (consumer.Fiber, error) {
+	fiber, err := home.watchedCountingHome.Clone(ctx, token, session, deadline, payload)
+	if err != nil {
+		return fiber, err
+	}
+	if home.calls.Add(1) == 2 {
+		close(home.entered)
+		<-home.release
+		fiber.Endpoint = "not-a-fiber-endpoint"
+	}
+	return fiber, nil
+}
+
+func TestLeaseLifecycleAndCachedReuseMetrics(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	forgets := new(atomic.Int32)
+	watched := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	router.homes = forgetfulHomes{
+		testHomeResolver: testHomeResolver{client: watched},
+		forgets:          forgets,
+	}
+
+	var observed []RequestMetric
+	var obsMu sync.Mutex
+	router.Observe(func(m RequestMetric) {
+		obsMu.Lock()
+		observed = append(observed, m)
+		obsMu.Unlock()
+	})
+
+	for i := 1; i <= 5; i++ {
+		lease, failure := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/test")
+		if failure != nil {
+			t.Fatalf("request %d failed acquisition: %+v", i, failure)
+		}
+		wantKind := consumer.Create.String()
+		if i > 1 {
+			wantKind = consumer.Attach.String()
+		}
+		if lease.CloneKind != wantKind {
+			t.Fatalf("request %d CloneKind = %q, want %q", i, lease.CloneKind, wantKind)
+		}
+		if lease.EndpointHostPort == "" || strings.Contains(lease.EndpointHostPort, "://") {
+			t.Fatalf("unexpected EndpointHostPort %q", lease.EndpointHostPort)
+		}
+		lease.Finish(http.StatusOK, LeaseOK)
+		// Calling Finish a second time must be a safe no-op.
+		lease.Finish(http.StatusInternalServerError, LeaseDestroySlot)
+	}
+	if got := watched.clones.Load(); got != 1 {
+		t.Fatalf("warm cached reuse made %d Clone RPCs across 5 leases, want 1", got)
+	}
+	if hits := testutil.ToFloat64(reuseCacheTotal.WithLabelValues(revision.Namespace, revision.Revision, "hit")); hits != 4 {
+		t.Fatalf("reuse_cache_total{result=hit} = %v, want 4", hits)
+	}
+	if misses := testutil.ToFloat64(reuseCacheTotal.WithLabelValues(revision.Namespace, revision.Revision, "miss")); misses != 1 {
+		t.Fatalf("reuse_cache_total{result=miss} = %v, want 1", misses)
+	}
+
+	// Single-seat client cancellation forces next request through Clone(ATTACH)
+	// without forgetting the Home Pod.
+	cancelLease, failure := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/canceled")
+	if failure != nil {
+		t.Fatalf("failed acquisition before cancel: %+v", failure)
+	}
+	cancelLease.Finish(499, LeaseClientCanceled)
+	if forgets.Load() != 0 {
+		t.Fatalf("client cancel forgot healthy home %d times, want 0", forgets.Load())
+	}
+
+	reverified, failure := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/reverify")
+	if failure != nil {
+		t.Fatalf("failed acquisition on reverify: %+v", failure)
+	}
+	defer reverified.Finish(http.StatusOK, LeaseOK)
+	if got := watched.clones.Load(); got != 2 {
+		t.Fatalf("Clone RPCs after client cancel reverify = %d, want 2", got)
+	}
+	reverified.Finish(http.StatusOK, LeaseOK)
+
+	// Cached upstream failure invalidates cached endpoint without forgetting home.
+	cachedAgain, failure := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/broken")
+	if failure != nil {
+		t.Fatalf("failed acquisition before upstream failure: %+v", failure)
+	}
+	cachedAgain.Finish(http.StatusBadGateway, LeaseUpstreamFailed)
+	if forgets.Load() != 0 {
+		t.Fatalf("cached upstream failure forgot home %d times, want 0", forgets.Load())
+	}
+
+	nextLease, failure := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/recovered")
+	if failure != nil {
+		t.Fatalf("failed acquisition after recovery: %+v", failure)
+	}
+	nextLease.Finish(http.StatusOK, LeaseOK)
+	if got := watched.clones.Load(); got != 3 {
+		t.Fatalf("Clone RPCs after upstream failure recovery = %d, want 3", got)
+	}
+
+	obsMu.Lock()
+	totalObserved := len(observed)
+	obsMu.Unlock()
+	if totalObserved != 9 {
+		t.Fatalf("observed %d RequestMetrics, want 9 (one per Lease despite duplicate Finish calls)", totalObserved)
+	}
+
+	// BeginUpgradeAcquisition synchronously re-verifies cached reuse slots via
+	// Clone(ATTACH) and records result="reverify".
+	upLease, failure := router.BeginUpgradeAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/ws")
+	if failure != nil {
+		t.Fatalf("BeginUpgradeAcquisition failed: %+v", failure)
+	}
+	upLease.Finish(http.StatusOK, LeaseOK)
+	if got := watched.clones.Load(); got != 4 {
+		t.Fatalf("Clone RPCs after BeginUpgradeAcquisition = %d, want 4", got)
+	}
+	// Cached lease exposes Cached()=true and supports on-demand Reverify() when a
+	// caller's per-Fiber connection pool misses.
+	missLease, failure := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/pool-miss")
+	if failure != nil {
+		t.Fatalf("BeginAcquisition failed: %+v", failure)
+	}
+	defer missLease.Finish(http.StatusOK, LeaseOK)
+	if !missLease.Cached() {
+		t.Fatal("expected Cached()=true on warm reuse lease")
+	}
+	verifiedSnap, revFail := missLease.Reverify(context.Background())
+	if revFail != nil || verifiedSnap.EndpointHostPort == "" {
+		t.Fatalf("Lease.Reverify failed: snap=%+v fail=%+v", verifiedSnap, revFail)
+	}
+	if missLease.Cached() {
+		t.Fatal("expected Cached()=false after Reverify")
+	}
+	missLease.Finish(http.StatusOK, LeaseOK)
+	if got := watched.clones.Load(); got != 5 {
+		t.Fatalf("Clone RPCs after Lease.Reverify = %d, want 5", got)
+	}
+	if rev := testutil.ToFloat64(reuseCacheTotal.WithLabelValues(revision.Namespace, revision.Revision, "reverify")); rev != 2 {
+		t.Fatalf("reuse_cache_total{result=reverify} = %v, want 2", rev)
+	}
+
+	// Concurrent Reverify vs Finish on cached leases must never race or leak proxying/busy gauges.
+	for range 10 {
+		raceLease, raceFail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/race-rev-fin")
+		if raceFail != nil {
+			t.Fatal(raceFail)
+		}
+		var rwg sync.WaitGroup
+		rwg.Go(func() { _, _ = raceLease.Reverify(context.Background()) })
+		rwg.Go(func() { raceLease.Finish(http.StatusOK, LeaseOK) })
+		rwg.Wait()
+	}
+	if busy := testutil.ToFloat64(fibersBusy.WithLabelValues(revision.Namespace, revision.Revision)); busy != 0 {
+		t.Fatalf("fibers_busy leaked after concurrent Reverify/Finish = %v, want 0", busy)
+	}
+}
+
+func TestRevisionsReturnsIndependentConcurrencyPointers(t *testing.T) {
+	router, _, revision := routerFixture(t, project.ExecutionReuse)
+	key := revision.Namespace + "/" + revision.Revision
+	concurrency := int64(0)
+	target := 70.0
+	router.mu.Lock()
+	configured := router.revisions[key]
+	configured.ContainerConcurrency = &concurrency
+	configured.TargetConcurrency = &target
+	router.revisions[key] = configured
+	router.mu.Unlock()
+
+	snapshot := router.Revisions()
+	*snapshot[key].ContainerConcurrency = 4
+	*snapshot[key].TargetConcurrency = 2
+
+	router.mu.RLock()
+	live := router.revisions[key]
+	router.mu.RUnlock()
+	if *live.ContainerConcurrency != 0 || *live.TargetConcurrency != 70 {
+		t.Fatalf(
+			"mutating snapshot changed live route: containerConcurrency=%d targetConcurrency=%v",
+			*live.ContainerConcurrency,
+			*live.TargetConcurrency,
+		)
+	}
+}
+
+func TestLeaseDeadlineMatchesEarlierClientDeadline(t *testing.T) {
+	router, _, revision := routerFixture(t, project.ExecutionFresh)
+	clientDeadline := time.Now().Add(2 * time.Second)
+	clientCtx, cancel := context.WithDeadline(context.Background(), clientDeadline)
+	defer cancel()
+
+	lease, failure := router.BeginAcquisition(
+		clientCtx,
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/short-client-deadline",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer lease.Finish(http.StatusOK, LeaseOK)
+
+	contextDeadline, ok := lease.Context().Deadline()
+	if !ok {
+		t.Fatal("Lease.Context has no deadline")
+	}
+	if delta := lease.Deadline.Sub(contextDeadline); delta < -time.Millisecond || delta > time.Millisecond {
+		t.Fatalf("Lease.Deadline differs from context deadline by %v", delta)
+	}
+	if delta := lease.Deadline.Sub(clientDeadline); delta < -time.Millisecond || delta > time.Millisecond {
+		t.Fatalf("Lease.Deadline differs from client deadline by %v", delta)
+	}
+}
+
+func TestLeaseDestroyOutcomeWinsConcurrentFinishDuringReverify(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	home := &invalidReverifyEndpointHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: client},
+			status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+			live:              true,
+		},
+		entered: entered,
+		release: release,
+	}
+	router.homes = testHomeResolver{client: home}
+
+	warm, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/warm",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	warm.Finish(http.StatusOK, LeaseOK)
+
+	lease, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if !lease.Cached() {
+		t.Fatal("expected cached lease before reverify")
+	}
+
+	reverifyDone := make(chan *AcquireFailure, 1)
+	go func() {
+		_, failed := lease.Reverify(context.Background())
+		reverifyDone <- failed
+	}()
+	<-entered
+	finishDone := make(chan struct{})
+	go func() {
+		lease.Finish(http.StatusOK, LeaseOK)
+		close(finishDone)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		lease.mu.Lock()
+		finishing := lease.finished
+		lease.mu.Unlock()
+		if finishing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Finish did not claim the Lease before reverify completed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	unblock()
+
+	if failed := <-reverifyDone; failed == nil || failed.Status != http.StatusBadGateway {
+		t.Fatalf("reverify failure = %+v, want 502", failed)
+	}
+	<-finishDone
+
+	next, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/after-race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer next.Finish(http.StatusOK, LeaseOK)
+	if next.CloneKind != consumer.Create.String() {
+		t.Fatalf("next CloneKind = %q, want CREATE after invalid slot destruction", next.CloneKind)
+	}
+}
+
+func TestLeaseZeroStatusDestroyCannotBeDowngradedWhileReverifyFinishes(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	home := &blockingValidReverifyHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: client},
+			status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+			live:              true,
+		},
+		entered: entered,
+		release: release,
+	}
+	router.homes = testHomeResolver{client: home}
+
+	warm, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/warm-zero-status",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	warm.Finish(http.StatusOK, LeaseOK)
+
+	lease, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/zero-status-race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+
+	reverifyDone := make(chan struct{})
+	go func() {
+		_, _ = lease.Reverify(context.Background())
+		close(reverifyDone)
+	}()
+	<-entered
+
+	destroyDone := make(chan struct{})
+	go func() {
+		lease.Finish(0, LeaseDestroySlot)
+		close(destroyDone)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		lease.mu.Lock()
+		finishing := lease.finished
+		lease.mu.Unlock()
+		if finishing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("destroy Finish did not claim the Lease")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// This is the completion merge performed before a later concurrent Finish
+	// blocks on the first call's sync.Once.
+	lease.mergeFinish(http.StatusOK, LeaseOK)
+	unblock()
+	<-reverifyDone
+	<-destroyDone
+
+	next, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/after-zero-status-race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer next.Finish(http.StatusOK, LeaseOK)
+	if next.CloneKind != consumer.Create.String() {
+		t.Fatalf("next CloneKind = %q, want CREATE after zero-status destroy", next.CloneKind)
+	}
+}
+
+func TestLeaseMultiConcurrentCoalescing(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	poolKey := revision.Namespace + "/" + revision.Revision
+	zero := int64(0)
+	target := 8.0
+	router.mu.Lock()
+	rev := router.revisions[poolKey]
+	rev.ContainerConcurrency = &zero
+	rev.TargetConcurrency = &target
+	router.revisions[poolKey] = rev
+	router.mu.Unlock()
+
+	baseHome := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	releaseCold := make(chan struct{})
+	var releaseColdOnce sync.Once
+	unblockCold := func() { releaseColdOnce.Do(func() { close(releaseCold) }) }
+	t.Cleanup(unblockCold)
+	var entered atomic.Int32
+	bothEntered := make(chan struct{})
+	home := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			if entered.Add(1) == 2 {
+				close(bothEntered)
+			}
+			select {
+			case <-releaseCold:
+			case <-ctx.Done():
+			}
+		},
+	}
+	router.homes = testHomeResolver{client: home}
+
+	const concurrency = 16
+	var wg sync.WaitGroup
+	errs := make(chan string, concurrency)
+	allLeased := make(chan struct{})
+	var leasedCount atomic.Int32
+	barrier := make(chan struct{})
+	var barrierOnce sync.Once
+	unblockBarrier := func() { barrierOnce.Do(func() { close(barrier) }) }
+	t.Cleanup(unblockBarrier)
+	for range concurrency {
+		wg.Go(func() {
+			l, fail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/multi")
+			if fail != nil {
+				errs <- fmt.Sprintf("%+v", fail)
+				return
+			}
+			if !l.AllowConcurrent {
+				errs <- "expected AllowConcurrent=true on multi-concurrent reuse lease"
+			}
+			if leasedCount.Add(1) == concurrency {
+				close(allLeased)
+			}
+			<-barrier
+			l.Finish(http.StatusOK, LeaseOK)
+		})
+	}
+	select {
+	case <-bothEntered:
+	case e := <-errs:
+		unblockCold()
+		unblockBarrier()
+		t.Fatalf("cold clone failed before both slots entered: %s", e)
+	case <-time.After(2 * time.Second):
+		unblockCold()
+		unblockBarrier()
+		t.Fatal("timed out waiting for both cold Clone RPCs to enter")
+	}
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		router.mu.RLock()
+		pool := router.pools[poolKey]
+		router.mu.RUnlock()
+		var active int
+		if pool != nil {
+			pool.mu.Lock()
+			for _, s := range pool.slots {
+				active += s.active
+			}
+			pool.mu.Unlock()
+		}
+		if active == concurrency {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			unblockCold()
+			unblockBarrier()
+			t.Fatalf("timed out waiting for %d seats to join 2 slots (got %d)", concurrency, active)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	unblockCold()
+	select {
+	case <-allLeased:
+	case e := <-errs:
+		unblockBarrier()
+		t.Fatalf("multi-concurrent lease failed before barrier: %s", e)
+	case <-time.After(2 * time.Second):
+		unblockBarrier()
+		t.Fatalf("timed out waiting for %d leases to complete acquisition", concurrency)
+	}
+	if busy := testutil.ToFloat64(fibersBusy.WithLabelValues(revision.Namespace, revision.Revision)); busy != 2 {
+		unblockBarrier()
+		t.Fatalf("fibers_busy during 16 concurrent leases = %v, want 2", busy)
+	}
+	unblockBarrier()
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("multi-concurrent lease failed: %s", e)
+	}
+	if got := baseHome.clones.Load(); got != 2 {
+		t.Fatalf("Clone RPCs for 16 concurrent leases across 2 slots = %d, want 2", got)
+	}
+	if busy := testutil.ToFloat64(fibersBusy.WithLabelValues(revision.Namespace, revision.Revision)); busy != 0 {
+		t.Fatalf("fibers_busy after leases finished = %v, want 0", busy)
+	}
+}
+
+func TestLeaseWebSocketSessionMetrics(t *testing.T) {
+	router, _, revision := routerFixture(t, project.ExecutionFresh)
+
+	// 1. Clean client-closed WebSocket session -> outcome="closed".
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	l1, f1 := router.BeginAcquisition(clientCtx, revision.Namespace, revision.Revision, http.MethodGet, "/ws")
+	if f1 != nil {
+		t.Fatal(f1)
+	}
+	l1.OnWebSocketSwitch()
+	if active := testutil.ToFloat64(websocketSessions.WithLabelValues(revision.Namespace, revision.Revision)); active != 1 {
+		t.Fatalf("websocket_sessions while open = %v, want 1", active)
+	}
+	cancelClient()
+	l1.Finish(http.StatusSwitchingProtocols, LeaseClientCanceled)
+	if active := testutil.ToFloat64(websocketSessions.WithLabelValues(revision.Namespace, revision.Revision)); active != 0 {
+		t.Fatalf("websocket_sessions after Finish = %v, want 0", active)
+	}
+
+	// 2. Upstream error on WebSocket -> outcome="error".
+	l2, f2 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/ws")
+	if f2 != nil {
+		t.Fatal(f2)
+	}
+	l2.OnWebSocketSwitch()
+	l2.Finish(http.StatusBadGateway, LeaseUpstreamFailed)
+	// Calling OnWebSocketSwitch after Finish must not leak websocket_sessions.
+	l2.OnWebSocketSwitch()
+	if active := testutil.ToFloat64(websocketSessions.WithLabelValues(revision.Namespace, revision.Revision)); active != 0 {
+		t.Fatalf("websocket_sessions leaked after late OnWebSocketSwitch = %v, want 0", active)
+	}
+
+	body := scrape()
+	for _, want := range []string{
+		fmt.Sprintf(`lampyr_router_websocket_session_duration_seconds_count{namespace=%q,outcome="closed",revision=%q} 1`, revision.Namespace, revision.Revision),
+		fmt.Sprintf(`lampyr_router_websocket_session_duration_seconds_count{namespace=%q,outcome="error",revision=%q} 1`, revision.Namespace, revision.Revision),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing metric %s in:\n%s", want, lines(body, revision.Revision))
+		}
+	}
+
+	// 3. Concurrent OnWebSocketSwitch vs Finish must be race-free and end at 0.
+	l3, f3 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/ws-race")
+	if f3 != nil {
+		t.Fatal(f3)
+	}
+	var rwg sync.WaitGroup
+	rwg.Go(func() { l3.OnWebSocketSwitch() })
+	rwg.Go(func() { l3.Finish(http.StatusOK, LeaseOK) })
+	rwg.Wait()
+	if active := testutil.ToFloat64(websocketSessions.WithLabelValues(revision.Namespace, revision.Revision)); active != 0 {
+		t.Fatalf("websocket_sessions after concurrent switch/finish = %v, want 0", active)
+	}
+}
+
+func TestProbeHandlerReadinessAndProxyRejection(t *testing.T) {
+	router, _, revision := routerFixture(t, project.ExecutionFresh)
+	h := router.ProbeHandler()
+
+	healthRec := httptest.NewRecorder()
+	h.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("/healthz status = %d, want 200", healthRec.Code)
+	}
+
+	router.SetReady(false)
+	notReadyRec := httptest.NewRecorder()
+	h.ServeHTTP(notReadyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if notReadyRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz when SetReady(false) = %d, want 503", notReadyRec.Code)
+	}
+
+	router.SetReady(true)
+	readyRec := httptest.NewRecorder()
+	h.ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if readyRec.Code != http.StatusOK {
+		t.Fatalf("/readyz when SetReady(true) = %d, want 200", readyRec.Code)
+	}
+
+	genRec := httptest.NewRecorder()
+	h.ServeHTTP(genRec, httptest.NewRequest(http.MethodGet, "/__lampyr_config_gen/42", nil))
+	if genRec.Code != http.StatusOK {
+		t.Fatalf("/__lampyr_config_gen/42 = %d, want 200", genRec.Code)
+	}
+
+	proxyReq := revisionRequest(http.MethodGet, "/secret", revision)
+	proxyRec := httptest.NewRecorder()
+	h.ServeHTTP(proxyRec, proxyReq)
+	if proxyRec.Code != http.StatusNotFound {
+		t.Fatalf("ProbeHandler served proxy request with status %d, want 404", proxyRec.Code)
+	}
+
+	// Controller-driven NewRouter(homes, "") must start unready until SetReady(true).
+	ctrlRouter, err := NewRouter(testHomeResolver{client: &testFiberClient{}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlRouter.Close()
+	ctrlRec := httptest.NewRecorder()
+	ctrlRouter.ProbeHandler().ServeHTTP(ctrlRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ctrlRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("NewRouter(homes, \"\") /readyz = %d before initial sync, want 503", ctrlRec.Code)
+	}
+}
+
+func TestLeaseReverifyPostFinishStageAndServerSpanKind(t *testing.T) {
+	spanRecorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	revEntered := make(chan struct{})
+	releaseRev := make(chan struct{})
+	var blockNext atomic.Bool
+	baseHome := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	var reverifySawSpan atomic.Bool
+	gated := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			if trace.SpanFromContext(ctx).SpanContext().IsValid() {
+				reverifySawSpan.Store(true)
+			}
+			if blockNext.CompareAndSwap(true, false) {
+				close(revEntered)
+				select {
+				case <-releaseRev:
+				case <-ctx.Done():
+				}
+			}
+		},
+	}
+	router.homes = testHomeResolver{client: gated}
+
+	// Warm slot so subsequent BeginAcquisition returns a cached Lease.
+	warm, fail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/warm")
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	warm.Finish(http.StatusOK, LeaseOK)
+
+	// Verify SpanKindServer on lampyr.router.request.
+	var foundServerSpan bool
+	for _, sp := range spanRecorder.Ended() {
+		if sp.Name() == "lampyr.router.request" {
+			foundServerSpan = true
+			if sp.SpanKind() != trace.SpanKindServer {
+				t.Fatalf("lampyr.router.request SpanKind = %v, want SpanKindServer", sp.SpanKind())
+			}
+		}
+	}
+	if !foundServerSpan {
+		t.Fatal("missing lampyr.router.request span")
+	}
+
+	// 1. After Reverify succeeds and Finish runs, calling Reverify again must fail.
+	l1, fail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/post-finish")
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	defer l1.Finish(http.StatusOK, LeaseOK)
+	// Verify idleOnly pool miss helper rejects unpooled cached dial before Reverify,
+	// and WithFiberPoolContext(..., false) clears idleOnly on a derived context.
+	missCtx := WithFiberPoolContext(l1.Context(), l1.FiberID, true)
+	guardedBody, wasRead := NewVerifyBodyGuard(http.NoBody)
+	missReq, err := http.NewRequestWithContext(missCtx, http.MethodGet, "http://"+l1.EndpointHostPort+"/probe", guardedBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rtErr := router.HTTP1Transport().RoundTrip(missReq); !IsCachedPoolMiss(rtErr) || wasRead() {
+		t.Fatalf("idleOnly RoundTrip err = %v wasRead=%v, want IsCachedPoolMiss", rtErr, wasRead())
+	}
+	reverifySawSpan.Store(false)
+	revSnap1, revFail := l1.Reverify(context.Background())
+	if revFail != nil {
+		t.Fatalf("initial Reverify failed: %+v", revFail)
+	}
+	if !reverifySawSpan.Load() {
+		t.Fatal("Reverify dropped acquisition trace span from Clone context")
+	}
+	retryCtx := WithFiberPoolContext(missCtx, revSnap1.FiberID, false)
+	retryReq, err := http.NewRequestWithContext(retryCtx, http.MethodGet, "http://"+revSnap1.EndpointHostPort+"/probe", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryResp, rtErr := router.HTTP1Transport().RoundTrip(retryReq)
+	if rtErr != nil {
+		t.Fatalf("RoundTrip after clearing idleOnly failed: %v", rtErr)
+	}
+	_ = retryResp.Body.Close()
+	l1.Finish(http.StatusOK, LeaseOK)
+	if _, postFail := l1.Reverify(context.Background()); postFail == nil {
+		t.Fatal("Reverify after Finish succeeded on a finished Lease")
+	}
+
+	// 2. Evict session in fake client so Reverify creates a replacement Fiber
+	// (Kind=CREATE, new ID/Endpoint) and verify stage proxy -> acquire -> proxy.
+	client.mu.Lock()
+	clear(client.sessions)
+	client.mu.Unlock()
+
+	l2, fail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/stage-and-meta")
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	origID := l2.FiberID
+	origHost := l2.EndpointHostPort
+	blockNext.Store(true)
+	type revOut struct {
+		snap ReverifiedLease
+		fail *AcquireFailure
+	}
+	revCh := make(chan revOut, 1)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		s, rf := l2.Reverify(context.Background())
+		revCh <- revOut{snap: s, fail: rf}
+	}()
+	<-revEntered
+	if !l2.Cached() {
+		close(releaseRev)
+		t.Fatal("Cached() turned false while Reverify was still in flight")
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "acquire")); got != 1 {
+		close(releaseRev)
+		t.Fatalf("requests_in_flight{stage=acquire} during Reverify = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "proxy")); got != 0 {
+		close(releaseRev)
+		t.Fatalf("requests_in_flight{stage=proxy} during Reverify = %v, want 0", got)
+	}
+	close(releaseRev)
+	out := <-revCh
+	if out.fail != nil {
+		l2.Finish(http.StatusBadGateway, LeaseDestroySlot)
+		t.Fatalf("Reverify failed: %+v", out.fail)
+	}
+	if out.snap.FiberID == "" || out.snap.FiberID == origID || out.snap.EndpointHostPort == "" || out.snap.EndpointHostPort == origHost || out.snap.CloneKind != consumer.Create.String() {
+		l2.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("Reverify snapshot = %+v, want new FiberID (!=%s), new host (!=%s), Kind=CREATE", out.snap, origID, origHost)
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "proxy")); got != 1 {
+		l2.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("requests_in_flight{stage=proxy} after Reverify = %v, want 1", got)
+	}
+	l2.Finish(http.StatusOK, LeaseOK)
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "proxy")); got != 0 {
+		t.Fatalf("requests_in_flight{stage=proxy} after Finish = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "acquire")); got != 0 {
+		t.Fatalf("requests_in_flight{stage=acquire} after Finish = %v, want 0", got)
+	}
+}

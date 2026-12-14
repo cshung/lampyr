@@ -754,13 +754,13 @@ func TestCachedReuseDetectsExitPlusBirthPortReuseViaDepartureInvariant(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	f1(slotOK)
+	f1(LeaseOK)
 
 	_, f2, err := router.acquire(context.Background(), context.Background(), revision.Namespace, revision.Revision, policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f2(slotOK)
+	f2(LeaseOK)
 	if got := watched.clones.Load(); got != 1 {
 		t.Fatalf("clones = %d, want 1", got)
 	}
@@ -776,7 +776,7 @@ func TestCachedReuseDetectsExitPlusBirthPortReuseViaDepartureInvariant(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	f3(slotOK)
+	f3(LeaseOK)
 	if got := watched.clones.Load(); got != 2 {
 		t.Fatalf("cached reuse failed to detect exit+birth departure increment: clones = %d, want 2", got)
 	}
@@ -796,9 +796,9 @@ func TestDestroyedSlotWakesQueuedWaiterImmediately(t *testing.T) {
 	if err1 != nil || err2 != nil {
 		t.Fatalf("initial acquisitions failed: %v, %v", err1, err2)
 	}
-	defer f2(slotOK)
+	defer f2(LeaseOK)
 
-	woke := make(chan func(slotOutcome), 1)
+	woke := make(chan func(LeaseOutcome), 1)
 	errs := make(chan error, 1)
 	go func() {
 		_, f3, err3 := router.acquire(context.Background(), context.Background(), revision.Namespace, revision.Revision, policy, nil)
@@ -810,13 +810,13 @@ func TestDestroyedSlotWakesQueuedWaiterImmediately(t *testing.T) {
 	}()
 	time.Sleep(25 * time.Millisecond)
 
-	f1(slotDestroy)
+	f1(LeaseDestroySlot)
 
 	select {
 	case err3 := <-errs:
 		t.Fatalf("queued waiter failed when slot was destroyed: %v", err3)
 	case f3 := <-woke:
-		f3(slotOK)
+		f3(LeaseOK)
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("queued waiter was not woken when busy slot was destroyed")
 	}
@@ -877,7 +877,7 @@ func TestReusePoolRejectsOverflowWithoutChangingQueueOrLeakingHolds(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	var finishes []func(slotOutcome)
+	var finishes []func(LeaseOutcome)
 	for range 2 {
 		_, finish, err := router.acquire(t.Context(), t.Context(), revision.Namespace, revision.Revision, policy, nil)
 		if err != nil {
@@ -899,7 +899,7 @@ func TestReusePoolRejectsOverflowWithoutChangingQueueOrLeakingHolds(t *testing.T
 		pool.waiters = nil
 		pool.mu.Unlock()
 		for _, finish := range finishes {
-			finish(slotDestroy)
+			finish(LeaseDestroySlot)
 		}
 	}()
 	beforeHolds, beforeDrops := home.holds.Load(), home.drops.Load()
@@ -960,7 +960,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	var initial sync.Once
-	defer initial.Do(func() { finish(slotOK) })
+	defer initial.Do(func() { finish(LeaseOK) })
 	pool := router.pools[revision.Namespace+"/"+revision.Revision]
 	type result struct {
 		index int
@@ -981,7 +981,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer finish(slotOK)
+			defer finish(LeaseOK)
 			select {
 			case <-release[i]:
 			case <-ctx.Done():
@@ -1000,7 +1000,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	initial.Do(func() { finish(slotOK) })
+	initial.Do(func() { finish(LeaseOK) })
 	for want := range release {
 		select {
 		case got := <-acquired:
@@ -2713,26 +2713,26 @@ func TestSharedFlightInitiatorHonorsRequestDeadlineAndReverifySwitchesUnproxiedH
 		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
 	)
 	if err != nil {
-		finishDelayed(slotOK)
+		finishDelayed(LeaseOK)
 		t.Fatal(err)
 	}
 	clonesBeforeEarlier := baseHome.clones.Load()
 	if _, _, err := reverifyEarlier(context.Background(), nil); err != nil {
-		finishEarlier(slotOK)
-		finishDelayed(slotOK)
+		finishEarlier(LeaseOK)
+		finishDelayed(LeaseOK)
 		t.Fatal(err)
 	}
-	finishEarlier(slotOK)
+	finishEarlier(LeaseOK)
 	clonesAfterEarlier := baseHome.clones.Load()
 	if clonesAfterEarlier != clonesBeforeEarlier+1 {
-		finishDelayed(slotOK)
+		finishDelayed(LeaseOK)
 		t.Fatalf("earlier reverify clones = %d, want %d", clonesAfterEarlier, clonesBeforeEarlier+1)
 	}
 	if _, _, err := reverifyDelayed(context.Background(), nil); err != nil {
-		finishDelayed(slotOK)
+		finishDelayed(LeaseOK)
 		t.Fatal(err)
 	}
-	finishDelayed(slotOK)
+	finishDelayed(LeaseOK)
 	if got := baseHome.clones.Load(); got != clonesAfterEarlier+1 {
 		t.Fatalf("delayed reverify clones = %d, want %d (must run Clone instead of skipping)", got, clonesAfterEarlier+1)
 	}
@@ -2773,7 +2773,7 @@ func TestSharedFlightInitiatorHonorsRequestDeadlineAndReverifySwitchesUnproxiedH
 		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
 	)
 	if err != nil {
-		finShort(slotOK)
+		finShort(LeaseOK)
 		t.Fatal(err)
 	}
 	shortCtx, cancelShort := context.WithTimeout(context.Background(), 80*time.Millisecond)
@@ -2815,13 +2815,13 @@ func TestSharedFlightInitiatorHonorsRequestDeadlineAndReverifySwitchesUnproxiedH
 		close(releaseRevBlock)
 		t.Fatal("reverify initiator blocked past its 80ms context deadline")
 	}
-	finShort(slotClientCanceled)
+	finShort(LeaseClientCanceled)
 	close(releaseRevBlock)
 	if rerr := <-revFollowDone; rerr != nil {
-		finFollow(slotDestroy)
+		finFollow(LeaseDestroySlot)
 		t.Fatalf("reverify follower error = %v, want nil", rerr)
 	}
-	finFollow(slotOK)
+	finFollow(LeaseOK)
 	if got := baseHome.clones.Load(); got != clonesBeforeSharedRev+1 {
 		t.Fatalf("shared reverify clones = %d, want %d", got, clonesBeforeSharedRev+1)
 	}
@@ -2866,7 +2866,7 @@ func TestSharedFlightInitiatorHonorsRequestDeadlineAndReverifySwitchesUnproxiedH
 		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
 	)
 	if err != nil {
-		fin1(slotOK)
+		fin1(LeaseOK)
 		t.Fatal(err)
 	}
 	failEntered := make(chan struct{})
@@ -2918,17 +2918,17 @@ func TestSharedFlightInitiatorHonorsRequestDeadlineAndReverifySwitchesUnproxiedH
 	}
 	close(allowFail)
 	if err1 := <-rev1Err; err1 != nil {
-		fin1(slotDestroy)
-		fin2(slotDestroy)
+		fin1(LeaseDestroySlot)
+		fin2(LeaseDestroySlot)
 		t.Fatalf("rev1 error = %v, want nil after switching to Home B", err1)
 	}
 	if err2 := <-rev2Err; err2 != nil {
-		fin1(slotOK)
-		fin2(slotDestroy)
+		fin1(LeaseOK)
+		fin2(LeaseDestroySlot)
 		t.Fatalf("rev2 error = %v, want nil after switching to Home B", err2)
 	}
-	fin1(slotOK)
-	fin2(slotOK)
+	fin1(LeaseOK)
+	fin2(LeaseOK)
 	if err := router.Close(); err != nil {
 		t.Fatal(err)
 	}
