@@ -15,16 +15,15 @@ use crate::runtime::PAYLOAD_LIMIT;
 
 const INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-const CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v5+json";
+const CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v6+json";
 pub(crate) const MEMORY: &str = "application/vnd.hyperlight.snapshot.memory.v2";
-const TRANSPORT: &str = "application/vnd.hyperlight.snapshot.transport.v1";
-/// hyperlight-host 0.19 writes a snapshot's memory as up to 30 data layers
+/// hyperlight-host 0.20 writes a snapshot's memory as up to 30 data layers
 /// (its MAX_SNAPSHOT_LAYERS), plus one blob of page tables alone when no
-/// data layer holds them, followed by one transport layer.
+/// data layer holds them. Its config v6 has no transport layer: the
+/// transport state is in memory.
 const MAX_MEMORY_LAYERS: usize = 31;
 /// What a snapshot's memory layers may total.
 const MEMORY_LIMIT: u64 = 4 << 30;
-const TRANSPORT_LIMIT: u64 = 2 << 20;
 const ARCH: &str = "dev.hyperlight.snapshot.arch";
 const HYPERVISOR: &str = "dev.hyperlight.snapshot.hypervisor";
 const CPU_VENDOR: &str = "dev.hyperlight.snapshot.cpu.vendor";
@@ -228,18 +227,17 @@ fn verify_blob(directory: &Dir, descriptor: &OciDescriptor, limit: u64) -> Resul
 
 impl SnapshotManifest {
     pub(crate) fn validate(&self) -> Result<()> {
-        let memory = self.layers.len().saturating_sub(1);
         ensure!(
             self.schema_version == 2
                 && self.media_type == MANIFEST
                 && self.artifact_type == CONFIG
                 && self.config.media_type == CONFIG
-                && (1..=MAX_MEMORY_LAYERS).contains(&memory)
-                && self.layers[..memory].iter().all(|l| l.media_type == MEMORY)
-                && self.layers[memory].media_type == TRANSPORT,
+                && (1..=MAX_MEMORY_LAYERS).contains(&self.layers.len())
+                && self.layers.iter().all(|l| l.media_type == MEMORY),
             "unsupported selected provider snapshot OCI manifest"
         );
-        let total = self.layers[..memory]
+        let total = self
+            .layers
             .iter()
             .try_fold(0_u64, |total, l| total.checked_add(l.size));
         ensure!(
@@ -250,19 +248,9 @@ impl SnapshotManifest {
     }
 
     /// Every layer of a validated manifest, with the size limit its
-    /// descriptor is checked against: the memory layers, then transport.
+    /// descriptor is checked against: every one is memory.
     pub(crate) fn blobs(&self) -> impl Iterator<Item = (&OciDescriptor, u64)> {
-        let memory = self.layers.len().saturating_sub(1);
-        self.layers.iter().enumerate().map(move |(i, layer)| {
-            (
-                layer,
-                if i < memory {
-                    MEMORY_LIMIT
-                } else {
-                    TRANSPORT_LIMIT
-                },
-            )
-        })
+        self.layers.iter().map(|layer| (layer, MEMORY_LIMIT))
     }
 
     pub(crate) fn validate_config(&self, bytes: &[u8], host: &HostCompatibility) -> Result<()> {
@@ -483,53 +471,50 @@ mod tests {
         }
     }
 
-    /// hyperlight-host 0.19 splits a snapshot's memory into layers, 30 of
-    /// data and one of page tables at most, and ends with its transport:
-    /// every layer is checked against its limit.
+    /// hyperlight-host 0.20 splits a snapshot's memory into layers, 30 of
+    /// data and one of page tables at most, and has no transport layer:
+    /// every layer is checked against the memory limit.
     #[test]
-    fn memory_in_layers_then_one_transport_is_accepted() {
+    fn memory_in_layers_is_accepted() {
         for count in [1, 2, 30, 31] {
-            let mut layers = vec![layer(MEMORY, 1); count];
-            layers.push(layer(TRANSPORT, 1));
-            let manifest = manifest(layers);
+            let manifest = manifest(vec![layer(MEMORY, 1); count]);
             manifest.validate().unwrap();
             let limits: Vec<u64> = manifest.blobs().map(|(_, limit)| limit).collect();
-            let mut want = vec![MEMORY_LIMIT; count];
-            want.push(TRANSPORT_LIMIT);
-            assert_eq!(limits, want);
+            assert_eq!(limits, vec![MEMORY_LIMIT; count]);
         }
     }
 
     #[test]
     fn other_layer_layouts_are_refused() {
         let memory = || layer(MEMORY, 1);
-        let transport = || layer(TRANSPORT, 1);
+        let transport = || layer("application/vnd.hyperlight.snapshot.transport.v1", 1);
         for (name, layers) in [
             ("no layers", vec![]),
-            ("no memory", vec![transport()]),
-            ("no transport", vec![memory(), memory()]),
-            ("transport first", vec![transport(), memory()]),
-            (
-                "too many memory layers",
-                [vec![memory(); 32], vec![transport()]].concat(),
-            ),
+            ("only a transport", vec![transport()]),
+            ("an older transport layer", vec![memory(), transport()]),
+            ("too many memory layers", vec![memory(); 32]),
             (
                 "an older memory layer",
-                vec![
-                    layer("application/vnd.hyperlight.snapshot.memory.v1", 1),
-                    transport(),
-                ],
+                vec![layer("application/vnd.hyperlight.snapshot.memory.v1", 1)],
             ),
             (
                 "memory over its limit in all",
-                vec![layer(MEMORY, MEMORY_LIMIT), layer(MEMORY, 1), transport()],
+                vec![layer(MEMORY, MEMORY_LIMIT), layer(MEMORY, 1)],
             ),
             (
                 "memory sizes that overflow",
-                vec![layer(MEMORY, u64::MAX), layer(MEMORY, 1), transport()],
+                vec![layer(MEMORY, u64::MAX), layer(MEMORY, 1)],
             ),
         ] {
             assert!(manifest(layers).validate().is_err(), "{name} was accepted");
         }
+    }
+
+    #[test]
+    fn an_older_config_is_refused() {
+        let mut older = manifest(vec![layer(MEMORY, 1)]);
+        older.artifact_type = "application/vnd.hyperlight.snapshot.config.v5+json".into();
+        older.config = layer("application/vnd.hyperlight.snapshot.config.v5+json", 2);
+        assert!(older.validate().is_err());
     }
 }

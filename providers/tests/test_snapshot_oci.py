@@ -26,6 +26,9 @@ spec.loader.exec_module(package)
 platform_package = runpy.run_path(str(PROVIDERS.parent / "scripts/package-platform.py"))
 
 
+# The layer hyperlight-host 0.19 ended a snapshot with, which 0.20 no longer writes.
+OLD_TRANSPORT = "application/vnd.hyperlight.snapshot.transport.v1"
+
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -63,17 +66,16 @@ class SnapshotTests(unittest.TestCase):
         config = oci.write_blob(snapshot, oci.CONFIG, oci.json_bytes({
             "arch": native_arch, "hypervisor": hypervisor, "cpu_vendor": vendor,
         }))
-        # Memory in layers, as hyperlight-host 0.19 writes it: two by default, so more than one
-        # memory layer is exercised, then transport.
+        # Memory in layers, as hyperlight-host 0.20 writes it: two by default, so more than one
+        # memory layer is exercised.
         memory = [oci.write_blob(snapshot, oci.MEMORY, vendor.encode())]
         memory += [oci.write_blob(snapshot, oci.MEMORY, f"{vendor} memory layer {i}".encode())
                    for i in range(1, memory_layers)]
         for layer, size in zip(memory, sizes or []):
             layer["size"] = size
-        transport = oci.write_blob(snapshot, oci.TRANSPORT, b"transport")
         image = oci.write_blob(snapshot, oci.MANIFEST, oci.json_bytes({
             "schemaVersion": 2, "mediaType": oci.MANIFEST, "artifactType": oci.CONFIG,
-            "config": config, "layers": (layers or list)([*memory, transport]),
+            "config": config, "layers": (layers or list)(memory),
         }))
         image["annotations"] = {
             oci.ARCH: native_arch, oci.HYPERVISOR: hypervisor, oci.CPU_VENDOR: vendor,
@@ -251,7 +253,7 @@ class SnapshotTests(unittest.TestCase):
                              config["cpu_vendor"].encode())
             self.assertEqual((self.output / "blobs/sha256" / image["layers"][1]["digest"][7:]).read_bytes(),
                              f"{config['cpu_vendor']} memory layer 1".encode())
-            self.assertEqual((self.output / "blobs/sha256" / image["layers"][-1]["digest"][7:]).read_bytes(), b"transport")
+            self.assertEqual(len(image["layers"]), 2)
 
     def test_published_index_can_bind_to_platform_specific_cold_artifact(self):
         digest = self.assemble()
@@ -1119,7 +1121,7 @@ class SnapshotTests(unittest.TestCase):
                 oci.repository_name(repository)
 
     def test_all_native_descriptor_annotations_must_be_strings(self):
-        for location in ("variant", "config", "memory", "transport"):
+        for location in ("variant", "config", "memory", "last memory"):
             for value in (42, None, {"nested": "value"}):
                 with self.subTest(location=location, value=value):
                     directory = self.root / (location + str(value is None) + str(isinstance(value, dict)))
@@ -1150,7 +1152,7 @@ class SnapshotTests(unittest.TestCase):
                         transport.assert_not_called()
 
     def test_memory_takes_up_to_31_layers(self):
-        # hyperlight-host 0.19's 30 data layers and one blob of page tables alone.
+        # hyperlight-host 0.20's 30 data layers and one blob of page tables alone.
         oci.assemble(self.variant("layers-31", "GenuineIntel", memory_layers=31),
                      [self.root / "layers-31"], self.output)
         with self.assertRaisesRegex(ValueError, "unsupported snapshot OCI manifest"):
@@ -1182,9 +1184,9 @@ class SnapshotTests(unittest.TestCase):
         # Each but the last has a valid memory layer first, which a check made only as each
         # layer is hashed would hash.
         for name, layers in (
-            ("transport-between", lambda l: [l[0], l[-1], l[1]]),
-            ("no-transport", lambda l: l[:-1] + [l[0]]),
-            ("not-a-descriptor", lambda l: l[:-1] + ["transport"]),
+            ("transport-after", lambda l: [*l, dict(l[-1], mediaType=OLD_TRANSPORT)]),
+            ("transport-between", lambda l: [l[0], dict(l[-1], mediaType=OLD_TRANSPORT), l[1]]),
+            ("not-a-descriptor", lambda l: [*l, "transport"]),
             ("memory-not-a-descriptor", lambda l: [7, *l[1:]]),
         ):
             directory = self.variant(name, "GenuineIntel", layers=layers)
@@ -1210,8 +1212,8 @@ class SnapshotTests(unittest.TestCase):
         with mock.patch.object(oci, "copy_blob", wraps=oci.copy_blob) as copy:
             with self.assertRaisesRegex(ValueError, "128"):
                 self.assemble([self.intel, self.amd])
-            # Each variant's manifest, config, two memory layers and transport.
-            self.assertEqual(copy.call_count, 64 * 5)
+            # Each variant's manifest, config and two memory layers.
+            self.assertEqual(copy.call_count, 64 * 4)
             self.assertTrue(all(call.args[1].is_relative_to(self.intel)
                                 for call in copy.call_args_list))
         self.assertFalse(self.output.exists())

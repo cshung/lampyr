@@ -14,7 +14,7 @@ use std::sync::{
 use std::thread::JoinHandle;
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-const CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v5+json";
+const CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v6+json";
 static DEFAULT_CACHE_TEST: Mutex<()> = Mutex::new(());
 
 #[test]
@@ -541,12 +541,13 @@ fn fixture() -> Fixture {
     let memory = b"snapshot memory";
     let layer = descriptor(memory, "application/vnd.hyperlight.snapshot.memory.v2");
     // A second memory layer, as a snapshot taken on top of another has:
-    // hyperlight-host 0.19 writes the delta as its own layer.
+    // hyperlight-host 0.20 writes the delta as its own layer.
     let second = b"second memory layer";
     let second_layer = descriptor(second, "application/vnd.hyperlight.snapshot.memory.v2");
-    let transport = descriptor(
-        b"transport",
-        "application/vnd.hyperlight.snapshot.transport.v1",
+    // And a layer of page tables alone, when no data layer holds them.
+    let tables = descriptor(
+        b"page tables",
+        "application/vnd.hyperlight.snapshot.memory.v2",
     );
     let config_bytes = serde_json::to_vec(&json!({
         "arch": host().architecture, "hypervisor": host().hypervisor, "cpu_vendor": host().cpu_vendor
@@ -557,7 +558,7 @@ fn fixture() -> Fixture {
         media_type: MANIFEST.into(),
         artifact_type: CONFIG.into(),
         config: config.clone(),
-        layers: vec![layer.clone(), second_layer.clone(), transport.clone()],
+        layers: vec![layer.clone(), second_layer.clone(), tables.clone()],
     })
     .unwrap();
     let mut selected = descriptor(&manifest, MANIFEST);
@@ -618,8 +619,8 @@ fn fixture() -> Fixture {
                 second.to_vec(),
             ),
             (
-                format!("/v2/provider/test/blobs/{}", transport.digest),
-                b"transport".to_vec(),
+                format!("/v2/provider/test/blobs/{}", tables.digest),
+                b"page tables".to_vec(),
             ),
         ]),
         layer,
@@ -921,7 +922,7 @@ fn pulls_verified_layout_and_startup_consumes_it_offline() {
                 .join(&manifest.layers[2].digest[7..])
         )
         .unwrap(),
-        b"transport"
+        b"page tables"
     );
     assert!(!source.path().join("snapshot/index.json").exists());
     // Existing local indexes are authoritative; corruption is never masked by the cache.
@@ -1336,7 +1337,7 @@ fn malformed_metadata_and_descriptor_limits_fail_before_layer_download() {
     for failure in [
         "manifest-size",
         "layer-size",
-        "transport-size",
+        "memory-total-size",
         "layer-digest",
         "second-layer-digest",
         "manifest-format",
@@ -1356,7 +1357,7 @@ fn malformed_metadata_and_descriptor_limits_fail_before_layer_download() {
         match failure {
             "manifest-size" => selected.size = PAYLOAD_LIMIT as u64 + 1,
             "layer-size" => manifest.layers[0].size = (4 << 30) + 1,
-            "transport-size" => manifest.layers[2].size = (2 << 20) + 1,
+            "memory-total-size" => manifest.layers[2].size = 4 << 30,
             "second-layer-digest" => manifest.layers[1].digest = "sha256:../escape".into(),
             "layer-digest" => manifest.layers[0].digest = "sha256:../escape".into(),
             "manifest-format" => manifest.artifact_type = "unrelated".into(),

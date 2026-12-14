@@ -124,10 +124,10 @@ fn variant(root: &tempfile::TempDir, compatibility: &HostCompatibility) -> OciDe
     let manifest = SnapshotManifest {
         schema_version: 2,
         media_type: "application/vnd.oci.image.manifest.v1+json".into(),
-        artifact_type: "application/vnd.hyperlight.snapshot.config.v5+json".into(),
+        artifact_type: "application/vnd.hyperlight.snapshot.config.v6+json".into(),
         config: blob(
             root,
-            "application/vnd.hyperlight.snapshot.config.v5+json",
+            "application/vnd.hyperlight.snapshot.config.v6+json",
             &config,
         ),
         layers: vec![
@@ -137,16 +137,18 @@ fn variant(root: &tempfile::TempDir, compatibility: &HostCompatibility) -> OciDe
                 compatibility.cpu_vendor.as_ref().unwrap().as_bytes(),
             ),
             // A second memory layer, as a snapshot taken on top of another has:
-            // hyperlight-host 0.19 writes the delta as its own layer.
+            // hyperlight-host 0.20 writes the delta as its own layer.
             blob(
                 root,
                 "application/vnd.hyperlight.snapshot.memory.v2",
                 b"second memory layer",
             ),
+            // And a layer of page tables alone, which ends the manifest
+            // when no data layer holds them.
             blob(
                 root,
-                "application/vnd.hyperlight.snapshot.transport.v1",
-                b"transport",
+                "application/vnd.hyperlight.snapshot.memory.v2",
+                b"page tables",
             ),
         ],
     };
@@ -411,7 +413,7 @@ fn selected_snapshot_corruption_is_never_replaced_by_cold_boot() {
         "config",
         "memory",
         "second memory layer",
-        "transport",
+        "page tables",
     ] {
         let (root, mut manifest) = artifact();
         let selected = variant(&root, &host());
@@ -772,15 +774,15 @@ fn hyperlight_native_writer_round_trips_through_provider_variant_loading() {
         .unwrap(),
     )
     .unwrap();
-    let transport = layout
+    let last = layout
         .join("blobs/sha256")
         .join(&selected.layers.last().unwrap().digest[7..]);
-    let original = std::fs::read(&transport).unwrap();
+    let original = std::fs::read(&last).unwrap();
     let mut corrupt = original.clone();
     corrupt[0] ^= 1;
-    std::fs::write(&transport, corrupt).unwrap();
+    std::fs::write(&last, corrupt).unwrap();
     assert!(loaded.load_snapshot().is_err());
-    std::fs::write(&transport, original).unwrap();
+    std::fs::write(&last, original).unwrap();
     let mut restored =
         hyperlight_unikraft::SandboxBuilder::from_snapshot(loaded.load_snapshot().unwrap())
             .boot()

@@ -19,9 +19,8 @@ from permissions import others_can_write
 
 INDEX = "application/vnd.oci.image.index.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
-CONFIG = "application/vnd.hyperlight.snapshot.config.v5+json"
+CONFIG = "application/vnd.hyperlight.snapshot.config.v6+json"
 MEMORY = "application/vnd.hyperlight.snapshot.memory.v2"
-TRANSPORT = "application/vnd.hyperlight.snapshot.transport.v1"
 ARCH = "dev.hyperlight.snapshot.arch"
 REF_NAME = "org.opencontainers.image.ref.name"
 HYPERVISOR = "dev.hyperlight.snapshot.hypervisor"
@@ -30,8 +29,9 @@ CPU_VENDOR = "dev.hyperlight.snapshot.cpu.vendor"
 RUNTIME_VERSION = "0.22.1"
 JSON_LIMIT = 64 * 1024
 LAYER_LIMIT = 4 << 30  # What a snapshot's memory layers may total.
-# hyperlight-host 0.19 writes memory as up to 30 data layers (its MAX_SNAPSHOT_LAYERS), plus
-# one blob of page tables alone when no data layer holds them, then one transport layer.
+# hyperlight-host 0.20 writes memory as up to 30 data layers (its MAX_SNAPSHOT_LAYERS), plus
+# one blob of page tables alone when no data layer holds them. Its config v6 has no transport
+# layer: the transport state is in memory.
 MAX_MEMORY_LAYERS = 31
 
 
@@ -509,7 +509,7 @@ def layout_files(directory, *, all_assets=False):
                 or image.get("mediaType") != MANIFEST
                 or image.get("artifactType") != CONFIG
                 or not isinstance(image.get("layers"), list)
-                or not 2 <= len(image["layers"]) <= MAX_MEMORY_LAYERS + 1):
+                or not 1 <= len(image["layers"]) <= MAX_MEMORY_LAYERS):
             raise ValueError("unsupported snapshot OCI manifest")
         config = checked_blob(layout, image["config"], CONFIG, JSON_LIMIT, verified)
         configuration = read_json(config, image["config"]["digest"][7:])
@@ -519,10 +519,9 @@ def layout_files(directory, *, all_assets=False):
             raise ValueError("snapshot config does not match compatibility annotations")
         checked_snapshot_inputs(annotations, manifest, all_assets=all_assets)
         # The layers' kinds and declared total are checked before any memory layer is hashed.
-        *memory_layers, transport_layer = image["layers"]
-        if (not all(isinstance(layer, dict) for layer in image["layers"])
-                or any(layer.get("mediaType") != MEMORY for layer in memory_layers)
-                or transport_layer.get("mediaType") != TRANSPORT):
+        memory_layers = image["layers"]
+        if (not all(isinstance(layer, dict) for layer in memory_layers)
+                or any(layer.get("mediaType") != MEMORY for layer in memory_layers)):
             raise ValueError("unsupported snapshot OCI manifest")
         sizes = [layer.get("size") for layer in memory_layers]
         if any(type(size) is not int or size < 0 for size in sizes):
@@ -531,8 +530,7 @@ def layout_files(directory, *, all_assets=False):
             raise ValueError("snapshot memory exceeds its size limit")
         memory = [checked_blob(layout, layer, MEMORY, LAYER_LIMIT, verified)
                   for layer in memory_layers]
-        transport = checked_blob(layout, transport_layer, TRANSPORT, 2 << 20, verified)
-        for path in (config, *memory, transport):
+        for path in (config, *memory):
             files[path.relative_to(directory).as_posix()] = path
     return manifest, files
 

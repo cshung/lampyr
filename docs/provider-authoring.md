@@ -460,9 +460,8 @@ artifact tests exercise the generated output through the real loader.
 
 | Descriptor | Media type | Content |
 |---|---|---|
-| `config` | `application/vnd.hyperlight.snapshot.config.v5+json` | Hyperlight configuration, including architecture, hypervisor, CPU vendor, ABI version, and the memory layers' layout. |
-| Every layer but the last (1 to 31) | `application/vnd.hyperlight.snapshot.memory.v2` | Raw snapshot memory and page tables: up to 30 data layers, and one more layer when the page tables are in none of them. |
-| Last layer | `application/vnd.hyperlight.snapshot.transport.v1` | Hyperlight transport state. |
+| `config` | `application/vnd.hyperlight.snapshot.config.v6+json` | Hyperlight configuration, including architecture, hypervisor, CPU vendor, ABI version, and the memory layers' layout. |
+| Every layer (1 to 31) | `application/vnd.hyperlight.snapshot.memory.v2` | Raw snapshot memory and page tables: up to 30 data layers, and one more layer when the page tables are in none of them. The transport state is in memory; there is no transport layer. |
 
 The CLI verifies digests and sizes. Hyperlight loads the selected manifest
 directly by digest and checks the same memory file handle that it maps.
