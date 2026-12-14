@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 
 use crate::host::Host;
 
-pub const VERSION: &str = "0.21.0";
-pub(crate) const RELEASE_COMMIT: &str = "34c0d647a9f8679c0ce53b76e174894b2c5bfa7a";
-pub(crate) const UNIKRAFT_COMMIT: &str = "3b7cba8816c02a497e7b5aa9c901655784a01000";
+pub const VERSION: &str = "0.22.1";
+pub(crate) const RELEASE_COMMIT: &str = "84477315159eee670e576ed40a028ea9bf7b9253";
+pub(crate) const UNIKRAFT_COMMIT: &str = "3d197bbaca5d28d85aaa9398b1a5bb52e3d49a13";
 const RELEASE: &str =
-    "https://github.com/hyperlight-dev/hyperlight-unikraft/releases/download/v0.21.0";
-const KERNEL: &str = "https://raw.githubusercontent.com/hyperlight-dev/hyperlight-unikraft/34c0d647a9f8679c0ce53b76e174894b2c5bfa7a/kernel/elfloader_hyperlight-x86_64";
+    "https://github.com/hyperlight-dev/hyperlight-unikraft/releases/download/v0.22.1";
+const KERNEL: &str = "https://raw.githubusercontent.com/hyperlight-dev/hyperlight-unikraft/84477315159eee670e576ed40a028ea9bf7b9253/kernel/elfloader_hyperlight-x86_64";
 
 /// Full hashes of the kernels in the checksum-locked hyperlight-unikraft crate.
 pub fn embedded_kernel_sha256(architecture: &str) -> Result<String> {
@@ -54,8 +54,8 @@ struct Binary {
 
 const LINUX_AMD64: Binary = Binary {
     target: "x86_64-unknown-linux-musl",
-    archive_hash: "4b0536a948a9c380cbc7c47e1b04d28c66b2a3d5f25292ae1d90311b181ee722",
-    binary_hash: "7ae62c08f862fc56dfc6eb470e0c17b54de0109723efa2b736192832193ffbea",
+    archive_hash: "f64f8d4667a1ed67a87b2b74b032908150adc99cb422494e0f7cdb3e851a217f",
+    binary_hash: "61d6f5144ff925f9bd02b7bb30e9f3412332f81d155ea7a9c4eed11dbae48f01",
 };
 
 pub(crate) fn linux_binary_hash() -> &'static str {
@@ -67,18 +67,18 @@ fn native() -> Result<Binary> {
         ("linux", "x86_64") => LINUX_AMD64,
         ("linux", "aarch64") => Binary {
             target: "aarch64-unknown-linux-musl",
-            archive_hash: "ded91cf0f02fea63e07e7e963fa1954fb732fb41d1753bd617c723cba077dd4b",
-            binary_hash: "518108446a100aa7e1fa0d158bfc877a67f4eeb5c9dffa3ccbd0dc909826be91",
+            archive_hash: "9b58d2df89e1f3b9b82f5b270714c792d8dbad8d69fe06dd35cf774bfa6e825b",
+            binary_hash: "a8c8b86d50fff13ef8b8f5535b6d47dfd52fe70c05e5e0ce39dc4ce0683e535b",
         },
         ("macos", "aarch64") => Binary {
             target: "aarch64-apple-darwin",
-            archive_hash: "9077eda69f85a01e9c437b4cd1a757139b8aa1858f8d71db4e54964c6bd56caf",
-            binary_hash: "d04b8fc453639551d2ed6094a6e008a719c1985e27b87bb1b9898c9fb46176d7",
+            archive_hash: "c069f30ae8f8d5ef5f2b27afbb566804e362aaf71439f835938c8016097edb71",
+            binary_hash: "b38ddf0b0f8510fe9655fc4879d7a82441c7649e6ff08dfbd1be94c1fdde86fb",
         },
         ("windows", "x86_64") => Binary {
             target: "x86_64-pc-windows-msvc",
-            archive_hash: "974c52a81a0d47e0c71170cd0188608d211b2eb5939696a117b1d5af98710b58",
-            binary_hash: "d1d6d7de154a8a6d10a12ba4f87c5553f4fe3a059690b50dec72d21ec6a5970e",
+            archive_hash: "2934a70e8e95d66cd5ebde409cbc8de0c3f5b1587ce1a218b3e957dab3ba1ec7",
+            binary_hash: "271216b27aabb5e0166d02c357f7d0cb0f72a59ba3de5de29af32bcb25f9c782",
         },
         _ => bail!("Hyperlight {VERSION} is not published for this host platform"),
     })
@@ -161,23 +161,23 @@ pub fn runtime_base(root: &Path, runtime: &str, platform: &str, host: &Host) -> 
     let (driver, digest) = match runtime {
         "node" | "nodejs" => (
             "node",
-            "2ffd019f4e5e7b09361fac0160a87c0304d8349ec6b85c0e0a13a984843400fd",
+            "84078a5cc24fbee5319329b1a69287b3f7465655d8dcfae15f976ef2896e307e",
         ),
         "python" => (
             "python",
-            "eab50db06a0dfa4b6c4e58cc84d174b0efe6666b1bad346fbd9dbab61ed31bae",
+            "c7ea84aeef5ca1022e2a799b2da38e2dbae5b36e3dbfb4778ad7eff0705e44e4",
         ),
         "go" => (
             "go",
-            "67152c73fa2cdf770d21aca22c60278ff48253b6248d769174efc3c05251c3e4",
+            "446eda897516dc514cd26c2ae03a1a844fc253abb88112472449bb2518a71350",
         ),
         "rust" => (
             "rust",
-            "3db5960b4b1c0991eca6999133741fb877fdd48e261e54ac888d51bfabdef3a5",
+            "90c793c792b2016e44115dc0c0aecaad3029f942e696d0a55a238899561d9229",
         ),
         "dotnet" | "dotnet-aot" => (
             "dotnet-aot",
-            "1172a17b1b09397c41b4ae1ba68a18e50b1cf3a96afad07206f2ddea4fae9a18",
+            "5d5fe8cfb5a843637a23567dca4f654386d3d67d33c37ec3c7239b0fe420e6c8",
         ),
         _ => bail!("unsupported runtime {runtime:?}"),
     };

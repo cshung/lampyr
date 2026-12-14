@@ -492,7 +492,7 @@ class PackagingTests(unittest.TestCase):
             directory = root / "providers/kind/build/rootfs"
             directory.mkdir(parents=True)
             manifest = {"id": "kind", "protocolVersion": 1, "version": "0.1.0",
-                        "runtimeVersion": "0.21.0", "memoryMiB": 256,
+                        "runtimeVersion": "0.22.1", "memoryMiB": 256,
                         "operations": {"describe": []}}
             for field, name in [("rootfs", "rootfs.cpio"), ("program", "provider.py")]:
                 content = field.encode()

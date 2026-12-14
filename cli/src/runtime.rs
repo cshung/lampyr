@@ -44,15 +44,24 @@ pub struct CallOutput {
 pub struct Runtime {
     sandbox: AppSandbox,
     stopped: bool,
+    /// Drives the sandbox's host calls, timers and sockets, which register
+    /// with the runtime that first polls them, so one lives as long as the
+    /// sandbox.
+    driver: tokio::runtime::Runtime,
 }
 
 impl Runtime {
     pub fn boot(builder: SandboxBuilder) -> Result<Self> {
         let builder = builder.output_limit(PAYLOAD_LIMIT).echo_output(false);
+        let driver = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("start the provider sandbox's driver")?;
         let sandbox = builder.boot().context("boot provider sandbox")?;
         Ok(Self {
             sandbox,
             stopped: false,
+            driver,
         })
     }
 
@@ -141,32 +150,56 @@ impl Runtime {
                     }
                 }
             });
-            let result = (|| -> Result<String> {
-                self.sandbox.submit(operation)?;
-                loop {
-                    ensure!(!cancellation.is_cancelled(), "provider operation cancelled");
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    ensure!(!remaining.is_zero(), "provider operation deadline exceeded");
-                    match self
-                        .sandbox
-                        .step(remaining.min(Duration::from_millis(10)))?
-                    {
-                        Yield::CallDone => {
-                            return String::from_utf8(
-                                self.sandbox.take_result().unwrap_or_default(),
-                            )
-                            .context("provider result must be UTF-8");
+            let sandbox = &mut self.sandbox;
+            let result = self.driver.block_on(async {
+                sandbox.submit(operation)?;
+                let drive = async {
+                    loop {
+                        match sandbox.step().await? {
+                            Yield::CallDone => {
+                                return String::from_utf8(
+                                    sandbox.take_result().unwrap_or_default(),
+                                )
+                                .context("provider result must be UTF-8");
+                            }
+                            Yield::CallFailed { status } => {
+                                return Err(
+                                    hyperlight_unikraft::Error::CallFailed { status }.into()
+                                );
+                            }
+                            Yield::Exited { status } => {
+                                return Err(
+                                    hyperlight_unikraft::Error::GuestExited { status }.into()
+                                );
+                            }
+                            // A step can be ready at once, again and again,
+                            // and never return Pending; yield so the select
+                            // below still polls `stop`, as hluk's run does.
+                            Yield::Blocked { .. } => tokio::task::yield_now().await,
                         }
-                        Yield::CallFailed { status } => {
-                            return Err(hyperlight_unikraft::Error::CallFailed { status }.into());
-                        }
-                        Yield::Exited { status } => {
-                            return Err(hyperlight_unikraft::Error::GuestExited { status }.into());
-                        }
-                        Yield::Blocked { .. } => {}
                     }
+                };
+                // A step waiting on the guest's host calls or sockets has no
+                // deadline of its own, so cancellation and the deadline end
+                // the wait here, and the watchdog stops a guest that runs.
+                // Dropping the step poisons the sandbox, which is stopped
+                // below in either case anyway.
+                let stop = async {
+                    loop {
+                        if cancellation.is_cancelled() {
+                            return "provider operation cancelled";
+                        }
+                        if Instant::now() >= deadline {
+                            return "provider operation deadline exceeded";
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::select! {
+                    result = drive => result,
+                    reason = stop => Err(anyhow::anyhow!(reason)),
                 }
-            })();
+            });
             // A closed receiver means the watchdog already interrupted the VM.
             let _ = finished.send(());
             (result, watchdog.join())

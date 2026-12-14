@@ -27,7 +27,7 @@ REF_NAME = "org.opencontainers.image.ref.name"
 HYPERVISOR = "dev.hyperlight.snapshot.hypervisor"
 CPU_VENDOR = "dev.hyperlight.snapshot.cpu.vendor"
 # Must match VERSION in cli/src/assets.rs (checked by cli/tests/artifact.rs).
-RUNTIME_VERSION = "0.21.0"
+RUNTIME_VERSION = "0.22.1"
 JSON_LIMIT = 64 * 1024
 LAYER_LIMIT = 4 << 30  # What a snapshot's memory layers may total.
 # hyperlight-host 0.19 writes memory as up to 30 data layers (its MAX_SNAPSHOT_LAYERS), plus

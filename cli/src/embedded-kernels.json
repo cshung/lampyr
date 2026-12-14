@@ -1,7 +1,7 @@
 {
-  "runtimeVersion": "0.21.0",
+  "runtimeVersion": "0.22.1",
   "kernels": {
-    "x86_64": "fb05f5f9150b9c48de9c035b94eee0fa4c580bd5332586b48f0cee2e860cf861",
-    "aarch64": "097a8080d7532764d557526b5a5da536cbf5269d52cdb09b7664d53a285ca5be"
+    "x86_64": "59edabe85072f2de96cb8e69d387ae7ccee6c0483e9d8bf8081e9a97d6b84ad8",
+    "aarch64": "dfe23f10b84f6622ccdebdc71d19bb687226ca6396b57c9e6c2c6220fb331dcb"
   }
 }

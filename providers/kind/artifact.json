@@ -2,7 +2,7 @@
   "protocolVersion": 1,
   "id": "kind",
   "version": "0.3.0",
-  "runtimeVersion": "0.21.0",
+  "runtimeVersion": "0.22.1",
   "memoryMiB": 2048,
   "environment": {"PATH": "/usr/local/bin:/usr/bin:/bin", "KIND_EXPERIMENTAL_PROVIDER": "docker"},
   "networkHosts": [],

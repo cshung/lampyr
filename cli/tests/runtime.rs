@@ -147,5 +147,17 @@ fn deadline_and_cancellation_interrupt_parked_guests() {
             );
         });
         assert!(started.elapsed() < Duration::from_secs(2));
+        // Ending the wait drops the guest's step, so the sandbox is
+        // stopped rather than reused with its host calls gone.
+        let error = runtime
+            .call(
+                "probe",
+                &json!({"value": "after"}),
+                Duration::from_secs(10),
+                &Cancellation::default(),
+            )
+            .err()
+            .expect("an interrupted runtime must refuse further calls");
+        assert!(error.to_string().contains("has been stopped"), "{error:#}");
     }
 }

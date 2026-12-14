@@ -1,8 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 project-root := source_directory()
-revision := "34c0d647a9f8679c0ce53b76e174894b2c5bfa7a"
-kernel-sha256 := "fb05f5f9150b9c48de9c035b94eee0fa4c580bd5332586b48f0cee2e860cf861"
+revision := "84477315159eee670e576ed40a028ea9bf7b9253"
+kernel-sha256 := "59edabe85072f2de96cb8e69d387ae7ccee6c0483e9d8bf8081e9a97d6b84ad8"
 
 # Download the provider kernel from the same pinned Hyperlight-Unikraft revision as the CLI.
 build arch="x86_64":

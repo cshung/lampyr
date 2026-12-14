@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use hyperlight_unikraft::{
-    Destination, DirEntry, FileStat, Filter, FsBackend, Mount, NetworkFilter, NetworkPolicy,
-    SandboxBuilder,
+    Destination, DirEntry, FileStat, Filter, FsBackend, FsFuture, Mount, NetworkFilter,
+    NetworkPolicy, SandboxBuilder,
 };
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::server::WebPkiClientVerifier;
@@ -190,54 +190,73 @@ impl Drop for DockerCredentials {
     }
 }
 
+// Every answer is in memory, so each future is ready when first polled and
+// the guest never parks on these files.
 impl FsBackend for DockerCredentials {
-    fn stat(&self, path: &str) -> io::Result<FileStat> {
-        if path.is_empty() {
-            return Ok(FileStat::dir(0o500));
-        }
-        Ok(FileStat::file(self.file(path)?.len() as u64, 0o400))
+    fn stat<'a>(&'a self, path: &'a str) -> FsFuture<'a, FileStat> {
+        Box::pin(async move {
+            if path.is_empty() {
+                return Ok(FileStat::dir(0o500));
+            }
+            Ok(FileStat::file(self.file(path)?.len() as u64, 0o400))
+        })
     }
 
-    fn read(&self, path: &str, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
-        let contents = self.file(path)?;
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(contents.len());
-        let count = buffer.len().min(contents.len() - start);
-        buffer[..count].copy_from_slice(&contents[start..start + count]);
-        Ok(count)
+    fn read<'a>(&'a self, path: &'a str, offset: u64, buffer: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let contents = self.file(path)?;
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(contents.len());
+            let count = buffer.len().min(contents.len() - start);
+            buffer[..count].copy_from_slice(&contents[start..start + count]);
+            Ok(count)
+        })
     }
 
-    fn write(&self, _path: &str, _offset: Option<u64>, _data: &[u8]) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn write<'a>(
+        &'a self,
+        _path: &'a str,
+        _offset: Option<u64>,
+        _data: &'a [u8],
+    ) -> FsFuture<'a, ()> {
+        denied()
     }
 
-    fn create_dir(&self, _path: &str) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn create_dir<'a>(&'a self, _path: &'a str) -> FsFuture<'a, ()> {
+        denied()
     }
 
-    fn remove(&self, _path: &str) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn remove<'a>(&'a self, _path: &'a str) -> FsFuture<'a, ()> {
+        denied()
     }
 
-    fn truncate(&self, _path: &str, _len: u64) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn truncate<'a>(&'a self, _path: &'a str, _len: u64) -> FsFuture<'a, ()> {
+        denied()
     }
 
-    fn list(&self, path: &str) -> io::Result<Vec<DirEntry>> {
-        if !path.is_empty() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
-        Ok(self
-            .files
-            .keys()
-            .map(|name| DirEntry::new(name, false))
-            .collect())
+    fn list<'a>(&'a self, path: &'a str) -> FsFuture<'a, Vec<DirEntry>> {
+        Box::pin(async move {
+            if !path.is_empty() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok(self
+                .files
+                .keys()
+                .map(|name| DirEntry::new(name, false))
+                .collect())
+        })
     }
 
-    fn rename(&self, _from: &str, _to: &str) -> io::Result<()> {
-        Err(io::ErrorKind::PermissionDenied.into())
+    fn rename<'a>(&'a self, _from: &'a str, _to: &'a str) -> FsFuture<'a, ()> {
+        denied()
     }
+}
+
+fn denied<'a>() -> FsFuture<'a, ()> {
+    Box::pin(std::future::ready(Err(
+        io::ErrorKind::PermissionDenied.into()
+    )))
 }
 
 fn certificates_for(address: IpAddr) -> Result<(ServerConfig, Arc<DockerCredentials>)> {
@@ -799,23 +818,27 @@ mod tests {
 
     #[test]
     fn docker_credentials_are_read_only_and_exist_only_in_memory() -> Result<()> {
+        use futures_util::FutureExt;
+        fn ready<T>(future: FsFuture<'_, T>) -> io::Result<T> {
+            future.now_or_never().expect("answered at once")
+        }
         let (_, credentials) = certificates_for("192.0.2.1".parse()?)?;
         assert_eq!(
-            credentials.list("")?,
+            ready(credentials.list(""))?,
             vec![
                 DirEntry::new("ca.pem", false),
                 DirEntry::new("cert.pem", false),
                 DirEntry::new("key.pem", false),
             ]
         );
-        assert_eq!(credentials.stat("key.pem")?.mode & 0o777, 0o400);
-        let mut bytes = vec![0; credentials.stat("key.pem")?.size as usize];
-        let count = credentials.read("key.pem", 0, &mut bytes)?;
+        let stat = ready(credentials.stat("key.pem"))?;
+        assert_eq!(stat.mode & 0o777, 0o400);
+        let mut bytes = vec![0; stat.size as usize];
+        let count = ready(credentials.read("key.pem", 0, &mut bytes))?;
         assert_eq!(count, bytes.len());
         assert!(bytes.starts_with(b"-----BEGIN PRIVATE KEY-----"));
         assert_eq!(
-            credentials
-                .write("key.pem", Some(0), b"replacement")
+            ready(credentials.write("key.pem", Some(0), b"replacement"))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
