@@ -327,7 +327,7 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(
             self.toolchain,
             {
-                "channel": "1.91.0",
+                "channel": "1.95.0",
                 "profile": "minimal",
                 "components": ["clippy", "rustfmt"],
             },

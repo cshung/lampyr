@@ -737,17 +737,11 @@ fn install_platform(
             } else if options.ingress_ports.is_none() {
                 wait_ingress_address(kube, None, Duration::from_secs(600))?;
             }
-            if options.ingress.service.is_some() {
+            if let Some(service) = &options.ingress.service {
                 wait_dns(
                     kube,
                     options.domain,
-                    options
-                        .ingress
-                        .service
-                        .as_ref()
-                        .unwrap()
-                        .public_ip_address
-                        .parse()?,
+                    service.public_ip_address.parse()?,
                     options.https_port,
                     Duration::from_secs(600),
                 )?;

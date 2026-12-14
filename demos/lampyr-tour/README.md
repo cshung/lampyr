@@ -35,7 +35,7 @@ request. The baseline doesn't do that; it measures what each new pod costs to st
 - Docker with Buildx, and your user in the `docker` group; `cpio`, which `just kind::build` uses. The active Buildx
   builder must export OCI layouts, as a `docker-container` one does (`docker buildx create --use`), for
   `just upstream::cluster-inputs`.
-- `just` (we used 1.46), Rust via rustup (the checkout pins 1.91.0), Go 1.26 or later, `kubectl`, `helm`, `curl`,
+- `just` (we used 1.46), Rust via rustup (the checkout pins 1.95.0), Go 1.26 or later, `kubectl`, `helm`, `curl`,
   `jq`, `python3` and [`oha`](https://github.com/hatoo/oha). `curl` and `oha` must resolve `*.localhost` to 127.0.0.1;
   curl 8.5 and oha 1.9 do. If yours don't, add the tour's hostnames (`runner.default.localhost`,
   `playground.default.localhost`) to `/etc/hosts` for 127.0.0.1.

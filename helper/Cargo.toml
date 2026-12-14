@@ -4,7 +4,7 @@ name = "lampyr-hluk-helper"
 # protocol this helper speaks changes, not with Lampyr's release.
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.95"
 publish = false
 description = "fiberd helper that runs Lampyr snapshots as hyperlight-unikraft micro-VM fibers"
 
