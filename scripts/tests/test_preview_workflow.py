@@ -791,6 +791,7 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("remove_sentinel_record", script)
         self.assertIn('current_owner != "$sentinel_owner"', script)
         self.assertIn('current_etag != "$sentinel_etag"', script)
+        self.assertIn("--if-none-match '*'", script)
         self.assertIn('--if-match "$sentinel_etag"', script)
         self.assertIn(
             '"$repo_root/build/ly" delete --context "$context" "$project/services/app"',

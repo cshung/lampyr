@@ -337,6 +337,7 @@ az network dns record-set a create \
   --zone-name "$zone_name" \
   --name "$sentinel_record" \
   --ttl 300 \
+  --if-none-match '*' \
   --metadata "lampyr-e2e-sentinel=$sentinel_owner" >/dev/null
 sentinel_created=true
 az network dns record-set a add-record \
