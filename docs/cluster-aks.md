@@ -146,9 +146,9 @@ ingress:
       group: cert-manager.io
 ```
 
-Omit `azureDnsZoneResourceId` only when the public ingress address and DNS
-records are managed outside the Azure provider. Namespaced cert-manager
-`Issuer` resources are not supported.
+With `issuer`, omit `azureDnsZoneResourceId` only when the public ingress
+address and DNS records are managed outside the Azure provider. Namespaced
+cert-manager `Issuer` resources are not supported.
 See [Ingress TLS](ingress-tls.md) for the provider-neutral certificate flow.
 
 The default installation uses resource group and cluster name `lampyr`, region
