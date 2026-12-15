@@ -16,13 +16,9 @@ as a small, maintained example.
 ## Use registry snapshots
 
 Maintained release provider manifests include their snapshot repository and
-digest. `ly` automatically fetches only the compatible snapshot when the local
-index is missing.
-
-Release platform and provider archives carry no local snapshot layout, so the
-first start of a release provider fetches its snapshot into
-`LAMPYR_HOME/cache/provider-snapshots`. If the registry is unreachable or
-refuses the pull, the provider cold-boots.
+digest. When the local index is missing, `ly` fetches only the compatible
+snapshot into `LAMPYR_HOME/cache/provider-snapshots` on first start. If the
+registry is unreachable or refuses the pull, the provider cold-boots.
 
 Set `LAMPYR_SNAPSHOT_REGISTRY` only to override the manifest repository, for
 example while testing a custom publication:
@@ -39,10 +35,10 @@ ly provider pull-snapshots \
   --index sha256:<snapshotIndex.sha256>
 ```
 
-This command downloads snapshots, not a complete provider package.
-The provider manifest pins the index digest. The rootfs and provider program
-must still be available locally. See [registry details](#pull-snapshots-from-a-registry)
-for authentication, caching, and errors.
+This downloads snapshots, not a complete provider package. The rootfs and
+provider program must still be available locally. See
+[registry details](#pull-snapshots-from-a-registry) for authentication, caching,
+and errors.
 
 ## Select a provider
 
@@ -72,13 +68,11 @@ In a source checkout, use this command to build the artifact:
 just --justfile providers/PROVIDER/Justfile build
 ```
 
-`ly` does not build provider artifacts.
-Release platform archives contain maintained artifacts at
-`LAMPYR_HOME/platforms/VERSION/providers/PROVIDER/artifact`.
-Linux releases install Linux/x86_64 cold artifacts. The
-`lampyr-platform-darwin-arm64` bundle installed by `ly setup` contains the
-macOS/aarch64 artifacts; their Linux ARM64 guest rootfs remains at the same
-path. On macOS, for example:
+`ly` does not build provider artifacts. Release platform archives contain
+maintained artifacts at `LAMPYR_HOME/platforms/VERSION/providers/PROVIDER/artifact`.
+Linux releases install Linux/x86_64 cold artifacts. On macOS, the
+`lampyr-platform-darwin-arm64` bundle installed by `ly setup` provides the
+macOS/aarch64 artifacts, for example:
 
 ```text
 ~/.lampyr/platforms/VERSION/providers/PROVIDER/artifact/rootfs.cpio
@@ -130,41 +124,26 @@ build/rootfs/
 ```
 
 A provider can include a Hyperlight OCI snapshot of its root filesystem.
-Use `providers/package.py` to create the snapshot and package the artifact.
-This script packages the snapshot, program, and optional kernel.
-It records their SHA-256 digests in `manifest.json`.
-Maintained packages also record `coldCompatibility` (`linux`/`x86_64` or
-`macos`/`aarch64`) and omit `kernel`, causing cold boot to use the native
-kernel embedded in `ly`.
-By default, the script captures a native OCI layout when the host has a
-supported hypervisor. Explicit `variant` mode requires capture; `none` produces
-a cold-only artifact. The build modes are described below.
+Use `providers/package.py` to package the snapshot, program, and optional kernel.
+It records their SHA-256 digests in `manifest.json`, along with the host
+architecture, hypervisor, CPU vendor, and `SNAPSHOT_KEY`. Maintained packages
+record `coldCompatibility` (`linux`/`x86_64` or `macos`/`aarch64`) and omit
+`kernel`, so cold boot uses the kernel embedded in `ly`. Without KVM, the script
+creates an artifact without a snapshot.
 
-The script records the native host architecture, hypervisor, CPU vendor, and
-snapshot key.
-It also records the kernel and host-contract `SNAPSHOT_KEY`.
-If KVM is not accessible, the script creates an artifact without a snapshot.
+The CLI restores a snapshot only if its compatibility metadata and input digests
+match the host and artifact. Otherwise it cold-boots the guest from the root
+filesystem.
 
-The CLI restores a supplied snapshot only if its compatibility metadata
-matches the host and its input digests match the provider artifact.
-The snapshot key must match the current kernel and host contract.
-If the artifact has no host-compatible snapshot, the CLI starts the guest from
-the root filesystem. This procedure is called a cold boot.
-
-`ly` uses installed cold-boot assets in place; it does not copy the rootfs or a
-custom kernel into a temporary directory. The artifact directory and its files
-must be owned by the current user, must not be writable by other users, and
-must not be symlinks. Group write access is accepted only from the user's own
-private group (the default under umask 002 on Ubuntu and Debian), and only on
-entries without a POSIX ACL on a local filesystem, and only when nsswitch.conf reads
-accounts and groups from local sources (`files`, `systemd`); with LDAP, sssd, NIS or
-winbind, group write access is refused. Keep the directory immutable while an artifact, snapshot,
-or provider is in use. Provider packaging secures its output and build
-directories. Platform setup creates private install directories and normalizes
-extracted files. Neither changes unrelated ancestors. Snapshot startup does not
-read the rootfs or kernel. Cold startup verifies each cold asset's recorded
-SHA-256 digest once immediately before boot, then gives Hyperlight that same
-installed path.
+`ly` boots cold assets in place and does not copy them. The artifact directory
+and its files must be owned by the current user, must not be writable by other
+users, and must not be symlinks. Group write access is allowed only for the
+user's private group, on entries without a POSIX ACL on a local filesystem, and
+only when account lookups use local sources (`files`, `systemd`). LDAP, sssd,
+NIS, and winbind refuse group write access. Keep the directory immutable while
+an artifact, snapshot, or provider is in use. Cold startup verifies each asset's
+recorded SHA-256 digest once immediately before boot; snapshot startup does not
+read the rootfs or kernel.
 
 ### Local OCI snapshot variants
 
@@ -216,18 +195,13 @@ the selected variant causes an error, not a cold boot.
 
 Assembly checks each variant against its source artifact. For a shared Linux
 and macOS index, set `coldCompatibility` on each source artifact. The rootfs
-and kernel must match the cold assets for that platform; the program must match
-for every platform. Assembly, binding, and platform packaging check these values
-when the local layout is present. Release jobs build and capture both platforms
-again, check the complete layouts, and then omit them from release archives.
-The full embedded-kernel hashes are pinned in `cli/src/embedded-kernels.json`
-from the checksum-locked runtime crate. Update these pins with the runtime.
+and kernel must match that platform's cold assets; the program must match on
+every platform. Release jobs rebuild and capture both platforms, then omit the
+local layouts from release archives. Update the embedded-kernel pins in
+`cli/src/embedded-kernels.json` with the runtime.
 
-These compatibility labels are the minimum selection keys, not a substitute
-for Hyperlight's restore-time checks of snapshot internals and CPU features.
-The provider's protocol/runtime version, program, memory, and cold-boot assets
-remain governed by the enclosing provider manifest. Variant assembly and
-publication are separate build operations; Lampyr never builds or publishes a
+These labels are minimum selection keys. Hyperlight still checks snapshot
+internals and CPU features at restore time. Lampyr never builds or publishes a
 snapshot during provider startup.
 
 ### Build and publish snapshot indexes
@@ -242,10 +216,9 @@ just kind::build none linux/arm64 macos aarch64
 just azure::build rootfs none linux/arm64 macos aarch64
 ```
 
-Distribute the resulting `providers/PROVIDER/build/rootfs/` directory to the
-same path in each native builder's checkout of the same source revision, then
-capture without rebuilding the rootfs. Do not independently re-export a rootfs
-for each vendor: filesystem/CPIO metadata can differ even at the same revision.
+Copy the `providers/PROVIDER/build/rootfs/` directory to the same path on each
+native builder, then capture without rebuilding. Do not re-export the rootfs per
+vendor, because CPIO metadata can differ even at the same revision.
 
 ```bash
 just kind::snapshot
@@ -280,36 +253,22 @@ just providers::snapshot-assemble \
   build/variants/kind-intel build/variants/kind-amd
 ```
 
-The first directory supplies the base provider manifest and cold-boot assets;
-remaining directories supply native layouts and their compatibility metadata.
-Assembly creates missing output parents privately, rejects unsafe existing
-ancestors, and removes group/other write permissions from the emitted artifact.
-Logical provider fields must match exactly, including program, memory, identity,
-version, runtime and capabilities. `rootfs`, `kernel` and
-`coldCompatibility` may differ between declared platform builds. Referenced
-cold assets and all native blobs are checksum-verified.
-Cold assets must meet the loader's limits: 2 GiB rootfs, 64 MiB kernel and
-64 KiB UTF-8 program. Indexes are parsed from the exact checksum-verified bytes.
-Provider paths must be relative, at most 1024 UTF-8 bytes, and contain no
-empty, dot, traversal or `.git`/`.hg`/`.svn` components. All descriptor
-annotation values must be strings. Aggregate variant counts are checked before
-copying each input layout's blobs.
-Provider file descriptors contain exactly `path` and `sha256`. Shared native blobs are verified once per
-unchanged input file and copied once per output digest; every descriptor and
-each distinct input file remain validated.
-JSON inputs must be UTF-8 with unique object keys, Unicode-scalar strings
-(no unpaired surrogates), and no non-JSON constants;
-index and manifest schema versions must be the integer `2`, not `2.0`.
-Publication validates the source graph once and revalidates its staged copy.
-Enclosing provider metadata is checked against the loader's required fields,
-types, identity, runtime, memory, capability and environment/source constraints.
-Prepared release artifacts must also use runtime version `0.22.1`, as required
-by the current CLI.
-Different runtimes, provider versions, programs or logical provider metadata
-cannot be combined. Repeated compatibility tuples, unsafe paths/symlinks, oversized inputs
-and more than 128 variants fail explicitly. Missing listed variants are errors;
-omit variants that were not built. Supplying no variants deliberately produces
-an empty snapshot index with cold-boot assets.
+The first directory supplies the base provider manifest and cold-boot assets.
+The remaining directories supply native layouts and their compatibility
+metadata. Logical provider fields (program, memory, identity, version, runtime,
+and capabilities) must match exactly. `rootfs`, `kernel`, and `coldCompatibility`
+may differ between platform builds. Cold assets must stay within the loader
+limits (2 GiB rootfs, 64 MiB kernel, 64 KiB UTF-8 program), and all referenced
+blobs are checksum-verified. Index and manifest schema versions must be the
+integer `2`. Prepared release artifacts must use runtime version `0.22.1`, as
+the current CLI requires.
+
+Assembly fails on mixed runtimes, provider versions, programs, or logical
+metadata, repeated compatibility tuples, unsafe paths or symlinks, and more than
+128 variants. Missing listed variants are errors, so omit variants that were not
+built. With no variants, assembly produces an empty index that cold-boots.
+It creates output parents privately, rejects unsafe existing ancestors, and
+removes group and other write permissions from the artifact.
 
 The output is both a standalone provider artifact and an OCI image layout:
 
@@ -323,29 +282,21 @@ index.json                # native multi-platform/multi-vendor OCI index
 blobs/sha256/HEX           # pinned index, native manifests, config, memory, transport
 ```
 
-Index serialization and variant order are canonical. Native manifest, config,
-memory and transport bytes are preserved without adding a snapshot wrapper.
-Descriptors retain native compatibility and snapshot-key annotations; standard
-OCI platforms (`linux/amd64`, `darwin/arm64`) are added for registry tooling.
-Publication uses a temporary ORAS catalog referencing the pinned native index;
-the catalog does not change the published index digest or consumer contract.
-Identical captured bytes and provider inputs produce identical index and blob
-digests regardless of input directory names or variant argument order. This is
-not a promise that independent VM boots yield identical memory snapshots; their
-captured bytes can differ. Keep the captured inputs and use a pinned Python/Rust
-toolchain for reproducible release assembly. No build time, local path, tag, registry address or authentication material is
-added to the OCI graph. The provider manifest records its repository
-separately. Native
-reference-name annotations retain Hyperlight's runtime version and snapshot key.
+Native manifest, config, memory, and transport bytes are preserved without a
+snapshot wrapper. Descriptors keep their native compatibility and snapshot-key
+annotations, and standard OCI platforms (`linux/amd64`, `darwin/arm64`) are
+added for registry tooling. Identical captured bytes and provider inputs produce
+identical digests, regardless of directory names or variant order. Independent
+VM boots can still capture different memory bytes, so keep the captured inputs
+for reproducible release assembly. The OCI graph contains no build time, local
+path, tag, registry address, or credentials; the provider manifest records its
+repository separately.
 
-Publication requires an explicit command, repository and tag, plus **ORAS 1.2+**
-on `PATH`. ORAS uses standard Docker credential configuration, including
-`DOCKER_CONFIG`, Docker credential helpers and `docker login HOST` (or
-`oras login HOST`). No new secrets or credential flags are needed. Do not put
-credentials in repository arguments, provider manifests or build configuration.
-Only `HOST/REPOSITORY` is accepted: no URL schemes, userinfo, tags or digests.
-TLS verification stays enabled; the tooling provides no insecure/plain-HTTP
-publication switch.
+Publication requires an explicit command, repository, and tag, plus **ORAS 1.2+**
+on `PATH`. ORAS uses standard Docker credential configuration (`DOCKER_CONFIG`,
+credential helpers, or `docker login HOST`). Never put credentials in arguments,
+provider manifests, or build configuration. Only `HOST/REPOSITORY` is accepted,
+with no URL scheme, userinfo, tag, or digest. TLS verification always stays on.
 
 ```bash
 # This is the only step that writes to a registry. Run it explicitly when authorized.
@@ -354,15 +305,13 @@ just providers::snapshot-publish \
   provider-0.3.0 build/published-providers/kind
 ```
 
-The command validates and freezes the local graph, copies the full multi-platform
-index and all referenced variants without platform filtering, then fetches the
-published index **by digest** and verifies its exact bytes. The success output is
-`HOST/REPOSITORY@sha256:HEX`; tags are discovery aliases, never runtime inputs.
-Only after success does it create the output provider directory. That directory
-retains the complete verified OCI layout, the pinned `snapshotIndex`, all
-cold-boot assets, and `snapshotRepository`. Provider startup selects the local
-variant without a registry request; the repository remains available for cache
-repair or artifacts whose local layout was intentionally removed:
+The command copies the full multi-platform index and all referenced variants,
+then fetches the published index **by digest** and verifies its exact bytes. The
+success output is `HOST/REPOSITORY@sha256:HEX`; tags are discovery aliases, never
+runtime inputs. The output provider directory keeps the verified OCI layout, the
+pinned `snapshotIndex`, the cold-boot assets, and `snapshotRepository`. Startup
+uses the local variant without a registry request. The repository remains
+available for cache repair:
 
 ```bash
 ly provider pull-snapshots --registry ghcr.io/example/kind-snapshots \
@@ -380,81 +329,55 @@ just package-preview "$PWD/build/release-providers"
 just package-release vX.Y.Z "$PWD/build/release-providers"
 ```
 
-The optional `provider-artifacts` argument is also supported by `cli::package`,
-`cli::package-preview`, `cli::package-release` and
+The optional `provider-artifacts` argument is also accepted by `cli::package`,
+`cli::package-preview`, `cli::package-release`, and
 `scripts/package-platform.py --provider-artifacts DIRECTORY`. Local indexes and
-every referenced variant blob are verified and retained in platform/provider
-archives.
-Packaging freezes provider files into private staging, revalidates their
-manifest and pinned graph, then uses those same files for both archives.
-Installer file-size, total-size, entry-count and path checks run before copying
-provider inputs into staging, and run again when writing the archives.
-The combined platform input list, including all providers and platform base
-files, is also checked before either provider is copied.
-Staging retains the original preflight manifest as its comparison baseline;
-later source reads cannot replace it. Lookup errors such as a non-directory
-intermediate component remain errors.
-After all archives succeed, packaging atomically records the platform version
-and the frozen provider versions in `.provider-versions.json` in the output
-directory. Alias creation uses this metadata rather than reopening mutable
-source graphs, and refuses it when the checkout's version differs; keep it with
-the versioned archives when creating aliases in a separate invocation.
-Packaging removes the previous marker before replacing the first archive.
-A failed rebuild therefore cannot create aliases from a mixed archive set;
-rerun packaging successfully before creating aliases.
-Provider assets cannot use the reserved release path `LICENSE` or its descendants.
-Source mutations during staging fail explicitly; later source changes cannot
-alter the archived provider bytes.
-Manifest comparisons use canonical JSON, so numeric type changes during staging
-are rejected rather than treated as equal values.
-Prepared artifacts must match the checkout's declared provider identity and
-program. These consistency checks are not build-input provenance: build the
-canonical cold assets from the intended release templates, rootfs recipe and
-pinned kernel before capturing variants.
-Assembled layouts retain their index blob in the release archive, so an
-extracted local artifact can also be published. Native input layouts need not
-contain that extra content-addressed copy.
-Release archives must fit the existing installers: each entry and the
-compressed archive at most 1 GiB, total extracted file bytes at most 4 GiB,
-and at most 100,000 entries. Packaging rejects larger layouts instead of emitting
-uninstallable archives. Native snapshot assembly/publication still supports 4 GiB memory blobs, but
-release packaging rejects layouts that exceed installer limits. Hard-linked
-inputs are stored as separate regular archive files.
-Archive names must also meet the loader path rules above and use only ASCII
-letters, digits, `.`, `_`, `/`, `@`, `+`, `=`, or `-`, as required by the shell
-installer.
-Release packaging never invokes publication implicitly. No workflow changes or
-GitHub Actions are required to use these recipes.
+every referenced variant blob are verified and retained in the archives.
+
+Packaging freezes provider files into private staging and uses those files for
+both archives. Source changes during staging fail explicitly. Prepared artifacts
+must match the checkout's declared provider identity and program. Build the cold
+assets from the intended release templates, rootfs recipe, and pinned kernel
+before capturing variants.
+
+Release archives must fit the installers: each entry and the compressed archive
+at most 1 GiB, extracted files at most 4 GiB total, and at most 100,000 entries.
+Packaging rejects oversized layouts. Archive names may use only ASCII letters,
+digits, `.`, `_`, `/`, `@`, `+`, `=`, or `-`. Release packaging never publishes
+to a registry.
+
+After all archives succeed, packaging writes `.provider-versions.json` to the
+output directory. Alias creation reads this marker and refuses it if the
+checkout's version differs. The previous marker is removed before the first
+archive is replaced, so a failed rebuild cannot produce aliases from a mixed set.
+Keep the marker with the versioned archives when creating aliases separately.
+Provider assets cannot use the reserved path `LICENSE` or its descendants.
+Assembled layouts keep their index blob in the release archive, so an extracted
+local artifact can be published again.
 
 Output directories must be new. Assembly and publication stage locally, leave
-inputs unchanged, clean temporary files on failure and rename the completed
-output only at success. Invalid inputs fail before network publication.
-Publication checks that the frozen provider manifest still equals the
-validated input and constructs the pinned index blob from its frozen bytes.
-Authentication/permission errors, helper failures, timeouts, copy failures,
-unsupported registry media types and post-publication digest mismatches fail
-the build; they do not emit a success-shaped provider artifact. After the copy,
-publication also confirms that every child manifest, config and layer of the
-graph is in the registry with the expected digest and size, without
-downloading them. ORAS output is suppressed because registry/helper diagnostics
-can contain credentials; set `LAMPYR_ORAS_VERBOSE=1` to show it while
-troubleshooting. Each ORAS command has a ten-minute deadline; the copy allows
-longer for large graphs, assuming at least 1 MiB/s. A failed/interrupted
-publication can leave remote blobs or an updated tag: remote writes cannot be
-rolled back atomically. Fix the cause and retry from the unchanged local layout
-with a new local output directory; runtime consumers remain digest-pinned.
+inputs unchanged, and rename the output only on success. Invalid inputs fail
+before any network access. Any authentication, helper, timeout, copy, or digest
+error fails the build without emitting a provider artifact. After the copy,
+publication confirms that every manifest, config, and layer is in the registry
+with the expected digest and size. ORAS output is suppressed because it can
+contain credentials; set `LAMPYR_ORAS_VERBOSE=1` to show it when troubleshooting.
+Each ORAS command has a ten-minute deadline; the copy allows longer for large
+graphs (at least 1 MiB/s assumed).
+
+Remote writes cannot be rolled back. A failed or interrupted publication can
+leave remote blobs or an updated tag. Fix the cause and retry from the unchanged
+local layout with a new output directory. Runtime consumers remain digest-pinned.
 
 At startup, an absent compatible variant (including an empty index) cold-boots
 from the packaged assets; a missing/corrupt selected blob or restore error does
 not. Packaged release providers select their local OCI variant before
 consulting the registry/cache path described below.
 
-`just providers::test-snapshots` exercises deterministic archives and indexes,
-input rejection, explicit publication/auth invocation, redacted failures and
-release preservation without contacting any registry or requiring KVM/secrets.
-The recipe installs checksum-pinned ORAS and copies the actual multi-platform graph between
-two local layouts. These checks are included in `cli::test-packaging`; Rust
-artifact tests exercise the generated output through the real loader.
+`just providers::test-snapshots` checks deterministic archives, input rejection,
+publication and auth handling, and release preservation without contacting a
+registry or requiring KVM. It copies the multi-platform graph between two local
+layouts using a checksum-pinned ORAS. `cli::test-packaging` includes these checks.
 
 ### Native snapshot descriptor contents
 
@@ -508,16 +431,16 @@ default; `LAMPYR_SNAPSHOT_REGISTRY` overrides it.
 Existing local indexes take precedence. Keep layouts immutable while providers
 are running; remove corrupt cache entries only after stopping those providers.
 
-An absent or unavailable default registry index, no compatible variant, or a
-host without a detected hypervisor or CPU vendor permits cold boot from the
-platform-specific local rootfs. Loading a provider on a host
-without a detected hypervisor or CPU vendor does not contact the registry.
-Unavailable default repositories emit a warning. Explicit registry overrides,
-integrity failures, and restore failures are errors.
-Pulls verify digests and sizes and support cancellation. Each request times out
-after 120 seconds; blob downloads time out after 120 seconds without data.
-Metadata, token and error responses are cut off at 64 KiB while they are read;
-memory and transport downloads are bounded to 4 GiB and 2 MiB.
+If the default registry is unavailable, no variant is compatible, or the host has
+no detected hypervisor or CPU vendor, the provider cold-boots from the local
+rootfs. Unavailable default repositories emit a warning. Explicit registry
+overrides, integrity failures, and restore failures are errors. Hosts without a
+detected hypervisor or CPU vendor do not contact the registry.
+
+Pulls verify digests and sizes and support cancellation. Requests time out after
+120 seconds, and blob downloads time out after 120 seconds without data.
+Metadata and error responses are capped at 64 KiB. Memory and transport
+downloads are capped at 4 GiB and 2 MiB.
 
 ## Artifact manifest
 
@@ -577,15 +500,11 @@ Docker bridge.
 Lampyr does not give the provider a Docker executable.
 It does not mount the host socket in the provider guest.
 
-Bridge connection errors include `peer=<address:port>` and a `phase`:
-`first-byte`, `tls-handshake`, `daemon-connect`, or `authenticated-forwarding`.
-TCP EOF before authentication is reported as EOF, not a handshake timeout.
-Handshake timeouts include TLS byte counts, elapsed and last-I/O times, the
-negotiated protocol, the client certificate count, and pending read/write state.
-The error context identifies the failed read, write, or connection operation.
-Use these fields to locate the failed connection and phase, not to infer the
-root cause of a provider upload failure. Peer addresses identify sockets, not
-guest processes. The bridge does not log request data or credentials.
+Bridge errors report `peer=<address:port>` and a `phase` (`first-byte`,
+`tls-handshake`, `daemon-connect`, or `authenticated-forwarding`). TCP EOF before
+authentication is reported as EOF, not a handshake timeout. Use these fields to
+locate the failed connection, not to infer the cause of an upload failure. The
+bridge never logs request data or credentials.
 
 Use `provider-manifests` only for `apply`.
 A provider with this capability has access equivalent to a Kubernetes cluster
@@ -594,9 +513,8 @@ Lampyr writes the `before` and `after` manifests to private local YAML files.
 It shows their resource identities and security-sensitive types.
 It then asks for approval.
 
-These files use standard Kubernetes YAML.
-You can examine the files or apply them manually in phase order.
-For automated operations, specify `--approve-provider-manifests`.
+The files are standard Kubernetes YAML, so you can review them or apply them
+manually in phase order. For automated runs, pass `--approve-provider-manifests`.
 
 ## Provider protocol
 
@@ -674,12 +592,11 @@ Specify every kind that a source plan can return in the artifact manifest:
 ]
 ```
 
-Lampyr permits Broker, Trigger, and custom API groups that belong to the provider.
-For a custom API group, the approved provider plan must install a Namespaced CRD.
-Lampyr does not permit core Kubernetes resources, workloads, Secrets, RBAC, Jobs,
-or built-in Knative source types.
-Broker and Trigger must use the default Broker.
-They must use the `/events/knative` path for the selected Lampyr Service.
+Lampyr allows Broker, Trigger, and custom API groups owned by the provider. A
+custom group must install a Namespaced CRD. Core resources, workloads, Secrets,
+RBAC, Jobs, and built-in Knative source types are not allowed. Broker and
+Trigger must use the default Broker and the `/events/knative` path of the
+selected Lampyr Service.
 
 Every source operation receives this request:
 
@@ -708,9 +625,8 @@ The `source-create` operation returns:
 - `observations`: Returned manifests whose Kubernetes state is necessary for readiness checks.
 - `timeoutSeconds`: Time limit, in seconds, for creation and readiness checks.
 
-Lampyr checks the plan limits and adds ownership labels.
-It permits objects only in the requested namespace.
-It applies the manifests and saves the resource inventory.
+Lampyr checks plan limits, adds ownership labels, allows objects only in the
+requested namespace, applies the manifests, and saves the inventory.
 
 The `source-status` operation receives the requested observations and returns:
 
