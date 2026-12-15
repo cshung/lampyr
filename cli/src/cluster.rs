@@ -1253,7 +1253,11 @@ fn bind(
         .as_str()
         .context("provider returned no kubeconfig context")?;
     let mut persisted = connection.clone();
-    let verification = if installation.supports_operation(Operation::Credential)? {
+    let verification = if connection_uses_exec_credential(connection) {
+        ensure!(
+            installation.supports_operation(Operation::Credential)?,
+            "provider returned exec credentials without credential support"
+        );
         let credential = installation.invoke(
             Operation::Credential,
             json!({"name":installation.record.name,"interactive":false}),
@@ -1307,6 +1311,12 @@ fn bind(
         "connection belongs to another installation"
     );
     Ok(())
+}
+
+fn connection_uses_exec_credential(connection: &Value) -> bool {
+    connection["users"]
+        .as_array()
+        .is_some_and(|users| users.len() == 1 && users[0]["user"]["exec"].is_object())
 }
 
 fn apply_manifests(kube: &Kube<'_>, manifests: &[Value]) -> Result<()> {
@@ -1808,6 +1818,25 @@ mod tests {
             calls.into_inner(),
             ["bootstrap", "health", "persist", "supports"]
         );
+    }
+
+    #[test]
+    fn only_exec_connections_use_the_credential_broker() {
+        assert!(!connection_uses_exec_credential(&json!({
+            "users":[{"user":{
+                "client-certificate-data":"Y2VydA==",
+                "client-key-data":"a2V5"
+            }}]
+        })));
+        assert!(connection_uses_exec_credential(&json!({
+            "users":[{"user":{"exec":{"command":"kubelogin"}}}]
+        })));
+        assert!(!connection_uses_exec_credential(&json!({
+            "users":[
+                {"user":{"exec":{"command":"one"}}},
+                {"user":{"exec":{"command":"two"}}}
+            ]
+        })));
     }
 
     #[test]
