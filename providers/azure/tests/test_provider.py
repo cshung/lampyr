@@ -115,6 +115,22 @@ class ProviderTests(unittest.TestCase):
         bindings = provider.INGRESS.bindings(valid["config"])
         self.assertEqual(bindings["ingressDnsRecord"], "apps")
 
+        missing_zone = copy.deepcopy(self.request)
+        missing_zone["config"].update({
+            "domain": "apps.example.com",
+            "ingress": {
+                "tls": {
+                    "mode": "acme",
+                    "email": "platform@example.com",
+                },
+            },
+        })
+        with patch.object(provider, "apply") as apply:
+            result = provider.invoke(missing_zone)
+        self.assertEqual(result["code"], "invalid-config")
+        self.assertIn("requires ingress.azureDnsZoneResourceId", result["message"])
+        apply.assert_not_called()
+
         invalid = [
             {"ingress": {"tls": {"mode": "acme", "email": "bad"}}},
             {

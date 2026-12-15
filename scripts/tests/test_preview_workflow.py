@@ -983,6 +983,7 @@ cleanup
             "On Azure, `acme` requires `azureDnsZoneResourceId`",
             tls_guide,
         )
+        self.assertIn("(`selfSigned` must omit it)", tls_guide)
 
     def test_archive_attestations_and_verification(self):
         subjects = {
