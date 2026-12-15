@@ -101,6 +101,13 @@ func leaseCompletionSeverity(status int, outcome LeaseOutcome) int {
 	return outcomeSeverity*10 + statusSeverity
 }
 
+func leaseFinishedFailure() *AcquireFailure {
+	return &AcquireFailure{
+		Status: http.StatusServiceUnavailable,
+		Body:   "lease is already finished\n",
+	}
+}
+
 func (lease *Lease) mergeFinishLocked(status int, outcome LeaseOutcome) {
 	if !lease.finishSet ||
 		leaseCompletionSeverity(status, outcome) >
@@ -192,10 +199,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 	lease.mu.Lock()
 	if lease.finished {
 		lease.mu.Unlock()
-		return ReverifiedLease{}, &AcquireFailure{
-			Status: http.StatusServiceUnavailable,
-			Body:   "lease is already finished\n",
-		}
+		return ReverifiedLease{}, leaseFinishedFailure()
 	}
 	if lease.reverifyDone != nil {
 		done := lease.reverifyDone
@@ -207,10 +211,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 			rev, fail := lease.reverified, lease.reverifyFailure
 			lease.mu.Unlock()
 			if finished && fail == nil {
-				return ReverifiedLease{}, &AcquireFailure{
-					Status: http.StatusServiceUnavailable,
-					Body:   "lease is already finished\n",
-				}
+				return ReverifiedLease{}, leaseFinishedFailure()
 			}
 			return rev, fail
 		case <-ctx.Done():
@@ -316,10 +317,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 	}
 	lease.mu.Lock()
 	if lease.finished {
-		failure := &AcquireFailure{
-			Status: http.StatusServiceUnavailable,
-			Body:   "lease is already finished\n",
-		}
+		failure := leaseFinishedFailure()
 		lease.reverifyFailure = failure
 		lease.metric.CloneDuration = totalAcquired
 		lease.metric.FiberID = reverified.ID
