@@ -68,8 +68,9 @@ ingress:
 
 Lampyr supplies the HTTP-01 solver. cert-manager receives no DNS credentials.
 The ingress provider must arrange for each Service hostname to reach Kourier.
-On Azure, `acme` requires `azureDnsZoneResourceId`; only `issuer` mode can omit
-it when the public ingress address and DNS records are managed externally.
+On Azure, `acme` requires `azureDnsZoneResourceId`; `issuer` may omit it when
+the public ingress address and DNS records are managed externally
+(`selfSigned` must omit it).
 
 To use an existing issuer:
 
