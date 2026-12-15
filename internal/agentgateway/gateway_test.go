@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -978,7 +979,11 @@ func (w *watchedFakeHome) WatchSnapshot(string) (consumer.Status, bool) {
 }
 
 func TestWebSocketHandlerReusePoolMissReverifiesAndPreservesBody(t *testing.T) {
+	var upstreamRequests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upstreamRequests.Add(1) == 2 {
+			w.Header().Set("Connection", "close")
+		}
 		b, _ := io.ReadAll(r.Body)
 		_, _ = w.Write(b)
 	}))
@@ -1066,13 +1071,9 @@ func TestWebSocketHandlerReusePoolMissReverifiesAndPreservesBody(t *testing.T) {
 		t.Fatalf("clones after warm pooled hit = %d, want 1", clonesAfterWarm)
 	}
 
-	// 3. Close upstream server so http.Transport's readLoop evicts the pooled
-	// keep-alive socket, then move session to a new server while Watch lags;
-	// streaming POST body must hit IsCachedPoolMiss, Reverify to new server,
-	// and deliver full body intact.
-	upstream.CloseClientConnections()
-	upstream.Close()
-	time.Sleep(30 * time.Millisecond)
+	// 3. The second response closes its keep-alive connection. Move the session
+	// to a new server while Watch lags; the streaming POST must deterministically
+	// hit IsCachedPoolMiss, Reverify, and deliver the full body intact.
 	rebornSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		_, _ = fmt.Fprintf(w, "REBORN:%s", b)

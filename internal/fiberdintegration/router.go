@@ -83,17 +83,39 @@ type RevisionRoute struct {
 	Kind                 string                  `json:"kind"`
 	Namespace            string                  `json:"namespace"`
 	Revision             string                  `json:"revision"`
+	UID                  string                  `json:"uid,omitempty"`
 	Execution            project.ExecutionPolicy `json:"execution"`
 	ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
 	TargetConcurrency    *float64                `json:"targetConcurrency,omitempty"`
+	H2C                  bool                    `json:"h2c,omitempty"`
+	Unready              bool                    `json:"-"`
+	ActiveState          *bool                   `json:"-"`
 	Timeout              string                  `json:"timeout"`
 	Routed               bool                    `json:"routed"`
 }
 
 func (revision RevisionRoute) Version() string {
-	compatible := revision
-	compatible.TargetConcurrency = nil
-	data, _ := json.Marshal(compatible)
+	routed := revision.Routed
+	if revision.ActiveState != nil {
+		routed = *revision.ActiveState
+	}
+	data, _ := json.Marshal(struct {
+		Kind                 string                  `json:"kind"`
+		Namespace            string                  `json:"namespace"`
+		Revision             string                  `json:"revision"`
+		Execution            project.ExecutionPolicy `json:"execution"`
+		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+		Timeout              string                  `json:"timeout"`
+		Routed               bool                    `json:"routed"`
+	}{
+		Kind:                 revision.Kind,
+		Namespace:            revision.Namespace,
+		Revision:             revision.Revision,
+		Execution:            revision.Execution,
+		ContainerConcurrency: revision.ContainerConcurrency,
+		Timeout:              revision.Timeout,
+		Routed:               routed,
+	})
 	return tokenDigest(data)
 }
 
@@ -661,7 +683,24 @@ func newH2CTransport() http.RoundTripper {
 	return transport
 }
 
+// SetRevisions replaces the active Revision routes directly from Kubernetes
+// Revision resources without reading a projected ConfigMap directory.
+func (router *Router) SetRevisions(revisions map[string]RevisionRoute) {
+	valid := make(map[string]RevisionRoute, len(revisions))
+	for key, rev := range revisions {
+		if err := rev.Validate(); err != nil {
+			log.Printf("Revision route %s: %v", key, err)
+			continue
+		}
+		valid[rev.Namespace+"/"+rev.Revision] = rev
+	}
+	router.applyRevisions(valid)
+}
+
 func (router *Router) Reload() error {
+	if router.routesDir == "" {
+		return nil
+	}
 	return router.reload(os.ReadFile)
 }
 
@@ -769,11 +808,17 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 		}
 	}
 	router.mu.Lock()
+	var replacedKeys []string
 	for key, previous := range router.revisions {
-		if _, kept := revisions[key]; !kept {
+		next, kept := revisions[key]
+		uidChanged := kept && previous.UID != "" && next.UID != "" && previous.UID != next.UID
+		if !kept || uidChanged {
 			delete(router.generations, key)
 			delete(router.drainingPools, key)
 			forgetRevision(previous.Namespace, previous.Revision)
+			if uidChanged {
+				replacedKeys = append(replacedKeys, key)
+			}
 		}
 	}
 	for key := range revisions {
@@ -782,10 +827,33 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 			router.generations[key] = router.nextGeneration
 		}
 	}
+	var resetKeys []string
+	for key, next := range revisions {
+		previous, hadPrev := router.revisions[key]
+		if (!hadPrev && next.UID != "") || (hadPrev && previous.UID != "" && next.UID != "" && previous.UID != next.UID) {
+			resetKeys = append(resetKeys, key)
+		}
+	}
+	type revisionResetter interface {
+		Reset(namespace, name string)
+	}
+	for _, key := range resetKeys {
+		if ns, revName, ok := strings.Cut(key, "/"); ok {
+			if resetter, hasReset := router.homes.(revisionResetter); hasReset {
+				resetter.Reset(ns, revName)
+			} else {
+				router.homes.Forget(ns, revName, "")
+			}
+		}
+	}
 	router.revisions = revisions
+	replacedSet := make(map[string]bool, len(replacedKeys))
+	for _, key := range replacedKeys {
+		replacedSet[key] = true
+	}
 	var removed []*routerPool
 	for key, pool := range router.pools {
-		if !retain[key] {
+		if !retain[key] || replacedSet[key] {
 			delete(router.pools, key)
 			if router.generations[pool.namespace+"/"+pool.revision] != 0 {
 				reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(0)
@@ -794,7 +862,7 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 				pool.mu.Lock()
 				wasConcurrent := pool.slotCap != 1
 				pool.mu.Unlock()
-				if wasConcurrent {
+				if wasConcurrent && !replacedSet[key] {
 					if router.drainingPools[key] == nil {
 						router.drainingPools[key] = make(map[*routerPool]struct{})
 					}
@@ -1065,6 +1133,8 @@ func (router *Router) Close() error {
 // retried, if set, is told of each retry.
 type reverifyFunc func(context.Context, func(string)) (consumer.Fiber, bool, error)
 
+var errRevisionChanged = errors.New("Revision changed during Fiber acquisition")
+
 func (router *Router) acquire(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string)) (consumer.Fiber, func(LeaseOutcome), error) {
 	fiber, finish, _, err := router.acquireSlot(ctx, request, namespace, revision, execution, retried, nil)
 	return fiber, finish, err
@@ -1117,6 +1187,26 @@ func (router *Router) nextRetryGrant(
 }
 
 func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCache func(result string)) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+	return router.acquireSlotAtGeneration(
+		ctx,
+		request,
+		namespace,
+		revision,
+		0,
+		execution,
+		retried,
+		onCache,
+	)
+}
+
+func (router *Router) acquireSlotAtGeneration(
+	ctx, request context.Context,
+	namespace, revision string,
+	revisionGeneration uint64,
+	execution project.ExecutionPolicy,
+	retried func(reason string),
+	onCache func(result string),
+) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
 	// The request holds the connection from before its clone until its
 	// fiber is released, or hands the hold to its pooled slot, so a prune
 	// never closes it in between.
@@ -1126,7 +1216,17 @@ func (router *Router) acquireSlot(ctx, request context.Context, namespace, revis
 	}
 	deadline := time.Now().Add(router.AcquireTimeout)
 	for attempt := 0; ; attempt++ {
-		fiber, finish, reverify, err := router.clone(request, deadline, attempt == 0, namespace, revision, execution, grant, onCache)
+		fiber, finish, reverify, err := router.clone(
+			request,
+			deadline,
+			attempt == 0,
+			namespace,
+			revision,
+			revisionGeneration,
+			execution,
+			grant,
+			onCache,
+		)
 		if err == nil {
 			return fiber, finish, reverify, nil
 		}
@@ -1448,9 +1548,25 @@ func (router *Router) completeFlight(
 	}
 }
 
-func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCache func(string)) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+func (router *Router) clone(
+	request context.Context,
+	deadline time.Time,
+	whole bool,
+	namespace, revision string,
+	revisionGeneration uint64,
+	execution project.ExecutionPolicy,
+	grant HomeGrant,
+	onCache func(string),
+) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
 	poolKey := namespace + "/" + revision
 	if execution.Mode == project.ExecutionFresh {
+		router.mu.RLock()
+		currentGeneration := router.generations[poolKey]
+		router.mu.RUnlock()
+		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
+			drop(grant.Client)
+			return consumer.Fiber{}, nil, nil, errRevisionChanged
+		}
 		cloneCtx, cancel := context.WithDeadline(request, deadline)
 		fiber, err := grant.Client.Clone(cloneCtx, grant.Token, "", time.Until(deadline), nil)
 		cut := !whole && cloneCtx.Err() != nil
@@ -1461,6 +1577,13 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 				router.forgetHome(request, namespace, revision, grant.UID, err)
 			}
 			return consumer.Fiber{}, nil, nil, err
+		}
+		router.mu.RLock()
+		currentGeneration = router.generations[poolKey]
+		router.mu.RUnlock()
+		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
+			router.endSlot(slotRelease{client: grant.Client, id: fiber.ID})
+			return consumer.Fiber{}, nil, nil, errRevisionChanged
 		}
 		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
@@ -1475,6 +1598,11 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		}
 	}
 	router.mu.Lock()
+	if revisionGeneration != 0 && router.generations[poolKey] != revisionGeneration {
+		router.mu.Unlock()
+		drop(grant.Client)
+		return consumer.Fiber{}, nil, nil, errRevisionChanged
+	}
 	slotCap := int64(1)
 	slotTarget := 1.0
 	if rev, ok := router.revisions[poolKey]; ok {
@@ -2265,10 +2393,12 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		http.Error(w, "invalid Knative Revision selection", http.StatusBadRequest)
 		return
 	}
+	revisionKey := namespace + "/" + revisionName
 	router.mu.RLock()
-	revision, known := router.revisions[namespace+"/"+revisionName]
+	revision, known := router.revisions[revisionKey]
+	revisionGeneration := router.generations[revisionKey]
 	router.mu.RUnlock()
-	if !known {
+	if !known || revision.Unready {
 		http.Error(w, "Knative Revision is not ready", http.StatusServiceUnavailable)
 		return
 	}
@@ -2282,7 +2412,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	netheader.RewriteHostOut(request)
 	// Labels come only from Revisions the router has a route for, and are
 	// recorded only while that route still exists.
-	metrics := router.metricsFor(namespace, revision.Revision)
+	metrics := revisionMetrics{router: router, key: revisionKey, generation: revisionGeneration}
 	recorder := &statusRecorder{ResponseWriter: w}
 	w = recorder
 	clientCtx := request.Context()
@@ -2376,8 +2506,8 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	}
 	allowConcurrent := revision.SlotConcurrency(execution) != 1
 	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
-	fiber, finish, reverify, err := router.acquireSlot(
-		acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, onRetry,
+	fiber, finish, reverify, err := router.acquireSlotAtGeneration(
+		acquireCtx, acquireTraceCtx, namespace, revision.Revision, revisionGeneration, execution, onRetry,
 		recordReuseCache,
 	)
 	stopAcquire()

@@ -150,6 +150,22 @@ func NewTable() *Table {
 	}
 }
 
+// Stage replaces the active table with the union of live (last acknowledged)
+// and candidate (about to be written) rules without retiring live rules yet,
+// keeping memory bounded while both generations remain valid during reload.
+func (t *Table) Stage(live, candidate []RouteRule) {
+	next := make(map[string]RouteRule, len(live)+len(candidate))
+	for _, rule := range live {
+		next[rule.ID] = cloneRouteRule(rule)
+	}
+	for _, rule := range candidate {
+		next[rule.ID] = cloneRouteRule(rule)
+	}
+	t.mu.Lock()
+	t.rules = next
+	t.mu.Unlock()
+}
+
 func (t *Table) Replace(rules []RouteRule) {
 	now := time.Now()
 	next := make(map[string]RouteRule, len(rules))
@@ -755,11 +771,17 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 // WriteAtomic writes data to path with mode 0644 via an atomic rename in the
 // same directory, skipping the write when the existing file already matches.
 func WriteAtomic(path string, data []byte) (bool, error) {
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
-		return false, nil
+	return writeAtomicMode(path, data, 0o644, 0o755)
+}
+
+func writeAtomicMode(path string, data []byte, fileMode, dirMode os.FileMode) (bool, error) {
+	if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm() == fileMode {
+		if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+			return false, nil
+		}
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return false, err
 	}
 	tmp, err := os.CreateTemp(dir, ".agw-cfg-*")
@@ -773,11 +795,11 @@ func WriteAtomic(path string, data []byte) (bool, error) {
 			_ = os.Remove(tmpName)
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
+	if err := tmp.Chmod(fileMode); err != nil {
 		_ = tmp.Close()
 		return false, err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return false, err
 	}

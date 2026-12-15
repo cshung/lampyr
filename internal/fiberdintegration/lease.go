@@ -462,6 +462,10 @@ func (router *Router) Revisions() map[string]RevisionRoute {
 			target := *v.TargetConcurrency
 			v.TargetConcurrency = &target
 		}
+		if v.ActiveState != nil {
+			as := *v.ActiveState
+			v.ActiveState = &as
+		}
 		out[k] = v
 	}
 	return out
@@ -576,10 +580,12 @@ func (router *Router) beginAcquisition(
 			Body:   "invalid Knative Revision selection\n",
 		}
 	}
+	revisionKey := namespace + "/" + revisionName
 	router.mu.RLock()
-	revision, known := router.revisions[namespace+"/"+revisionName]
+	revision, known := router.revisions[revisionKey]
+	revisionGeneration := router.generations[revisionKey]
 	router.mu.RUnlock()
-	if !known {
+	if !known || revision.Unready {
 		return nil, &AcquireFailure{
 			Status: http.StatusServiceUnavailable,
 			Body:   "Knative Revision is not ready\n",
@@ -610,7 +616,7 @@ func (router *Router) beginAcquisition(
 	if path == "" {
 		path = "/"
 	}
-	metrics := router.metricsFor(namespace, revision.Revision)
+	metrics := revisionMetrics{router: router, key: revisionKey, generation: revisionGeneration}
 	received := time.Now()
 	metric := RequestMetric{
 		Service: revision.Revision,
@@ -667,8 +673,15 @@ func (router *Router) beginAcquisition(
 	)
 	allowConcurrent := revision.SlotConcurrency(execution) != 1
 	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
-	fiber, finish, reverify, err := router.acquireSlot(
-		acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, onRetry, recordReuseCache,
+	fiber, finish, reverify, err := router.acquireSlotAtGeneration(
+		acquireCtx,
+		acquireTraceCtx,
+		namespace,
+		revision.Revision,
+		revisionGeneration,
+		execution,
+		onRetry,
+		recordReuseCache,
 	)
 	stopAcquire()
 	var upgradeCleanup func()

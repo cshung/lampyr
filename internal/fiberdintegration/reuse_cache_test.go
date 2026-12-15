@@ -45,6 +45,18 @@ type watchedCountingHome struct {
 	withholdWatch bool
 }
 
+type blockingEnsureWatchHome struct {
+	*countingCloneHome
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (home *blockingEnsureWatchHome) EnsureWatch() {
+	home.once.Do(func() { close(home.entered) })
+	<-home.release
+}
+
 func (w *watchedCountingHome) WatchSnapshot(string) (consumer.Status, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -97,6 +109,7 @@ func TestCachedReuseSlotSkipsPerRequestCloneAndRecoversOnFailure(t *testing.T) {
 		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
 		live:              true,
 	}
+
 	forgets := new(atomic.Int32)
 	router.homes = forgetfulHomes{
 		testHomeResolver: testHomeResolver{client: watched},
@@ -164,6 +177,57 @@ func TestCachedReuseSlotSkipsPerRequestCloneAndRecoversOnFailure(t *testing.T) {
 	}
 	if got := watched.clones.Load(); got != 3 {
 		t.Fatalf("Clone RPCs after recovery = %d, want 3", got)
+	}
+}
+
+func TestRevisionUIDReplacementRejectsAcquisitionPausedBeforePoolLookup(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	key := revision.Namespace + "/" + revision.Revision
+	revision.UID = "old-revision-uid"
+	router.applyRevisions(map[string]RevisionRoute{key: revision})
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	home := &blockingEnsureWatchHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		entered:           entered,
+		release:           release,
+	}
+	router.homes = &switchableResolver{
+		current: HomeGrant{
+			UID:       "old-grant-uid",
+			Token:     "old-token",
+			MaxFibers: 1,
+			Client:    home,
+		},
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/", revision))
+		done <- rec
+	}()
+	<-entered
+
+	replacement := revision
+	replacement.UID = "new-revision-uid"
+	router.applyRevisions(map[string]RevisionRoute{key: replacement})
+	close(release)
+
+	rec := <-done
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stale acquisition status = %d, want 503", rec.Code)
+	}
+	router.mu.RLock()
+	pool := router.pools[key]
+	router.mu.RUnlock()
+	if pool != nil {
+		t.Fatalf("stale acquisition created replacement pool: %+v", pool)
+	}
+	if got := home.clones.Load(); got != 0 {
+		t.Fatalf("stale acquisition cloned %d Fibers, want 0", got)
 	}
 }
 

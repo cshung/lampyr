@@ -122,6 +122,11 @@ var defaultAutoscalerConfig = func() *autoscalerconfig.Config {
 	return config
 }()
 
+// DefaultAutoscalerConfig returns Knative's default autoscaler configuration.
+func DefaultAutoscalerConfig() *autoscalerconfig.Config {
+	return defaultAutoscalerConfig.DeepCopy()
+}
+
 type autoscalerStore struct {
 	*configmap.UntypedStore
 }
@@ -382,7 +387,9 @@ type revisionSpec struct {
 	timeout           time.Duration
 }
 
-func resolveConcurrencyTarget(
+// ResolveConcurrencyTarget applies Knative's hard concurrency limit, soft
+// target, and target-utilization settings.
+func ResolveConcurrencyTarget(
 	annotations map[string]string,
 	concurrency int64,
 	config *autoscalerconfig.Config,
@@ -519,7 +526,7 @@ func validateRevisionWithConfig(
 	if effective.Mode == project.ExecutionFresh && concurrency != 1 {
 		return revisionSpec{}, fmt.Errorf("containerConcurrency must be 1")
 	}
-	concurrencyTarget, err := resolveConcurrencyTarget(
+	concurrencyTarget, err := ResolveConcurrencyTarget(
 		revision.Annotations,
 		concurrency,
 		autoscalerConfig,
@@ -1005,7 +1012,7 @@ func (r *Reconciler) publishRevision(
 		target := spec.concurrencyTarget
 		if target < autoscaling.TargetMin {
 			var err error
-			target, err = resolveConcurrencyTarget(
+			target, err = ResolveConcurrencyTarget(
 				revision.Annotations,
 				spec.concurrency,
 				defaultAutoscalerConfig,

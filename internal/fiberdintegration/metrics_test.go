@@ -225,6 +225,56 @@ func TestRetiredReusePoolCannotOverwriteReplacementMetrics(t *testing.T) {
 	}
 }
 
+func TestRecreatedRevisionDoesNotInheritDrainingFiberMetrics(t *testing.T) {
+	router, client, route, file := namedRouter(t, "reuse-new-uid-1002", "30s", project.ExecutionReuse)
+	zero := int64(0)
+	target := 70.0
+	route.UID = "old-uid"
+	route.ContainerConcurrency = &zero
+	route.TargetConcurrency = &target
+	data, _ := json.Marshal(route)
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	oldEntered := make(chan struct{})
+	oldFinish := make(chan struct{})
+	client.handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(oldEntered)
+		<-oldFinish
+		fmt.Fprint(w, "done")
+	})
+	oldDone := make(chan struct{})
+	go func() {
+		router.ServeHTTP(httptest.NewRecorder(), revisionRequest("GET", "/", route))
+		close(oldDone)
+	}()
+	<-oldEntered
+
+	route.UID = "new-uid"
+	data, _ = json.Marshal(route)
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	labels := []string{route.Namespace, route.Revision}
+	if got := testutil.ToFloat64(fibersBusy.WithLabelValues(labels...)); got != 0 {
+		close(oldFinish)
+		t.Fatalf("replacement Revision inherited old UID busy Fiber metric = %v", got)
+	}
+
+	close(oldFinish)
+	<-oldDone
+	if got := testutil.ToFloat64(fibersBusy.WithLabelValues(labels...)); got != 0 {
+		t.Fatalf("old UID completion changed replacement busy Fiber metric = %v", got)
+	}
+}
+
 func TestRouterMetricsIgnoreUnknownRevisions(t *testing.T) {
 	router, _, route := routerFixture(t, project.ExecutionFresh)
 	route.Revision = "unrouted-9999"

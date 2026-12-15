@@ -99,6 +99,7 @@ type cachedHome struct {
 
 type homeCache struct {
 	mu        sync.Mutex
+	epoch     uint64
 	refreshAt time.Time
 	nextAsk   time.Time
 	homes     []cachedHome
@@ -128,9 +129,11 @@ type CallerGrants struct {
 	// Dial overrides how a home is dialled, for tests.
 	Dial func(ctx context.Context, address, serverName string) (FiberClient, error)
 
-	mu          sync.Mutex
-	homes       map[string]*homeCache
-	connections map[homeAddress]*homeConnection
+	mu                sync.Mutex
+	resetEpochs       map[string]uint64
+	inFlightRefreshes map[string]int
+	homes             map[string]*homeCache
+	connections       map[homeAddress]*homeConnection
 	// draining are pruned connections that still hold fibers.
 	draining map[*homeConnection]bool
 	client   *http.Client
@@ -143,11 +146,28 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 	if !grantName.MatchString(namespace) || !grantName.MatchString(name) {
 		return HomeGrant{}, fmt.Errorf("invalid CapacityGrant reference")
 	}
-	cache := grants.cache(namespace + "/" + name)
+	key := namespace + "/" + name
+	grants.mu.Lock()
+	if grants.homes == nil {
+		grants.homes = make(map[string]*homeCache)
+	}
+	cache := grants.homes[key]
+	if cache == nil {
+		cache = &homeCache{epoch: grants.resetEpochs[key]}
+		grants.homes[key] = cache
+	}
 	cache.mu.Lock()
 	now := time.Now()
-	if (!now.Before(cache.refreshAt) || !cache.live(now)) && !now.Before(cache.nextAsk) && cache.asking == nil {
+	startRefresh := (!now.Before(cache.refreshAt) || !cache.live(now)) && !now.Before(cache.nextAsk) && cache.asking == nil
+	if startRefresh {
 		cache.asking = make(chan struct{})
+		if grants.inFlightRefreshes == nil {
+			grants.inFlightRefreshes = make(map[string]int)
+		}
+		grants.inFlightRefreshes[key]++
+	}
+	grants.mu.Unlock()
+	if startRefresh {
 		go grants.refresh(cache, namespace, name)
 	}
 	// A refresh in flight, failed or empty leaves the homes already held
@@ -165,6 +185,12 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 		case <-asking:
 		case <-ctx.Done():
 			return HomeGrant{}, ctx.Err()
+		}
+		grants.mu.Lock()
+		evicted := grants.homes[key] != cache || cache.epoch < grants.resetEpochs[key]
+		grants.mu.Unlock()
+		if evicted {
+			return HomeGrant{}, fmt.Errorf("CapacityGrant %s/%s was invalidated during refresh", namespace, name)
 		}
 	}
 	cache.mu.Lock()
@@ -196,11 +222,31 @@ func (grants *CallerGrants) refresh(cache *homeCache, namespace, name string) {
 	// closes one a refresh has just made.
 	grants.mu.Lock()
 	defer grants.mu.Unlock()
+	now := time.Now()
+	key := namespace + "/" + name
+	if grants.inFlightRefreshes[key] <= 1 {
+		delete(grants.inFlightRefreshes, key)
+	} else {
+		grants.inFlightRefreshes[key]--
+	}
+	if cache.epoch < grants.resetEpochs[key] {
+		cache.mu.Lock()
+		cache.homes = nil
+		cache.lastErr = fmt.Errorf("CapacityGrant %s/%s was reset during refresh", namespace, name)
+		cache.nextAsk = now.Add(askBackoff)
+		close(cache.asking)
+		cache.asking = nil
+		cache.mu.Unlock()
+		grants.prune()
+		if grants.homes[key] == nil && grants.inFlightRefreshes[key] == 0 {
+			delete(grants.resetEpochs, key)
+		}
+		return
+	}
 	// A Retain while the controller was asked may have dropped the cache,
 	// and a prune would then close the connections made for its waiters.
 	// It goes back unless a new cache has taken its place; the next Retain
 	// drops it again if its Revision is still not routed.
-	key := namespace + "/" + name
 	if _, replaced := grants.homes[key]; !replaced {
 		if grants.homes == nil {
 			grants.homes = make(map[string]*homeCache)
@@ -213,7 +259,7 @@ func (grants *CallerGrants) refresh(cache *homeCache, namespace, name string) {
 		}
 	}
 	// The backoff runs from when the answer came, however long it took.
-	now := time.Now()
+	now = time.Now()
 	cache.mu.Lock()
 	switch {
 	case err != nil:
@@ -292,6 +338,11 @@ func (grants *CallerGrants) Retain(keep map[string]bool) {
 	for key := range grants.homes {
 		if !keep[key] {
 			delete(grants.homes, key)
+		}
+	}
+	for key := range grants.resetEpochs {
+		if !keep[key] && grants.homes[key] == nil && grants.inFlightRefreshes[key] == 0 {
+			delete(grants.resetEpochs, key)
 		}
 	}
 	grants.prune()
@@ -588,6 +639,30 @@ func (grants *CallerGrants) Forget(namespace, name, failedUID string) {
 	cache.mu.Unlock()
 }
 
+// Reset replaces a Revision's cached grant slot with a fresh empty cache and
+// advances resetEpochs[key] so an older in-flight refresh for that key cannot
+// repopulate grants.homes even if Retain subsequently drops the unrouted key.
+func (grants *CallerGrants) Reset(namespace, name string) {
+	grants.mu.Lock()
+	defer grants.mu.Unlock()
+	if grants.homes == nil {
+		grants.homes = make(map[string]*homeCache)
+	}
+	if grants.resetEpochs == nil {
+		grants.resetEpochs = make(map[string]uint64)
+	}
+	key := namespace + "/" + name
+	if old := grants.homes[key]; old != nil {
+		old.mu.Lock()
+		old.homes = nil
+		old.lastErr = fmt.Errorf("CapacityGrant %s/%s was reset", namespace, name)
+		old.mu.Unlock()
+	}
+	grants.resetEpochs[key]++
+	grants.homes[key] = &homeCache{epoch: grants.resetEpochs[key]}
+	grants.prune()
+}
+
 func (grants *CallerGrants) cache(key string) *homeCache {
 	grants.mu.Lock()
 	defer grants.mu.Unlock()
@@ -596,7 +671,7 @@ func (grants *CallerGrants) cache(key string) *homeCache {
 	}
 	cache := grants.homes[key]
 	if cache == nil {
-		cache = &homeCache{}
+		cache = &homeCache{epoch: grants.resetEpochs[key]}
 		grants.homes[key] = cache
 	}
 	return cache

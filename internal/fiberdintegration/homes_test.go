@@ -1475,3 +1475,155 @@ func TestWatchSnapshotRejectsExpiredCycleBeforeWatchReturns(t *testing.T) {
 		t.Fatal("WatchSnapshot remained live after cycleCtx expired while Watch had not yet returned")
 	}
 }
+
+func TestCallerGrantsResetThenRetainRejectsStaleInFlightRefresh(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "fiberd.io/v1alpha1", "kind": "CapacityGrant",
+			"metadata": map[string]any{"namespace": "default", "name": name},
+			"spec":     map[string]any{"fibers": map[string]any{"max": 4}},
+		})
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	askEntered := make(chan struct{})
+	allowAsk := make(chan struct{})
+	var blockDemo atomic.Bool
+	blockDemo.Store(true)
+	var askSeq atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		if reqBody["name"] == "demo" && blockDemo.CompareAndSwap(true, false) {
+			close(askEntered)
+			<-allowAsk
+		}
+		seq := askSeq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"serverName":"home","grants":[{"uid":"uid-%s-%d","address":"127.0.0.1:19999","token":"tok-%s-%d","expiresAt":%q}]}`,
+			reqBody["name"], seq, reqBody["name"], seq, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano))
+	}))
+	t.Cleanup(issuer.Close)
+
+	grants := &CallerGrants{
+		API:    apiAt(t, apiSrv.URL),
+		Issuer: issuer.URL,
+		HTTP:   issuer.Client(),
+		Dial: func(context.Context, string, string) (FiberClient, error) {
+			return &testFiberClient{}, nil
+		},
+	}
+	t.Cleanup(func() { _ = grants.Close() })
+
+	// Warm an unrelated Revision ("keep-rev") first.
+	firstKeep, err := grants.Resolve(context.Background(), "default", "keep-rev")
+	if err != nil {
+		t.Fatalf("initial Resolve(keep-rev): %v", err)
+	}
+
+	resDone := make(chan error, 1)
+	go func() {
+		_, err := grants.Resolve(context.Background(), "default", "demo")
+		resDone <- err
+	}()
+	<-askEntered
+
+	// Recreated unrouted "demo" triggers Reset("demo") followed by Retain({"default/keep-rev": true}).
+	grants.Reset("default", "demo")
+	grants.Retain(map[string]bool{"default/keep-rev": true})
+
+	close(allowAsk)
+	if err := <-resDone; err == nil {
+		t.Fatal("expected stale Resolve before Reset+Retain to fail")
+	}
+	grants.mu.Lock()
+	_, reinserted := grants.homes["default/demo"]
+	_, epochLeaked := grants.resetEpochs["default/demo"]
+	grants.mu.Unlock()
+	if reinserted || epochLeaked {
+		t.Fatalf("stale refresh reinserted=%v or leaked resetEpochs=%v after Reset+Retain", reinserted, epochLeaked)
+	}
+
+	// Verify Reset("demo") did NOT break subsequent refreshes on unrelated "keep-rev".
+	grants.Forget("default", "keep-rev", firstKeep.UID)
+	if g, err := grants.Resolve(context.Background(), "default", "keep-rev"); err != nil || g.UID == firstKeep.UID {
+		t.Fatalf("unrelated Revision refresh after Reset(demo) = (%+v, %v), want fresh uid != %s", g, err, firstKeep.UID)
+	}
+}
+
+func TestCallerGrantsResetClearsWarmHomesFromInvalidatedCache(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "fiberd.io/v1alpha1",
+			"kind":       "CapacityGrant",
+			"metadata":   map[string]any{"namespace": "default", "name": "demo"},
+			"spec":       map[string]any{"fibers": map[string]any{"max": 4}},
+		})
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	var blockNext atomic.Bool
+	askEntered := make(chan struct{})
+	allowAsk := make(chan struct{})
+	var seq atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if blockNext.CompareAndSwap(true, false) {
+			close(askEntered)
+			<-allowAsk
+		}
+		n := seq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"serverName":"home","grants":[{"uid":"uid-%d","address":"127.0.0.1:19999","token":"tok-%d","expiresAt":%q}]}`,
+			n, n, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano))
+	}))
+	t.Cleanup(issuer.Close)
+
+	grants := &CallerGrants{
+		API:    apiAt(t, apiSrv.URL),
+		Issuer: issuer.URL,
+		HTTP:   issuer.Client(),
+		Dial: func(context.Context, string, string) (FiberClient, error) {
+			return &testFiberClient{}, nil
+		},
+	}
+	t.Cleanup(func() { _ = grants.Close() })
+
+	// 1. Populate cache.homes with uid-1 and hold its connection open.
+	initial, err := grants.Resolve(context.Background(), "default", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hold(initial.Client); err != nil {
+		t.Fatal(err)
+	}
+	defer drop(initial.Client)
+
+	// 2. Mark uid-1 failed so the next Resolve enters refresh while cache.homes still holds uid-1.
+	grants.Forget("default", "demo", initial.UID)
+	blockNext.Store(true)
+
+	type resOut struct {
+		grant HomeGrant
+		err   error
+	}
+	waiterDone := make(chan resOut, 1)
+	go func() {
+		g, rErr := grants.Resolve(context.Background(), "default", "demo")
+		waiterDone <- resOut{grant: g, err: rErr}
+	}()
+	<-askEntered
+
+	// 3. Reset("default", "demo") invalidates the old cache while waiter is blocked on asking.
+	grants.Reset("default", "demo")
+	close(allowAsk)
+
+	got := <-waiterDone
+	if got.err == nil {
+		t.Fatalf("Resolve after Reset returned stale pre-Reset home %q instead of failing", got.grant.UID)
+	}
+}
+
+
