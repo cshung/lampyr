@@ -15,6 +15,9 @@ Run this walkthrough from a Lampyr repository checkout. You need:
 
 - an Azure subscription where you can create resource groups, AKS, and related
   networking resources;
+- when using `managedEntra: true`, permission to create Azure role assignments
+  at the AKS resource scope, such as Owner or User Access Administrator plus
+  Contributor;
 - Docker, `kubectl` on `PATH`, `just`, and the repository build prerequisites;
 - local `/dev/kvm` access for the Azure provider and `ly dev`; and
 - an OCI registry where you can push images and the cluster can pull them.

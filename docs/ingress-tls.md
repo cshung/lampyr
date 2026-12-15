@@ -77,7 +77,7 @@ ingress:
   tls:
     mode: issuer
     issuerRef:
-      name: corporate.ca
+      name: corporate-ca
       kind: ClusterIssuer
       group: cert-manager.io
 ```
