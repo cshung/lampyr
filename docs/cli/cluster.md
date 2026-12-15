@@ -5,9 +5,9 @@ title: ly cluster
 # `ly cluster`
 
 Install, check, or remove Lampyr on any existing Kubernetes context. A provider
-is optional: its guest only provisions infrastructure and returns a standard kubeconfig.
+is optional: it only provisions infrastructure and returns a standard kubeconfig.
 `ly` owns Kubernetes, platform installation, Eventing, source lifecycle, and
-health; it contains no Kind, k3d, or Azure provisioning implementation.
+health; it contains no Kind, k3d, or Azure provisioning code.
 
 From a checkout, put `ly` on your `PATH`, then create and enter a Workspace.
 If you already have a Workspace, enter it instead of scaffolding another:
@@ -25,10 +25,11 @@ ly cluster health
 ly cluster uninstall --delete-cluster
 ```
 
-Without `--provider`, commands use the existing kubeconfig/context directly:
-no provider artifact, private provider state, Docker, or local hypervisor is
-needed. A fresh installation defaults to the standard preloaded platform image
-tags:
+Without `--provider`, commands use the existing kubeconfig context directly, with
+no provider artifact, Docker, or hypervisor. Omit `--context` to use the current
+context. Kubernetes authentication is unchanged, and provider-created contexts
+embed validated credentials, so no Lampyr credential plugin is needed. A fresh
+installation defaults to the preloaded platform images:
 
 ```yaml
 # platform.yaml
@@ -43,39 +44,28 @@ ly cluster health --context customer
 ly cluster uninstall --context customer
 ```
 
-The defaults are `ghcr.io/hyperlight-dev/lampyr/fiberd:preview` and
-`ghcr.io/hyperlight-dev/lampyr/fiber-router:preview`. The images are public on
-GHCR; an offline cluster can preload them before installation.
-The local ingress defaults use NodePorts `30080` and `30443`; use
-`--provider-config platform.yaml` to override the images, ingress, domain, or
-HTTPS port for a managed cluster.
+The defaults above are public on GHCR; an offline cluster can preload them.
+Local ingress uses NodePorts `30080` and `30443`. For a managed cluster, override
+the images, ingress, domain, or HTTPS port with `--provider-config platform.yaml`.
 
-Omit `--context` to use the current kubeconfig context. Existing Kubernetes
-authentication is used unchanged; `ly` does not replace its credentials.
-Provider-created contexts also contain validated embedded credentials and need
-no Lampyr credential plugin after installation.
-Uninstall removes Lampyr, not the existing cluster. Context names are opaque:
-`ly` never infers a provider from a `kind-`, `k3d-`, or `aks-` prefix.
+Omit `--context` to use the current kubeconfig context.
+Uninstall removes Lampyr, not the cluster. Context names are opaque: `ly` never infers a provider from a `kind-`, `k3d-`, or `aks-` prefix.
 
-Only infrastructure provisioning/deletion uses a provider. With
-`--delete-cluster`, an omitted provider is looked up from the installation's
+Only infrastructure provisioning and deletion use a provider. With
+`--delete-cluster`, an omitted provider is read from the installation's
 ConfigMap; clusters without a recorded provider cannot be deleted this way.
 
-Run cluster commands from inside a Workspace, or use `--workspace` to point to
-a different Workspace root. With a provider, Lampyr infers the infrastructure
-source as `infra/PROVIDER/NAME`; `--workspace` never points to that nested
-source directory.
-All cluster lifecycle commands read bootstrap manifests from the Workspace's
-`k8s/` directory. These files are copied during `ly scaffold workspace` and are
-customer-editable; Lampyr Home retains the immutable runtime and provider
+Run commands inside a Workspace or pass `--workspace`. With a provider, the source
+is `infra/PROVIDER/NAME`, never the `--workspace` directory itself. Bootstrap
+manifests come from the Workspace's customer-editable `k8s/` directory (copied by
+`ly scaffold workspace`); Lampyr Home keeps the immutable runtime and provider
 artifacts.
 
-Existing installations remain bound to their original Workspace and are not
-moved automatically. If an installation used the checkout root, manage it
-from the previous checkout revision that still has its manifest. Use a new
-installation name for a separate Workspace; `--workspace` does not reassign
-an existing installation. Keep the old installation state until its resources
-have been accounted for and cleaned up.
+Existing installations stay bound to their original Workspace. If one used the
+checkout root, manage it from the previous checkout revision that still has its
+manifest. For a separate Workspace, use a new installation name; `--workspace`
+never reassigns an existing installation. Keep the old installation state until
+its resources have been cleaned up.
 
 | Option | Purpose |
 |---|---|
@@ -97,8 +87,8 @@ have been accounted for and cleaned up.
 See [provider authoring](../provider-authoring.md) for the artifact, protocol,
 capability, packaging, and installation contract.
 
-Kind owns ingress ports, optional initial YAML `source`, prebuilt image loading,
-and the local registry. For example:
+Kind owns ingress ports, an optional initial YAML `source`, prebuilt image loading,
+and the local registry:
 
 ```yaml
 # kind.yaml
@@ -159,28 +149,25 @@ ly cluster install --provider azure --eventing \
   --approve-provider-manifests
 ```
 
-The Azure guest signs in using its dedicated per-installation cache. Host
-`az login` and host Azure environment credentials are not reused. The current
-`authenticationMode` values are `browser` (the default) and `deviceCode` for
-remote or headless environments where the browser cannot reach the callback.
-The current
-non-AAD AKS configuration returns embedded client-certificate credentials,
-which `ly` validates and merges directly into the standard kubeconfig. On
-Unix hosts, Lampyr protects both the installation directory and its Azure CLI
-cache with owner-only (`0700`) permissions before every use.
+The Azure guest signs in with a dedicated per-installation cache; host `az login`
+and Azure environment credentials are not reused. `authenticationMode` is
+`browser` (default) or `deviceCode` for hosts that cannot reach the browser
+callback. Non-AAD AKS returns embedded client-certificate credentials, which `ly`
+validates and merges into the kubeconfig. On Unix hosts, the installation
+directory and Azure CLI cache are set to `0700` before every use.
 
 ## fiberd-k8s-controller
 
-`ly cluster install` installs cert-manager and its csi-driver unless the
-cluster has them, then fiberd-k8s-controller from `controllerManifest`. That
-is a local file, resolved against the `--provider-config` file that names it,
-or an `https://` URL, which the install downloads and applies as the URL serves
-it then: no digest pins it, so name a file to install a fixed manifest.
-`grantImage` and `helperImage` must be pinned by `sha256` digest in a fully
-qualified repository, such as `ghcr.io/team/fiberd@sha256:...`, since the
-GrantPolicy lists their repositories. `ly cluster install` checks all three
-before the provider creates anything. A reinstall applies cert-manager only to
-a cluster without it, so Lampyr never upgrades a cert-manager it installed.
+`ly cluster install` installs cert-manager and its csi-driver unless the cluster
+already has them, then fiberd-k8s-controller from `controllerManifest`. That
+value is a local file (resolved against the `--provider-config` file) or an
+`https://` URL applied as served. URLs are not digest-pinned, so use a file to
+install a fixed manifest. `grantImage` and `helperImage` must be pinned by
+`sha256` digest in a fully qualified repository (for example
+`ghcr.io/team/fiberd@sha256:...`), because the GrantPolicy lists their
+repositories. All three are checked before the provider creates anything.
+Reinstall applies cert-manager only to a cluster without it, so Lampyr never
+upgrades a cert-manager it installed.
 
 Lampyr adds `runtimes.fiberd.io/hyperlight=true` only to namespace `default`.
 The GrantPolicy permits only Hyperlight. It allows no runtime in a namespace
@@ -188,54 +175,48 @@ without a runtime label.
 
 ## Fiberd templates
 
-`ly deploy` pushes every Revision's fiberd template to one repository per
-installation. Grant Pods pull templates only from the repositories the
-installation lists as `zygoteRegistries`, and `ly cluster install` picks the
-repository this way:
+`ly deploy` pushes each Revision's fiberd template to one repository per
+installation. Grant Pods pull templates only from the repositories listed in
+`zygoteRegistries`. `ly cluster install` chooses the repository as follows:
 
-- If `zygoteRegistries` is given and admits a local registry mirror's
-  in-cluster target, the repository is `lampyr/fiberd-templates` in that
-  mirror: the host pushes through the mirror's key, and grant Pods pull from
-  its target.
-  This is the normal case on Kind and k3d, whose local registry the provider
-  names as a mirror.
-- Otherwise, if `zygoteRegistries` is given, the repository is its first
-  entry. If that entry's registry is a local mirror's in-cluster target, at a
-  path the first rule didn't pick, the host pushes through that mirror's key
-  at the given path, so it can reach the registry. Otherwise it pushes to the
-  entry directly.
-- If `zygoteRegistries` is not given, a registry mirror can be the template
-  registry only if it is a local registry: its key is `localhost`,
-  `127.0.0.1` or `::1`, or it is reached over plain HTTP and its key is no
-  public registry such as `docker.io`. The repository is then
-  `lampyr/fiberd-templates` in it, and `zygoteRegistries` defaults to that
-  repository, spelled as the cluster reaches it. Without exactly one
-  such mirror, as on AKS or an existing cluster without one, the install is
-  refused until it gives `zygoteRegistries`.
+1. If `zygoteRegistries` admits a local registry mirror's in-cluster target,
+   the repository is `lampyr/fiberd-templates` in that mirror. The host pushes
+   through the mirror's key, and grant Pods pull from its target. This is the
+   normal case on Kind and k3d, which the provider names as a mirror.
+2. Otherwise, if `zygoteRegistries` is given, the repository is its first entry.
+   If that entry is a local mirror's in-cluster target at a path rule 1 did not
+   pick, the host pushes through the mirror's key at that path. Otherwise it
+   pushes to the entry directly.
+3. If `zygoteRegistries` is not given, a mirror qualifies only if it is local:
+   its key is `localhost`, `127.0.0.1`, or `::1`, or it is plain HTTP and its key
+   is not a public registry such as `docker.io`. The repository is then
+   `lampyr/fiberd-templates` there, and `zygoteRegistries` defaults to it. Without
+   exactly one such mirror (as on AKS), the install is refused until
+   `zygoteRegistries` is given.
 
-Each `zygoteRegistries` entry is a repository, a registry and a path such as
-`myacr.azurecr.io/templates`, as the GrantPolicy takes it: the registry is
-`localhost` or has a dot or a port, the path is lowercase, and there is no
-tag or digest. `ly cluster install` refuses an entry that is not before the
-provider creates anything. A given list must admit the
-repository spelled as grant Pods reach it, and `ly cluster install` refuses
-several admitted mirrors, since it cannot pick one. Grant Pods pull templates
-without credentials, so the repository, including one pushed to directly,
-must allow anonymous pulls. A template is sealed to the cluster's
-fleet key, whose private half is the `default/lampyr-fiberd-seal-key`
-Secret, so anyone who can get Secrets in `default` can open it, and anyone
-who can reach the repository can list and download it. `ly cluster
-uninstall` deletes the fleet key with the services, so no template pushed
-before it opens again, and the first deploy after the next install makes a
-new key. The Azure provider's Eventing ACR does not allow anonymous pulls,
-so AKS needs another repository, such as a Standard ACR with anonymous pull
-enabled; `ly cluster install` refuses an AKS install without
-`zygoteRegistries` before it creates anything. Spell a plain HTTP repository
-with `http://`. An entry may also spell `https://`, the default, which `ly
-cluster install` strips from every entry, since the GrantPolicy spells TLS
-registries without a scheme. An install on an existing cluster may give
-its local registry, which the host and the cluster reach by different names,
-as its one local registry mirror instead:
+Each `zygoteRegistries` entry is a registry and path (for example
+`myacr.azurecr.io/templates`) with no tag or digest. The registry must be
+`localhost` or contain a dot or port, and the path must be lowercase. Invalid
+entries are refused before anything is created. The list must admit the
+repository as grant Pods reach it, and install is refused if it admits several
+mirrors. `https://` (the default) is stripped from entries because the
+GrantPolicy spells TLS registries without a scheme; use `http://` for plain HTTP.
+
+Grant Pods pull templates anonymously, so the repository (including a directly
+pushed one) must allow anonymous pulls. Templates are sealed to the cluster's
+fleet key (private half: the `default/lampyr-fiberd-seal-key` Secret). Anyone who
+can read Secrets in `default` can open them, and anyone who can reach the
+repository can list and download them. `ly cluster uninstall` deletes the fleet
+key with the services, so earlier templates cannot be opened again; the next
+deploy after reinstall creates a new key.
+
+The Azure Eventing ACR does not allow anonymous pulls, so AKS needs another
+repository, such as a Standard ACR with anonymous pull enabled. Without
+`zygoteRegistries`, `ly cluster install` refuses an AKS install before creating
+anything.
+
+On an existing cluster, the local registry is reached by different names from
+the host and the cluster. Declare it as the one local registry mirror instead:
 
 ```yaml
 # platform.yaml
@@ -247,61 +228,45 @@ registryMirrors:
 
 ## Host capabilities
 
-Artifacts declare only scoped files/state, cloud networking, authentication
-cache, and Docker capabilities. There is no host command or platform callback.
-Kind/k3d and their Docker clients are packaged as PIE executables in custom guest
-images; no host Kind, k3d, or Go is required. On Linux/amd64, `ly` downloads and verifies
-its pinned kubectl if it is absent from PATH.
+Artifacts declare only scoped files/state, cloud networking, authentication cache,
+and Docker capabilities; there is no host command or platform callback. Kind,
+k3d, and their Docker clients ship as PIE executables in guest images, so no host
+Kind, k3d, or Go is needed. On Linux/amd64, `ly` downloads its pinned kubectl if
+it is not on PATH.
 
 A provider operation must declare the `docker` capability, and the user must
-grant the installation access with `--allow-docker`. Neither is sufficient by
-itself.
+also pass `--allow-docker`. Docker access uses a short-lived, mutually
+authenticated TLS bridge to the selected socket, restricted to an exact TCP
+destination policy with per-operation credentials (set `DOCKER_HOST` for a
+non-default socket). It is effectively host-root access, so trust providers
+before granting it. Azure requests no Docker access.
 
-Providers that declare `provider-manifests` are trusted like Kubernetes cluster
-operators: `ly` applies their manifests using the selected context's
-credentials. Lampyr writes `before.yaml` and `after.yaml` locally, prints a
-colored resource summary, and asks before applying them. During retained-cluster
-uninstall, it writes and prompts separately for `cleanup.yaml`. Use
-`--approve-provider-manifests` to bypass either prompt in automation. The files
-are standard Kubernetes YAML and may be inspected or applied manually while
-preserving their documented lifecycle phase.
+Providers that declare `provider-manifests` are trusted like cluster operators:
+`ly` applies their manifests with the selected context's credentials. It writes
+`before.yaml`, `after.yaml`, and, on retained-cluster uninstall, `cleanup.yaml`,
+then shows a resource summary and asks before applying each. Pass
+`--approve-provider-manifests` to skip the prompts. The files are standard
+Kubernetes YAML and can also be applied manually. Without `--provider`, a plan
+stored in the cluster is never trusted implicitly: reinstall and retained
+uninstall still show it and require the same prompt or flag.
 
-Running without `--provider` does not implicitly trust a plan stored in the
-cluster. Reinstall and retained-cluster uninstall show the stored resources and
-require the same prompt or `--approve-provider-manifests` flag before applying
-or deleting provider-managed objects.
-
-The runtime cannot mount a host Unix socket as a transport. Docker access uses
-a short-lived mutually authenticated TLS bridge to the selected Unix socket,
-with an exact TCP destination policy and per-operation credentials. Set
-`DOCKER_HOST=unix:///path/to/docker.sock` for a non-default socket. Docker access
-is effectively host-root access, not a restricted Docker API sandbox; trust
-providers before granting it. Azure requests no Docker access.
-
-All runtime images must be built and published out of band. From a checkout,
+Runtime images are built and published out of band. From a checkout,
 `just cli::runtime-images` prepares the default local images before Kind or k3d
-installation. Azure requires a published node preparation image digest in
-`nodeSetupImage`; Event Grid additionally requires published image digests in
-`eventGridControllerImage` and `eventGridAdapterImage`. Installation never
-builds or pushes images.
+installation. Azure needs a published digest for `nodeSetupImage`, and Event
+Grid also needs digests for `eventGridControllerImage` and
+`eventGridAdapterImage`. Installation never builds or pushes images.
 
 Providers may emit `before`, `after`, and retained-uninstall `cleanup` manifests
-in their private runtime plan. `ly` applies them around shared platform
-bootstrap. The Azure guest owns Event Grid manifests and source create/status/delete
-semantics; `ly` validates and executes its generic Kubernetes plans. Kubeconfig
-validation, ownership-safe profile merging, cluster UID checks, cancellation, and
-deadlines remain host-enforced.
+in their private runtime plan. `ly` applies them around shared bootstrap; the
+Azure guest owns Event Grid manifests and source lifecycle. Kubeconfig
+validation, profile merging, cluster UID checks, cancellation, and deadlines stay
+host-enforced. The runtime plan and platform settings live in an
+installation-owned Secret, so health, reinstall, and retained uninstall can be
+retried. Event Grid source operations reopen the owning Azure installation and its
+customer workspace.
 
-The applied runtime plan and platform settings are retained in an
-installation-owned Kubernetes Secret. Native health, reinstall, and retained
-uninstall remain retryable; Event Grid source operations reopen the owning
-Azure provider installation and its customer workspace.
-
-Uninstall retains infrastructure unless `--delete-cluster` is supplied.
-Providers verify ownership before destructive operations. Azure retains its
-customer resource group even when deleting AKS; check for remaining billable
-resources afterward.
-
-Explicit full deletion still removes owned infrastructure if Kubernetes
-cleanup fails. That cleanup failure is reported as an error, including the
-possibility of external source resources needing manual cleanup.
+Uninstall retains infrastructure unless `--delete-cluster` is given. Providers
+verify ownership before destructive operations. Azure keeps its resource group
+even when deleting AKS, so check for remaining billable resources. If Kubernetes
+cleanup fails during full deletion, owned infrastructure is still removed, and
+the error reports any external source resources that need manual cleanup.
