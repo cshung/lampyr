@@ -982,12 +982,18 @@ cleanup
             "With `issuer`, omit `azureDnsZoneResourceId` only when",
             guide,
         )
+        self.assertIn("set `azureDnsZoneResourceId: null`", guide)
         self.assertNotIn("--insecure", guide)
         self.assertIn(
             "On Azure, `acme` requires `azureDnsZoneResourceId`",
             tls_guide,
         )
         self.assertIn("(`selfSigned` must omit it)", tls_guide)
+        self.assertIn(
+            "On a new installation, omitting `ingress.tls`",
+            tls_guide,
+        )
+        self.assertIn("set `azureDnsZoneResourceId: null`", tls_guide)
 
     def test_archive_attestations_and_verification(self):
         subjects = {
