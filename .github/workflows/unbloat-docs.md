@@ -123,7 +123,17 @@ Slash-command runs cannot save this cache. Also use GitHub to check recent pull 
 
 ### 2. Find Documentation Files
 
-Scan the repository for markdown documentation files. Common locations include:
+Never scan, select, or edit files under `docs/designs/` or `docs/adr/`,
+including all subdirectories. Design documents and decision records are outside
+this workflow's scope. This applies to scheduled, manual, and `/unbloat` runs;
+PR changes, cache entries, and slash-command requests do not override it.
+
+List tracked Markdown candidates with the excluded paths removed:
+````bash
+git ls-files -- '*.md' ':(exclude)docs/designs/**' ':(exclude)docs/adr/**'
+````
+
+Consider only eligible Markdown documentation from that list. Common locations include:
 - `docs/` directory
 - `README.md` files
 - `.md` files in project root
@@ -147,6 +157,7 @@ Look for documentation files that were recently modified or are likely to benefi
 **IMPORTANT**: Work on only **ONE file at a time** to keep changes small and reviewable.
 
 **NEVER select these types of files**:
+- Files under `docs/designs/` or `docs/adr/`, even if modified in the triggering PR
 - Auto-generated documentation
 - Changelog or release notes
 - License or legal files
@@ -172,7 +183,8 @@ Choose the file most in need of improvement based on:
 
 ### 4. Analyze the File
 
-**First, verify the file is editable**:
+**First, verify the file is editable**: check its path before reading it.
+Skip anything under `docs/designs/` or `docs/adr/`; then check the frontmatter:
 ````bash
 # Check frontmatter for disable-agentic-editing flag
 awk '
@@ -183,6 +195,8 @@ awk '
 ````
 
 If this command returns a match, **STOP** - the file is protected. Select a different file.
+
+If no eligible documentation remains, use `noop` without making changes.
 
 Once you've confirmed the file is editable, read it and identify bloat:
 - Count bullet points - are there excessive lists?
