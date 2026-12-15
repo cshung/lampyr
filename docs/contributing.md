@@ -29,19 +29,17 @@ just build-ly
 build/ly doctor
 ```
 
-`just setup-hluk` downloads the pinned Hyperlight-Unikraft executable
-and matching kernel into `build/`, verifying archive and file SHA-256 digests.
-Runtime filesystem images are pulled from upstream GHCR by immutable digest.
-The same assets are used locally and in CI; no Cargo or Unikraft kernel
-compilation is needed. Fiberd is a pinned Go module, and fiberd-k8s-controller
-an installation input. Knative Serving, Eventing, and Kourier use release
-manifests and images.
+`just setup-hluk` downloads the pinned Hyperlight-Unikraft executable and
+kernel into `build/`, verifying SHA-256 digests. Runtime filesystem images are
+pulled from upstream GHCR by immutable digest, so no Cargo or Unikraft kernel
+compilation is needed. Fiberd is a pinned Go module; fiberd-k8s-controller and
+the Knative Serving, Eventing, and Kourier release manifests are installation
+inputs.
 
-Snapshot artifacts are plain OCI images packaged with the standard Dockerfile
-frontend. Grant Pods run stock fiberd, which fiberd-k8s-controller deploys
-and issues grants to, with Lampyr's helper (`build/hluk-helper`) restoring
-the snapshots; nodes need KVM and the device plugin, not a separate container
-runtime shim.
+Snapshots are plain OCI images. Grant Pods run stock fiberd; fiberd-k8s-controller
+deploys them and issues their grants, and Lampyr's helper (`build/hluk-helper`)
+restores the snapshots. Nodes need KVM and the device plugin, not a separate
+container runtime shim.
 
 `build/serving-controller` reconciles Knative Revisions into CapacityGrants and
 ships in the `fiberd` image. `build/fiber-router` routes application requests
@@ -50,10 +48,8 @@ and manages fiber acquisition and release through each grant's own Pod.
 The GNU Linux `hluk` release requires glibc 2.39 or newer on the host. The
 default Kind configuration uses the pinned Debian 13-based Kubernetes v1.35.8
 image from Kind v0.33.0. The k3d provider uses K3s nodes; grant Pods supply
-their own compatible GNU userspace.
-
-Repository checkouts are discovered automatically for local builds. See
-[`ly setup`](cli/setup.md) for the release-archive mechanism.
+their own compatible GNU userspace. Local builds discover repository checkouts
+automatically; see [`ly setup`](cli/setup.md) for the release-archive mechanism.
 
 Infrastructure providers are independent guest projects under `providers/`.
 `ly` accepts their opaque configuration files and invokes their declared
@@ -91,17 +87,15 @@ The k3d harness uses Docker and kubectl for assertions, but does not need host k
 
 ## Test suites
 
-Run `just check-no-skipped-tests` to reject disabled tests. CI runs this check on
-every pull request. Do not add skip, ignore, or expected-failure markers. If a
-test needs a different environment, give it an explicit suite and run that
-suite in CI. Semgrep checks Rust, Python, Go, JavaScript, and TypeScript.
-It does not scan ignored build output. The check runs separately in CI, not as
-part of normal local tests. To run it locally, use `just check-no-skipped-tests`;
-this optional command needs Python 3 and installs pinned Semgrep in `build/lint-venv`.
+`just check-no-skipped-tests` rejects disabled tests. CI runs it on every pull
+request; it is not part of normal local tests, though it can be run locally
+(it needs Python 3 and installs pinned Semgrep in `build/lint-venv`). Do not add
+skip, ignore, or expected-failure markers. If a test needs a different
+environment, give it an explicit suite and run that suite in CI. Semgrep checks
+Rust, Python, Go, JavaScript, and TypeScript, skipping ignored build output.
 
 `just cli::test` runs tests that need no hypervisor. KVM tests run in the
-dedicated recipes below with the required provider artifacts and registry.
-They fail if required inputs are missing; they do not report a skip.
+dedicated recipes below and fail, rather than skip, when required inputs are missing.
 
 | Recipe | Coverage |
 |---|---|
@@ -124,9 +118,9 @@ the VM contracts. Both run in CI and through `just test`.
 
 The cluster suites (`just test-kind-integration` and its prebuilt variants,
 `just test-k3d-integration`, `just test-existing-kind-integration`,
-`just test-knative-portability` and `just test-azure-eventgrid-integration`)
-install fiberd-k8s-controller. They read its installation inputs from the environment and stop
-before creating anything when one is missing:
+`just test-knative-portability`, and `just test-azure-eventgrid-integration`)
+install fiberd-k8s-controller. They read these environment variables and stop
+before creating anything if one is missing:
 
 | Variable | Value |
 |---|---|
@@ -150,20 +144,19 @@ just upstream::cluster-inputs build/cluster-inputs
 LAMPYR_CLUSTER_INPUTS="$PWD/build/cluster-inputs" just test-existing-kind-integration
 ```
 
-The recipe verifies and pulls the upstream image digests in
-`upstream/pins.env`. It builds the helper and its image from this checkout,
-and verifies and extracts `zygotectl`, `grant-issuer`, and the controller
-install manifest from upstream release assets. Its buildx builder must export
-OCI layouts, as a `docker-container` one does. A suite pushes the
-fiberd and helper images to its own registry, keeping their digests, and has
-its provider load the controller image, which the manifest names by a
-`lampyr.local/` tag. CI builds the directory once, in the `cluster-inputs`
-job, and every cluster job installs it. The walkthrough and new-developer
-jobs, which follow the docs rather than a suite, make it the checkout's
-default controller inputs instead, as a release's platform package carries
-them: `just use-cluster-inputs PORT` serves its images from a registry on
-`127.0.0.1:PORT`, which the Kind provider shares when installed with that
-`registryPort`, and writes `build/controller-inputs.json` naming them.
+The recipe verifies and pulls the upstream image digests in `upstream/pins.env`,
+builds the helper from this checkout, and extracts `zygotectl`, `grant-issuer`,
+and the controller install manifest from upstream release assets. Its buildx
+builder must export OCI layouts, as a `docker-container` one does.
+
+A suite pushes the fiberd and helper images to its own registry, keeping their
+digests, and loads the controller image, which the manifest names by a
+`lampyr.local/` tag. CI builds the directory once in the `cluster-inputs` job,
+and every cluster job installs it. The walkthrough and new-developer jobs
+instead use it as the checkout's default controller inputs, as a release's
+platform package does: `just use-cluster-inputs PORT` serves its images from a
+registry on `127.0.0.1:PORT` (shared by the Kind provider when installed with
+that `registryPort`) and writes `build/controller-inputs.json` naming them.
 No other machine can pull those images, so `just cli::package` refuses a
 `build/controller-inputs.json` that names an image on a local registry.
 
@@ -191,12 +184,11 @@ the rolling channel does not retain a rollback release.
 
 ## Versioned releases
 
-Pushing a `vX.Y.Z` tag runs the same release workflow, packaging, gates, and
-attestations as the preview. Before anything builds, the workflow requires the
-tagged commit to be on `main`, no existing `vX.Y.Z` release, and every
-committed version reference (`VERSION`, `cli/Cargo.toml`, `cli/Cargo.lock`,
-the walkthrough doctor output, and a `CHANGELOG.md` section) to equal `X.Y.Z`.
-Prepare that commit with the `release-version` skill or directly:
+Pushing a `vX.Y.Z` tag runs the same release workflow as the preview. Before
+building, it requires the tagged commit to be on `main`, no existing `vX.Y.Z`
+release, and every committed version reference (`VERSION`, `cli/Cargo.toml`,
+`cli/Cargo.lock`, the walkthrough doctor output, and a `CHANGELOG.md` section)
+to equal `X.Y.Z`. Prepare that commit with the `release-version` skill or directly:
 
 ```bash
 just release-version-set X.Y.Z
@@ -248,12 +240,10 @@ and are not the consistency boundary for a release, so do not use them for
 consistency-sensitive mirroring.
 
 Each Linux/amd64 image is built by BuildKit with an SBOM and maximum-mode
-provenance. The workflow adds GitHub build-provenance attestations and
-immediately verifies each digest against the Lampyr release workflow, the
-`main` source ref, and the exact publishing commit. The installer is a
-checksummed and attested release asset; it similarly checks strict SHA-256 files
-and exact-commit GitHub attestations for the CLI and platform archives before
-installation.
+provenance, then attested and verified against the Lampyr release workflow, the
+`main` ref, and the publishing commit. The installer is itself a checksummed,
+attested release asset, and checks strict SHA-256 files and exact-commit
+attestations for the CLI and platform archives before installing.
 
 To consume the images from another registry, install `jq`, authenticate `gh`
 for attestations, and authenticate Docker to the destination registry. Use Docker Buildx:
@@ -268,21 +258,20 @@ docker login REGISTRY
 just preview-mirror-images destination=REGISTRY/lampyr
 ```
 
-The mirror resolves the commit behind `preview-release`, selects all six
-canonical `preview-<full-release-commit>` tags automatically, and verifies
-every Lampyr source digest's GitHub attestation. It reads the upstream fiberd
-and controller digests from the verified Linux platform archive and verifies
-their attestations against the Azure release workflows before copying them.
-It checks that every image its fiberd-k8s-controller
-manifest pulls is one of the verified images. It then writes destination digest
-references to the Kind provider config at `build/preview-kind.yaml` and the
-Azure image-settings fragment at `build/preview-azure.yaml`, and the manifest,
-pulling the mirrored controller image, to
-`build/preview-fiberd-k8s-controller.yaml`, which both name as
-`controllerManifest` beside `grantImage` and `helperImage`. The Azure fragment
-includes `nodeSetupImage` and named Event Grid controller and adapter image
-settings, and must be merged into a customer's complete Azure provider config
-before installation.
+The mirror resolves the commit behind `preview-release`, selects its six
+`preview-<full-release-commit>` tags, and verifies each Lampyr source digest's
+GitHub attestation. It reads the upstream fiberd and controller digests from the
+verified Linux platform archive, verifies them against the Azure release
+workflows, and checks that every image the controller manifest pulls is one of
+them. It then writes destination digest references to:
+
+- `build/preview-kind.yaml`: the Kind provider config.
+- `build/preview-azure.yaml`: the Azure image-settings fragment (`nodeSetupImage`
+  and named Event Grid controller and adapter images). Merge it into a complete
+  Azure provider config before installation.
+- `build/preview-fiberd-k8s-controller.yaml`: the controller manifest, pulling
+  the mirrored controller image. Name it as `controllerManifest` beside
+  `grantImage` and `helperImage`.
 
 Docker credentials are used only by the mirror operation. Lampyr never creates
 registry credentials or Kubernetes image pull secrets: pre-pull private images
@@ -316,16 +305,15 @@ for HTTP and `18443` through `18445` for HTTPS; the test removes its cluster
 and registry afterward.
 Lifecycle assertions use `ly audit` for every runtime; application-handler
 logs are checked separately when proving event delivery.
-The integration also verifies reused application state and idle release.
-Its release smoke gates sample 100 sequential requests for latency and 300
-requests at concurrency 4 for reliability, requiring no request failures and
-no Fiber still busy afterwards. Disruption checks cover agent restart,
-placement failure and recovery, the cluster refusing a CapacityGrant that
-breaks GrantPolicy, and serving during a Knative control-plane outage. CI
-requires placement to return HTTP 503 within 15 seconds. Busy Fibers come from
-fiber-router's `lampyr_router_fibers_busy`, and Fiber starts and fiberd's epoch
-from fiberd's audit spool, since a grant Pod serves its own status only to
-fiber-router.
+The integration also verifies reused application state and idle release. Its
+release smoke gates send 100 sequential requests for latency and 300 requests at
+concurrency 4 for reliability, requiring no failures and no Fiber still busy
+afterwards. Disruption checks cover agent restart, placement failure and
+recovery, the cluster refusing a CapacityGrant that breaks GrantPolicy, and a
+Knative control-plane outage; CI requires placement to return HTTP 503 within 15 seconds. Busy Fibers
+come from fiber-router's `lampyr_router_fibers_busy`; Fiber starts and fiberd's
+epoch come from fiberd's audit spool, since a grant Pod reports its status only
+to fiber-router.
 
 For dedicated stress runs against an installed service, use
 `just release-reliability-gate SERVICE URL` (10,000 requests at concurrency 16)
@@ -375,9 +363,8 @@ gives its repository as `zygoteRegistries`. Set
 host can push to, to use that instead.
 
 This creates AKS and supporting Azure resources, verifies Blob event delivery,
-then requests teardown. Its default AKS compatibility class is Intel; use a
-matching builder or supply `LAMPYR_E2E_ARTIFACT`, built with the
-helper, and `LAMPYR_E2E_SOURCE_IMAGE`. Verify cleanup to avoid
-ongoing Azure charges.
+and requests teardown. The default AKS compatibility class is Intel; use a
+matching builder, or supply `LAMPYR_E2E_ARTIFACT` (built with the helper) and
+`LAMPYR_E2E_SOURCE_IMAGE`. Verify cleanup to avoid ongoing Azure charges.
 
 Report bugs and propose changes through [GitHub issues](https://github.com/hyperlight-dev/lampyr/issues).
