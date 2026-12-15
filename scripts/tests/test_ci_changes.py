@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check when workflow changes can avoid the application test suite."""
+"""Check when documentation and workflow changes can avoid application tests."""
 
 import json
 import os
@@ -97,21 +97,53 @@ class CodeChangesTests(unittest.TestCase):
 
     def test_code_and_mixed_changes_run_full_ci(self):
         for name in (
-            "app.go", "docs/guide.md", ".github/workflows/ci.yml",
+            "app.go", ".github/workflows/ci.yml",
             ".github/workflows/release.yml",
             ".github/workflows/ordinary-maintenance.yml",
         ):
             with self.subTest(name=name):
                 self.write(name)
+                self.write("docs/guide.md")
                 self.write(".github/workflows/unbloat-docs.md")
                 self.merge()
                 self.check(True)
 
+    def test_markdown_only_changes_do_not_run_full_ci(self):
+        for name in (
+            "README.md", "docs/cli/scaffold.md", "helper/README.md",
+            "docs/page with spaces\nand a newline.md",
+        ):
+            with self.subTest(name=name):
+                self.write(name)
+                self.merge()
+                self.check(False)
+
+    def test_executable_markdown_and_test_fixtures_run_full_ci(self):
+        for name in (
+            "docs/walkthrough.md", "tests/cli/runtime.md", "cli/tests/fixture.md",
+        ):
+            with self.subTest(name=name):
+                self.write(name)
+                self.merge()
+                self.check(True)
+
+    def test_deletions_check_the_removed_path(self):
+        for name, expected in (("docs/guide.md", False), ("old.go", True)):
+            with self.subTest(name=name):
+                self.write(name)
+                self.commit()
+                (self.repo / name).unlink()
+                self.merge()
+                self.check(expected)
+
     def test_renames_check_both_paths(self):
         for old, new, expected in (
             ("app.go", ".github/workflows/app.md", True),
-            (".github/workflows/before.md", "docs/after.md", True),
+            (".github/workflows/before.md", "docs/after.md", False),
             (".github/workflows/old.md", ".github/workflows/new.md", False),
+            ("docs/guide.md", "guide.go", True),
+            ("tests/cli/intent.md", "docs/intent.md", True),
+            ("docs/old.md", "docs/new.md", False),
         ):
             with self.subTest(old=old, new=new):
                 self.write(old)

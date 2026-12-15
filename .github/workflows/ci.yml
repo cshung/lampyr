@@ -47,7 +47,9 @@ jobs:
               code=false
               while IFS= read -r -d '' file; do
                 case "$file" in
-                  .github/workflows/*.md|.github/workflows/*.lock.yml|.github/workflows/agentics-maintenance.yml|.github/aw/*) ;;
+                  # Markdown can also be executable tests, not just documentation.
+                  docs/walkthrough.md|tests/*.md|*/tests/*.md) code=true; break ;;
+                  *.md|.github/workflows/*.lock.yml|.github/workflows/agentics-maintenance.yml|.github/aw/*) ;;
                   *) code=true; break ;;
                 esac
               done <"$paths"
