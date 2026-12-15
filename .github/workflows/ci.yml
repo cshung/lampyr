@@ -17,6 +17,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check whether full CI is needed
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            paths=$(mktemp)
+            trap 'rm -f -- "$paths"' EXIT
+            # Compare the tested merge, whose base can differ from the event in a stack.
+            if ! parents=$(git show -s --format=%P HEAD) ||
+               [[ ! "$parents" =~ ^[[:xdigit:]]+[[:space:]][[:xdigit:]]+$ ]] ||
+               ! git diff --name-only --no-renames -z HEAD^1 HEAD -- >"$paths"; then
+              echo "::warning::Could not compare the PR merge to its base; running full CI."
+            elif [[ -s "$paths" ]]; then
+              code=false
+              while IFS= read -r -d '' file; do
+                case "$file" in
+                  .github/workflows/*.md|.github/workflows/*.lock.yml|.github/workflows/agentics-maintenance.yml|.github/aw/*) ;;
+                  *) code=true; break ;;
+                esac
+              done <"$paths"
+            fi
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+
   no-skipped-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -36,6 +74,8 @@ jobs:
         run: hack/check-license-headers.sh
 
   runtime-assets:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -66,6 +106,8 @@ jobs:
         run: just build
 
   rust-cli:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -100,6 +142,8 @@ jobs:
         run: just cli::test-intent
 
   macos-cli:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: [self-hosted, macos, arm64, hvf]
     timeout-minutes: 30
     permissions:
@@ -124,6 +168,8 @@ jobs:
         run: just cli::build-macos
 
   hluk-helper:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -171,6 +217,8 @@ jobs:
   # Pulls the signed upstream images and builds this checkout's helper.
   # Each cluster suite installs the same pinned controller inputs.
   cluster-inputs:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -218,6 +266,8 @@ jobs:
           retention-days: 7
 
   provider-arm64-guests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: provider-arm64-guests (${{ matrix.provider }})
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -311,6 +361,8 @@ jobs:
             macos aarch64
 
   azure-provider:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -325,6 +377,8 @@ jobs:
         run: just azure::node-setup-image
 
   azure-guest:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -352,6 +406,8 @@ jobs:
         run: just azure::test
 
   kind-provider:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -363,6 +419,8 @@ jobs:
         run: just k3d::test-unit
 
   kind-provider-integration:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -511,6 +569,8 @@ jobs:
         run: just test-k3d-integration
 
   k3d-provider-integration:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -553,6 +613,8 @@ jobs:
         run: just k3d::test
 
   unit:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -612,6 +674,8 @@ jobs:
         run: just test-preview-release
 
   local-runtime:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: local-runtime (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -690,6 +754,8 @@ jobs:
           build/ly doctor
 
   local-contracts:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1586,10 +1652,20 @@ jobs:
 
   ci-passed:
     if: always()
-    needs: [typos, runtime-assets, rust-cli, macos-cli, hluk-helper, cluster-inputs, provider-arm64-guests, macos-provider-snapshots, azure-provider, unit, local-runtime, local-contracts, kind-runtime-integration, kind-cluster-lifecycle, kind-existing-cluster, knative-portability, new-developer-workflow, walkthrough, kind-provider, kind-provider-integration, k3d-integration, k3d-provider-integration]
+    needs: [changes, no-skipped-tests, typos, runtime-assets, rust-cli, macos-cli, hluk-helper, cluster-inputs, provider-arm64-guests, macos-provider-snapshots, azure-provider, azure-guest, unit, local-runtime, local-contracts, kind-runtime-integration, kind-cluster-lifecycle, kind-existing-cluster, knative-portability, new-developer-workflow, walkthrough, kind-provider, kind-provider-integration, k3d-integration, k3d-provider-integration]
     runs-on: ubuntu-latest
     steps:
-      - name: Verify all jobs passed
+      - name: Verify required results
+        env:
+          NEEDS: ${{ toJson(needs) }}
         run: |
-          jq --exit-status 'all(.result == "success")' \
-            <<< '${{ toJson(needs) }}'
+          jq --exit-status '
+            .changes.outputs.code as $code |
+            .changes.result == "success" and
+            .["no-skipped-tests"].result == "success" and
+            .typos.result == "success" and
+            (del(.changes, .["no-skipped-tests"], .typos) |
+              if $code == "false" then all(.result == "skipped")
+              elif $code == "true" then all(.result == "success")
+              else false end)
+          ' <<<"$NEEDS"

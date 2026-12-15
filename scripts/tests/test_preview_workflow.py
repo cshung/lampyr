@@ -569,7 +569,7 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
             ],
             "steps.kind-provider-artifact.outputs.cache-hit != 'true'",
         )
-        self.assertNotIn("needs", jobs["local-runtime"])
+        self.assertEqual(jobs["local-runtime"]["needs"], "changes")
         self.assertNotIn(
             "Test the walkthrough",
             [step.get("name") for step in jobs["new-developer-workflow"]["steps"]],

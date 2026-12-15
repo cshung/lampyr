@@ -45,10 +45,12 @@ done
 workflow_dir="$(git rev-parse --show-toplevel)/.github/workflows"
 
 # Extract unique action references (owner/repo@version) from all workflow files,
-# or only references added by the requested diff.
+# or only references added by the requested diff. gh-aw owns generated lock pins.
 action_pattern="uses:\\s*['\"]?\\K[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*@[^\\s'\",}]+"
 if [[ -n "$check_added_range" ]]; then
-    added_lines=$(git diff --unified=0 "$check_added_range" -- .github/workflows)
+    added_lines=$(git diff --unified=0 "$check_added_range" -- \
+        .github/workflows ':(exclude,glob).github/workflows/**/*.lock.yml' \
+        ':(exclude).github/workflows/agentics-maintenance.yml')
     mapfile -t actions < <(
         printf '%s\n' "$added_lines" \
             | grep -E '^\+[^+]' \
@@ -57,7 +59,8 @@ if [[ -n "$check_added_range" ]]; then
     )
 else
     mapfile -t actions < <(
-        grep -rhoP "$action_pattern" "$workflow_dir" | sort -u
+        grep -rhoP --exclude='*.lock.yml' --exclude='agentics-maintenance.yml' \
+            "$action_pattern" "$workflow_dir" | sort -u
     )
 fi
 
@@ -223,7 +226,8 @@ if [[ "$do_update" == true ]]; then
                 echo "Updated $action in $(basename "$file"): ${current} -> ${hash} (${tag})"
                 updated=$((updated + 1))
             fi
-        done < <(find "$workflow_dir" -name '*.yml' -o -name '*.yaml')
+        done < <(find "$workflow_dir" \( -name '*.yml' -o -name '*.yaml' \) \
+            ! -name '*.lock.yml' ! -name 'agentics-maintenance.yml')
     done
 
     if [[ $updated -eq 0 ]]; then

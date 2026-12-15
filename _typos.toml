@@ -5,7 +5,7 @@ aks = "aks"
 xdescribe = "xdescribe"
 
 [files]
-extend-exclude = ["deps/", "k8s/upstream/*.yaml"]
+extend-exclude = ["deps/", "k8s/upstream/*.yaml", ".github/workflows/*.lock.yml", ".github/workflows/agentics-maintenance.yml"]
 
 [type.patch]
 extend-glob = ["*.patch"]
