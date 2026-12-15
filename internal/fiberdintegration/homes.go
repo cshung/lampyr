@@ -148,14 +148,7 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 	}
 	key := namespace + "/" + name
 	grants.mu.Lock()
-	if grants.homes == nil {
-		grants.homes = make(map[string]*homeCache)
-	}
-	cache := grants.homes[key]
-	if cache == nil {
-		cache = &homeCache{epoch: grants.resetEpochs[key]}
-		grants.homes[key] = cache
-	}
+	cache := grants.cacheLocked(key)
 	cache.mu.Lock()
 	now := time.Now()
 	startRefresh := (!now.Before(cache.refreshAt) || !cache.live(now)) && !now.Before(cache.nextAsk) && cache.asking == nil
@@ -666,6 +659,12 @@ func (grants *CallerGrants) Reset(namespace, name string) {
 func (grants *CallerGrants) cache(key string) *homeCache {
 	grants.mu.Lock()
 	defer grants.mu.Unlock()
+	return grants.cacheLocked(key)
+}
+
+// cacheLocked returns the cache for key, creating it if needed. grants.mu
+// must be held.
+func (grants *CallerGrants) cacheLocked(key string) *homeCache {
 	if grants.homes == nil {
 		grants.homes = make(map[string]*homeCache)
 	}
