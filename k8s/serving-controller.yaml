@@ -76,6 +76,25 @@ spec:
               value: config-logging
             - name: CONFIG_OBSERVABILITY_NAME
               value: config-observability
+          # knative.dev/pkg serves these on 8080 once the informers have
+          # synced, and fails them after SIGTERM so the Pod leaves rotation
+          # while it drains; the probes and their timings follow Knative's
+          # own controller Deployment in k8s/upstream/serving-core.yaml.
+          ports:
+            - name: probes
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: probes
+            periodSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /readiness
+              port: probes
+            periodSeconds: 5
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
