@@ -74,7 +74,9 @@ the public ingress address and DNS records are managed externally
 Reconciliation preserves omitted ingress fields. To stop managing a zone
 configured by an earlier installation, set `azureDnsZoneResourceId: null`;
 simply omitting the field keeps the saved zone. Set the TLS mode explicitly
-when changing modes.
+when changing modes. With no replacement `service` block, setting the zone to
+`null` also clears the saved `ingress.service`; restate any custom Service
+annotations or address settings in the same update.
 
 To use an existing issuer:
 

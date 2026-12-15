@@ -150,7 +150,10 @@ With `issuer`, omit `azureDnsZoneResourceId` only when the public ingress
 address and DNS records are managed outside the Azure provider and no zone was
 configured by an earlier installation. To remove a saved zone during
 reconciliation, set `azureDnsZoneResourceId: null`; omitting the field
-preserves it. Namespaced cert-manager `Issuer` resources are not supported.
+preserves it. With no replacement `service` block, setting the zone to `null`
+also clears the saved `ingress.service`; restate any custom Service annotations
+or address settings in the same update. Namespaced cert-manager `Issuer`
+resources are not supported.
 See [Ingress TLS](ingress-tls.md) for the provider-neutral certificate flow.
 
 The default installation uses resource group and cluster name `lampyr`, region
