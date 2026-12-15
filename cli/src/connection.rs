@@ -276,11 +276,7 @@ pub fn release(path: &Path, context: &str, installation_id: &str) -> Result<()> 
 }
 
 pub fn validate(source: &str, expected_context: &str) -> Result<Value> {
-    validate_with(source, expected_context, false, None)
-}
-
-pub(crate) fn validate_ephemeral_token(source: &str, expected_context: &str) -> Result<Value> {
-    validate_with(source, expected_context, true, None)
+    validate_with(source, expected_context, None)
 }
 
 pub fn validate_exec(
@@ -289,13 +285,12 @@ pub fn validate_exec(
     provider: &str,
     name: &str,
 ) -> Result<Value> {
-    validate_with(source, expected_context, false, Some((provider, name)))
+    validate_with(source, expected_context, Some((provider, name)))
 }
 
 fn validate_with(
     source: &str,
     expected_context: &str,
-    token: bool,
     exec: Option<(&str, &str)>,
 ) -> Result<Value> {
     ensure!(
@@ -362,15 +357,7 @@ fn validate_with(
     );
     embedded(&cluster["cluster"], "certificate-authority-data")?;
     allowed(&context["context"], &["cluster", "user", "namespace"])?;
-    if token {
-        allowed(&user["user"], &["token"])?;
-        ensure!(
-            user["user"]["token"]
-                .as_str()
-                .is_some_and(|token| !token.is_empty()),
-            "ephemeral kubeconfig token must be nonempty"
-        );
-    } else if let Some((provider, name)) = exec {
+    if let Some((provider, name)) = exec {
         validate_exec_credential(&user["user"], provider, name)?;
     } else {
         allowed(

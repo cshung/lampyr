@@ -91,6 +91,7 @@ impl Context {
                     crate::bootstrap::uninstall(&kube, &self.workspace, &self.installation_id)?;
                 }
             }
+
             operation => bail!("unsupported platform operation: {operation}"),
         }
         Ok(json!({}))
@@ -100,30 +101,23 @@ impl Context {
         let source = config["kubeconfig"]
             .as_str()
             .context("kubeconfig must be text")?;
-        let verification_source = config["verificationKubeconfig"].as_str().unwrap_or(source);
         let context = config["context"].as_str().context("context must be text")?;
-        if verification_source != source {
+        let exec = config["exec"].as_bool().unwrap_or(false);
+        if exec {
             crate::connection::validate_exec(source, context, &self.provider, &self.name)?;
-            crate::connection::validate_ephemeral_token(verification_source, context)?;
         } else {
             crate::connection::validate(source, context)?;
         }
         let mut private = tempfile::NamedTempFile::new()?;
-        private.write_all(verification_source.as_bytes())?;
+        private.write_all(source.as_bytes())?;
+        let request_timeout = if exec { "120s" } else { "15s" };
         let namespace = host.capture(
             host.command("kubectl")?
                 .arg("--kubeconfig")
                 .arg(private.path())
-                .args([
-                    "--context",
-                    context,
-                    "--request-timeout=15s",
-                    "get",
-                    "namespace",
-                    "kube-system",
-                    "--output",
-                    "json",
-                ]),
+                .args(["--context", context])
+                .arg(format!("--request-timeout={request_timeout}"))
+                .args(["get", "namespace", "kube-system", "--output", "json"]),
         )?;
         let namespace: Value = serde_json::from_str(&namespace)?;
         let uid = namespace["metadata"]["uid"]
@@ -142,7 +136,7 @@ impl Context {
             select: config["select"].as_bool().unwrap_or(false),
         };
         let path = crate::connection::config_path()?;
-        if verification_source != source {
+        if exec {
             crate::connection::persist_exec(&path, source, &profile, &self.provider, &self.name)?;
         } else {
             crate::connection::persist(&path, source, &profile)?;
@@ -152,6 +146,139 @@ impl Context {
             &json!({"uid":uid,"context":context,"released":false}),
         )?;
         Ok(json!({"context":context,"uid":uid}))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bind_tests {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    static ENVIRONMENT: Mutex<()> = Mutex::new(());
+
+    struct Environment {
+        path: Option<OsString>,
+        kubeconfig: Option<OsString>,
+    }
+
+    impl Environment {
+        fn set(path: OsString, kubeconfig: &std::path::Path) -> Self {
+            let environment = Self {
+                path: std::env::var_os("PATH"),
+                kubeconfig: std::env::var_os("KUBECONFIG"),
+            };
+            unsafe {
+                std::env::set_var("PATH", path);
+                std::env::set_var("KUBECONFIG", kubeconfig);
+            }
+            environment
+        }
+    }
+
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            unsafe {
+                match self.path.take() {
+                    Some(value) => std::env::set_var("PATH", value),
+                    None => std::env::remove_var("PATH"),
+                }
+                match self.kubeconfig.take() {
+                    Some(value) => std::env::set_var("KUBECONFIG", value),
+                    None => std::env::remove_var("KUBECONFIG"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exec_verification_never_serializes_a_token_kubeconfig() -> Result<()> {
+        let _serial = ENVIRONMENT.lock().unwrap();
+        let directory = tempfile::tempdir()?;
+        let bin = directory.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        let kubectl = bin.join("kubectl");
+        std::fs::write(
+            &kubectl,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--kubeconfig" ]; then
+        kubeconfig=$2
+        shift 2
+        continue
+    fi
+    shift
+done
+grep -q 'token:' "$kubeconfig" && exit 97
+grep -q 'exec:' "$kubeconfig" || exit 98
+printf '%s\n' '{"metadata":{"uid":"cluster-uid"}}'
+"#,
+        )?;
+        std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700))?;
+
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(
+            std::env::split_paths(std::env::var_os("PATH").as_deref().unwrap_or_default()),
+        ))?;
+        let persisted = directory.path().join("kubeconfig");
+        let _environment = Environment::set(path, &persisted);
+
+        let source = serde_yaml_ng::to_string(&json!({
+            "apiVersion":"v1",
+            "kind":"Config",
+            "current-context":"aks-lampyr",
+            "clusters":[{
+                "name":"cluster",
+                "cluster":{
+                    "server":"https://127.0.0.1:6443",
+                    "certificate-authority-data":"Y2E="
+                }
+            }],
+            "contexts":[{
+                "name":"aks-lampyr",
+                "context":{"cluster":"cluster","user":"user"}
+            }],
+            "users":[{
+                "name":"user",
+                "user":crate::connection::exec_credential("azure", "lampyr")?
+            }]
+        }))?;
+        let state = Arc::new(Directory::private(directory.path().join("state"))?);
+        let host = Host {
+            verbose: false,
+            cancellation: Default::default(),
+        };
+        let context = Context {
+            root: directory.path().to_owned(),
+            workspace: directory.path().to_owned(),
+            state,
+            installation_id: "installation-id".into(),
+            provider: "azure".into(),
+            name: "lampyr".into(),
+            host: host.clone(),
+        };
+        context.bind(
+            &json!({
+                "context":"aks-lampyr",
+                "kubeconfig":source,
+                "exec":true,
+                "select":false
+            }),
+            &host,
+        )?;
+        let persisted = std::fs::read_to_string(persisted)?;
+        let persisted: Value = serde_yaml_ng::from_str(&persisted)?;
+        let user = &persisted["users"][0]["user"];
+        ensure!(
+            user["exec"].is_object(),
+            "persisted kubeconfig has no exec user"
+        );
+        ensure!(
+            user.get("token").is_none(),
+            "persisted kubeconfig contains a token"
+        );
+        Ok(())
     }
 }
 

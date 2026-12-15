@@ -1253,30 +1253,11 @@ fn bind(
         .as_str()
         .context("provider returned no kubeconfig context")?;
     let mut persisted = connection.clone();
-    let verification = if connection_uses_exec_credential(connection) {
+    let exec = connection_uses_exec_credential(connection);
+    if exec {
         ensure!(
             installation.supports_operation(Operation::Credential)?,
             "provider returned exec credentials without credential support"
-        );
-        let credential = installation.invoke(
-            Operation::Credential,
-            json!({"name":installation.record.name,"interactive":false}),
-            host,
-        )?;
-        ensure!(
-            credential["apiVersion"] == "client.authentication.k8s.io/v1"
-                && credential["kind"] == "ExecCredential",
-            "provider returned an invalid Kubernetes exec credential"
-        );
-        let token = credential["status"]["token"]
-            .as_str()
-            .filter(|token| !token.is_empty())
-            .context("provider returned an empty Kubernetes token")?;
-        ensure!(
-            credential["status"]["expirationTimestamp"]
-                .as_str()
-                .is_some_and(|expires| !expires.is_empty()),
-            "provider returned a Kubernetes token without expiration"
         );
         persisted = crate::connection::replace_user(
             &persisted,
@@ -1285,23 +1266,13 @@ fn bind(
                 &installation.record.name,
             )?,
         )?;
-        Some(crate::connection::replace_user(
-            connection,
-            json!({"token":token}),
-        )?)
-    } else {
-        None
-    };
+    }
     let source = serde_yaml_ng::to_string(&persisted)?;
-    let verification_source = verification
-        .as_ref()
-        .map(serde_yaml_ng::to_string)
-        .transpose()?;
     context.bind(
         &json!({
             "context":name,
             "kubeconfig":source,
-            "verificationKubeconfig":verification_source,
+            "exec":exec,
             "select":select
         }),
         host,
