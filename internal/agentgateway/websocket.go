@@ -771,19 +771,21 @@ func (h *WebSocketHandler) lookupOrderedRule(orderedList string, request *http.R
 		if !hasLiteralPrefix(normalizeRulePath(cand.PathPrefix), reqPath) {
 			continue
 		}
-		headersMatch := true
-		for hk, wantVal := range cand.Headers {
-			vals := request.Header.Values(hk)
-			if len(vals) == 0 || !slices.Contains(vals, wantVal) {
-				headersMatch = false
-				break
-			}
+		if !requestHasHeaders(request.Header, cand.Headers) {
+			continue
 		}
-		if headersMatch {
-			return cand, true
-		}
+		return cand, true
 	}
 	return RouteRule{}, false
+}
+
+func requestHasHeaders(have http.Header, want map[string]string) bool {
+	for name, value := range want {
+		if !slices.Contains(have.Values(name), value) {
+			return false
+		}
+	}
+	return true
 }
 
 func ruleHostMatchesRequest(hostnames []string, reqHost string) bool {

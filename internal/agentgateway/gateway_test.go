@@ -2102,3 +2102,26 @@ func TestWave7CrossVisibilityCatchAllDisjointGroupsTrailingSlashAndEscapedPath(t
 		}
 	}
 }
+
+func TestRequestHasHeaders(t *testing.T) {
+	have := http.Header{}
+	have.Add("X-Tenant", "a")
+	have.Add("X-Tenant", "b")
+
+	cases := []struct {
+		name string
+		want map[string]string
+		ok   bool
+	}{
+		{"no constraints", nil, true},
+		{"one of several values", map[string]string{"x-tenant": "b"}, true},
+		{"wrong value", map[string]string{"x-tenant": "c"}, false},
+		{"absent header", map[string]string{"x-other": "a"}, false},
+		{"one constraint unmet", map[string]string{"x-tenant": "a", "x-other": "a"}, false},
+	}
+	for _, tc := range cases {
+		if got := requestHasHeaders(have, tc.want); got != tc.ok {
+			t.Errorf("%s: requestHasHeaders = %v, want %v", tc.name, got, tc.ok)
+		}
+	}
+}
