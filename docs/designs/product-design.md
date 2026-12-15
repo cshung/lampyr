@@ -22,19 +22,17 @@ Fiberd home Pod rather than a shared node agent. The
 Build a focused Lampyr Services platform that gives developers a serverless-like
 experience on small, disposable Kubernetes clusters.
 
-The platform:
-
-- Runs ordinary applications in hardware-isolated Hyperlight microVMs.
-- Uses Unikraft runtimes and target-specific snapshots for fast activation.
-- Uses Kubernetes to admit, place, and account for blocks of capacity.
-- Creates short-lived microVM instances locally without a new Pod per request.
-- Hides Kubernetes, snapshot, and runtime details behind a small CLI.
-- Supports familiar programming models instead of requiring a proprietary
-  function API.
-- Preserves lower-level escape hatches for custom OCI artifacts and runtimes.
+The platform runs ordinary applications in hardware-isolated Hyperlight
+microVMs built on Unikraft runtimes and target-specific snapshots. Kubernetes
+admits, places, and accounts for blocks of capacity, while short-lived microVMs
+are created locally without a new Pod per request. A small CLI hides Kubernetes,
+snapshot, and runtime details, supports familiar programming models rather than
+a proprietary function API, and keeps escape hatches for custom OCI artifacts
+and runtimes.
 
 Hyperlight, Unikraft, Knative, fiberd, OCI images, and snapshots are
-implementation components. They are not the developer-facing product model.
+implementation components, not the developer-facing product model. The core is
+independent of Knative, which is the first adapter.
 
 ## Beachhead scenario
 
@@ -69,59 +67,34 @@ observe
 scale
 ```
 
-Developers should not need to understand:
-
-- CPIO archives.
-- Hyperlight snapshot layouts.
-- Knative activator internals.
-- containerd configuration.
-- Grant placement mechanics.
+Developers should not need to understand CPIO archives, snapshot layouts,
+Knative activator internals, containerd configuration, or Grant placement.
 
 ### Use familiar application models
 
-The platform supports both:
-
-1. A normal HTTP server that listens on `PORT`.
-2. Optional language-specific function-handler adapters.
-
-The normal HTTP contract is the portability baseline. Function adapters are
-convenience layers and must not be the only supported model.
+The normal HTTP contract (a server listening on `PORT`) is the portability
+baseline. Optional language-specific function-handler adapters are convenience
+layers, not the only supported model.
 
 ### Make policy immutable before activation
 
-Request-time data may choose an admitted Service or session, but may not change:
-
-- Image or snapshot.
-- Command or arguments.
-- Runtime.
-- Mounts.
-- Identity.
-- Privileges.
-- Network policy.
-- Resource shape.
-
-Executable configuration is fixed in an immutable Revision before a Grant
-becomes ready.
+Request-time data may choose an admitted Service or session, but may not change
+the image or snapshot, command, runtime, mounts, identity, privileges, network
+policy, or resource shape. Executable configuration is fixed in an immutable
+Revision before a Grant becomes ready.
 
 ### Scale execution to zero
 
-When a function is idle:
-
-- Active Hyperlight microVMs reach zero.
-- Active function processes reach zero.
-- Function-specific Revision Pods are not required.
-
-Shared infrastructure may remain:
-
-- Regional routing.
-- Knative activators.
-- Grant directory.
-- Node runtime agents.
-- Minimum ready Grant placements.
-- Cached and memory-mapped snapshots.
-
+When idle, active Hyperlight microVMs and function processes reach zero, and
+function-specific Revision Pods are not required. Shared infrastructure may
+remain: regional routing, Knative activators, the Grant directory, node runtime
+agents, minimum ready Grant placements, and cached or memory-mapped snapshots.
 This is function-instance scale-to-zero, not complete infrastructure
 scale-to-zero.
+
+### Keep services stateless
+
+Services are stateless. Each Fiber serves one request or connection.
 
 ### Optimize the dominant layer
 
@@ -217,26 +190,13 @@ All runtimes supported by Hyperlight-Unikraft may ship in v1. Current template
 support tiers and protocol coverage are defined in the
 [runtime compatibility matrix](../runtime-compatibility.md).
 
-Each runtime template publishes:
-
-- Support tier.
-- Supported operating systems for local development.
-- Production worker requirements.
-- Conformance status.
-- Protocol support.
-- Recommended memory.
-- Known limitations.
-- Upgrade compatibility.
-
+Each runtime template publishes its support tier, supported local development
+operating systems, production worker requirements, conformance status, protocol
+support, recommended memory, known limitations, and upgrade compatibility.
 Support tier does not imply support for every protocol.
 
-Initial runtime catalog includes:
-
-- JavaScript and Node.js.
-- Python.
-- Go.
-- Rust.
-- Other Hyperlight-Unikraft runtimes as their templates become available.
+The initial runtime catalog covers JavaScript and Node.js, Python, Go, and Rust,
+plus other Hyperlight-Unikraft runtimes as their templates become available.
 
 ## Protocol contract
 
@@ -275,231 +235,110 @@ Initial runtime catalog includes:
 
 ## Cancellation
 
-On client disconnect or cancellation:
-
-1. Propagate cancellation to the fiber.
-2. Allow a short bounded drain period.
-3. Terminate the fiber if it has not exited.
-4. Release its port, cgroup, identity, and ledger entry.
+On client disconnect or cancellation, the platform propagates cancellation to
+the fiber, allows a short bounded drain, terminates the fiber if it has not
+exited, and releases its port, cgroup, identity, and ledger entry.
 
 ## Overload
 
-The platform fails fast when no capacity is available.
-
-- Do not create an unbounded activation queue.
-- Return a clear overload response.
-- Include retry guidance when useful.
-- Do not automatically fall back to normal per-instance Pod activation in v1.
+The platform fails fast when no capacity is available. It does not create an
+unbounded activation queue, returns a clear overload response (with retry
+guidance when useful), and does not fall back to per-instance Pod activation in v1.
 
 ## Domain model
 
 ## Project
 
-A developer-owned source project and manifest.
-
-Key fields:
-
-- Name.
-- Runtime template.
-- Build configuration.
-- Local development configuration.
-- Target environments.
+A developer-owned source project and manifest: name, runtime template, build and
+local development configuration, and target environments.
 
 ## Service
 
-A stable logical application endpoint.
-
-Key fields:
-
-- Service identity.
-- Routes.
-- Current traffic policy.
-- Protocol contract.
-- Scaling policy.
-- Tenant.
+A stable logical application endpoint: identity, routes, traffic policy, protocol
+contract, scaling policy, and tenant.
 
 ## Revision
 
-An immutable executable version of a Service.
-
-Key fields:
-
-- OCI rootfs digest.
-- Snapshot digests by target compatibility class.
-- Command and environment schema.
-- Runtime version.
-- Resource shape.
-- Network and filesystem policy.
-- Identity policy.
-- Protocol settings.
-
-Runtime and snapshot upgrades always create a new Revision. Revisions can be
-canaried and rolled back.
+An immutable executable version of a Service: OCI rootfs digest, snapshot digests
+per target compatibility class, command and environment schema, runtime version,
+resource shape, network and filesystem policy, identity policy, and protocol
+settings. Runtime and snapshot upgrades always create a new Revision, which can
+be canaried and rolled back.
 
 ## Policy
 
-The admitted security and resource boundary for a Revision.
-
-Key fields:
-
-- Tenant.
-- Service identity policy.
-- CPU, memory, PID, and fiber ceilings.
-- Network allowlists.
-- Filesystem capabilities.
-- Mounts.
-- Duration limits.
-- Audit class.
+The admitted security and resource boundary for a Revision: tenant, service
+identity policy, CPU, memory, PID, and fiber ceilings, network allowlists,
+filesystem capabilities, mounts, duration limits, and audit class.
 
 ## Grant
 
-A Grant is a pre-approved regional block of capacity for one immutable
-Revision and one tenant.
-
-It contains:
-
-- Revision reference.
-- Policy reference.
-- Regional capacity ceiling.
-- Per-placement capacity.
-- Maximum fibers.
-- Minimum ready placements.
-- Expiry.
-- Lease policy.
-- Artifact references.
-
-A request may consume capacity from a Grant but cannot reshape it.
+A pre-approved regional block of capacity for one immutable Revision and one
+tenant. It records the Revision and Policy references, regional capacity ceiling,
+per-placement capacity, maximum fibers, minimum ready placements, expiry, lease
+policy, and artifact references. A request may consume capacity from a Grant but
+cannot reshape it.
 
 ## Grant placement
 
-A regional Grant has one or more node placements.
-
-Each placement:
-
-- Runs on one selected node.
-- Has a node-local runtime agent.
-- Holds a verified snapshot.
-- Advertises current capacity and health.
-- Enforces a local fiber ceiling.
-
-The regional Grant spans placements, while each placement remains a concrete
-failure and resource boundary.
-
-For active Services, the platform keeps at least one ready placement per
-failure zone.
+A regional Grant has one or more node placements. Each placement runs on one
+selected node, has a node-local runtime agent, holds a verified snapshot,
+advertises current capacity and health, and enforces a local fiber ceiling. The
+Grant spans placements, but each placement remains a concrete failure and
+resource boundary. For active Services, the platform keeps at least one ready
+placement per failure zone.
 
 ## Fiber
 
-A Fiber is one Hyperlight microVM incarnation created from a Revision snapshot.
-
-Key fields:
-
-- Fiber ID.
-- Grant ID.
-- Placement ID.
-- Revision ID.
-- Fence.
-- Endpoint.
-- Lease expiry.
-- Cgroup.
-- Identity.
-- Start time.
-- Protocol class.
-
-A Fiber is not a Kubernetes Pod.
+A Fiber is one Hyperlight microVM incarnation created from a Revision snapshot,
+identified by its Fiber ID, Grant, placement, Revision, fence, endpoint, lease
+expiry, cgroup, identity, start time, and protocol class. A Fiber is not a
+Kubernetes Pod.
 
 ## Fence
 
-A fence uniquely identifies an incarnation:
-
-```text
-grant / agent epoch / sequence
-```
-
-Credentials, endpoints, leases, and audit records are scoped to the exact
-fence. An agent epoch change invalidates earlier incarnations.
+A fence uniquely identifies an incarnation as `grant / agent epoch / sequence`.
+Credentials, endpoints, leases, and audit records are scoped to the exact fence,
+and an agent epoch change invalidates earlier incarnations.
 
 ## Route
 
-A platform-managed DNS and TLS endpoint mapped to a Service.
-
-The developer sees a platform domain. Knative, Kourier, Gateway API, or another
-implementation may provide the underlying routing.
+A platform-managed DNS and TLS endpoint mapped to a Service. Developers see a
+platform domain; Knative, Kourier, Gateway API, or another implementation may
+provide the routing underneath.
 
 ## Artifact
 
-An immutable, content-addressed object:
-
-- Rootfs OCI image.
-- Hyperlight snapshot.
-- Runtime metadata.
-- Compatibility metadata.
-- Builder provenance metadata.
+An immutable, content-addressed object: rootfs OCI image, Hyperlight snapshot,
+runtime and compatibility metadata, and builder provenance.
 
 ## Control-plane architecture
 
 The control plane is hybrid.
 
-## Cluster-local state
-
-Kubernetes CRDs and controllers represent:
-
-- Service bindings.
-- Revision deployment state.
-- Grant placements.
-- Node runtime capabilities.
-- Local readiness.
-- Cluster routes.
-
-The CLI hides these resources.
-
-## External multi-region state
-
-An external control plane manages:
-
-- Tenant and project identity.
-- Global Service and Revision records.
-- Regional Grant intent.
-- Artifact catalog.
-- Multi-region routing policy.
-- Billing and usage aggregation.
-- Cross-region health.
+- **Cluster-local state** (Kubernetes CRDs and controllers) covers Service
+  bindings, Revision deployment state, Grant placements, node runtime
+  capabilities, local readiness, and cluster routes. The CLI hides these
+  resources.
+- **External multi-region state** covers tenant and project identity, global
+  Service and Revision records, regional Grant intent, the artifact catalog,
+  multi-region routing policy, billing and usage aggregation, and cross-region
+  health.
 
 ## Grant directory
 
-The activator uses a directory of ready Grant placements.
-
-Each entry contains:
-
-- Region and zone.
-- Node and endpoint.
-- Revision.
-- Available fiber capacity.
-- Observed clone latency.
-- Health.
-- Pressure.
-- Lease expiry.
-
-Selection considers:
-
-- Revision match.
-- Tenant and policy match.
-- Region and data policy.
-- Health.
-- Free capacity.
-- Activation latency.
-- Node pressure.
+The activator uses a directory of ready Grant placements. Each entry records the
+region, zone, node, endpoint, Revision, available fiber capacity, observed clone
+latency, health, pressure, and lease expiry. Selection considers Revision match,
+tenant and policy match, region and data policy, health, free capacity,
+activation latency, and node pressure.
 
 ## Multi-region routing
 
-The platform-managed domain chooses among regions that:
-
-- Satisfy residency and policy requirements.
-- Have ready Grant capacity.
-- Are healthy.
-
-Selection then optimizes for latency. If a selected regional placement fails,
-the activator retries once on another ready placement, then fails fast.
+The platform-managed domain chooses among regions that satisfy residency and
+policy requirements, have ready Grant capacity, and are healthy. Selection then
+optimizes for latency. If a selected regional placement fails, the activator
+retries once on another ready placement, then fails fast.
 
 ## Data-plane architecture
 
@@ -523,46 +362,27 @@ flowchart LR
 ## Activation sequence
 
 1. Route resolves the Service and immutable Revision.
-2. Activator queries its cached Grant directory.
-3. Activator selects a healthy placement with capacity.
-4. Node agent verifies the Grant, deadline, and capacity.
-5. Node agent reserves a fiber slot.
-6. Node agent creates a child cgroup.
-7. Node agent creates a Hyperlight microVM from the loaded snapshot.
-8. Node agent applies environment, identity, network, and filesystem policy.
-9. Node agent binds a local endpoint.
-10. Node agent returns the Fiber ID, fence, endpoint, and lease.
-11. Activator proxies the request or connection.
-12. On completion, the agent releases the fiber and all associated resources.
+2. Activator queries its cached Grant directory and selects a healthy placement
+   with capacity.
+3. Node agent verifies the Grant, deadline, and capacity, reserves a fiber slot,
+   and creates a child cgroup.
+4. Node agent creates a Hyperlight microVM from the loaded snapshot, applies
+   environment, identity, network, and filesystem policy, and binds a local endpoint.
+5. Node agent returns the Fiber ID, fence, endpoint, and lease.
+6. Activator proxies the request or connection. On completion, the agent
+   releases the fiber and all associated resources.
 
 ## Snapshot model
 
-Snapshots are target-specific.
-
-A compatibility class includes:
-
-- Host architecture.
-- Hypervisor backend.
-- Required CPU features.
-- Hyperlight host ABI.
-- Unikraft kernel ABI.
-- Runtime and driver versions.
-- Memory layout.
+Snapshots are target-specific. A compatibility class covers host architecture,
+hypervisor backend, required CPU features, Hyperlight host ABI, Unikraft kernel
+ABI, runtime and driver versions, and memory layout.
 
 The same source, rootfs, command, and manifest are used everywhere, but CI
-produces a content-addressed snapshot for each supported target class.
-
-Local development:
-
-- Uses native Hyperlight on Linux, macOS, or Windows.
-- Uses the same project manifest and OCI contract.
-- Uses the snapshot built for that local target class.
-
-Production:
-
-- Requires workers compatible with the configured runtime backend.
-- Uses a snapshot built for the production target's compatibility class.
-
+produces a content-addressed snapshot for each supported target class. Local
+development uses native Hyperlight on Linux, macOS, or Windows with the snapshot
+built for that local class. Production requires workers compatible with the
+configured runtime backend and a snapshot built for that target's class.
 Bit-identical artifacts are required within a compatibility class, not across
 incompatible hypervisor backends.
 
@@ -582,17 +402,8 @@ flowchart LR
     Metadata --> Registry[Publish OCI artifacts]
 ```
 
-Required metadata:
-
-- Source commit.
-- Builder identity.
-- Rootfs digest.
-- Snapshot digest.
-- Runtime versions.
-- Compatibility class.
-- Test results.
-- Builder provenance metadata.
-
+Required metadata: source commit, builder identity, rootfs and snapshot digests,
+runtime versions, compatibility class, test results, and builder provenance.
 Nodes verify metadata and artifact digests before loading an artifact.
 
 In the current implementation, each `fiberd` placement pulls immutable OCI
@@ -602,22 +413,19 @@ repull from the registry. This keeps correctness independent of host paths,
 staging Pods, persistent volumes, and a second cache lifecycle.
 
 A future optimization may let `fiberd` consume containerd's existing content
-store and snapshot lifecycle. That would reuse already-downloaded OCI content
-and containerd's garbage collection rather than introducing a separate durable
-artifact cache owned by Lampyr.
+store and snapshot lifecycle, reusing already-downloaded OCI content and
+containerd's garbage collection instead of a separate durable cache owned by
+Lampyr.
 
 ## Node runtime
 
 The target runtime is a resident process, not a new `hluk` CLI process per
 request.
 
-Fiber v2 now provides:
-
-- The `CapacityGrant` protocol and typed miss responses.
-- Grant admission, leases, fences, ledger persistence, and audit spooling.
-- Host endpoint allocation and child cgroups.
-- Pressure handling, revocation, and restart reconciliation.
-- A backend interface for multiple execution mechanisms.
+Fiber v2 provides the `CapacityGrant` protocol and typed miss responses, Grant
+admission, leases, fences, ledger persistence, audit spooling, host endpoint
+allocation, child cgroups, pressure handling, revocation, restart
+reconciliation, and a backend interface for multiple execution mechanisms.
 
 Lampyr's focused `hluk` backend implements that interface for prepared
 Hyperlight-Unikraft snapshots. It starts one `hluk snapshot run` process per
@@ -631,67 +439,33 @@ rather than publishing a ready Fiber.
 ## Warm floor
 
 For an active Service, maintain at least one ready Grant placement in each
-selected failure zone.
+selected failure zone. A ready placement has an available runtime agent, a
+verified and loaded snapshot, reserved capacity, and an active routing
+registration. No function Fiber must remain active.
 
-A ready placement has:
+## Scale-out and scale-in
 
-- Runtime agent available.
-- Snapshot verified and loaded.
-- Capacity reserved.
-- Routing registration active.
+Scale Grant placements using request rate, activation latency, active fibers,
+available fiber slots, CPU and memory pressure, snapshot working-set pressure,
+and failure or rejection rate.
 
-No function Fiber must remain active.
-
-## Scale-out signals
-
-Scale Grant placements using:
-
-- Request rate.
-- Activation latency.
-- Active fibers.
-- Available fiber slots.
-- CPU pressure.
-- Memory pressure.
-- Snapshot working-set pressure.
-- Failure and rejection rate.
-
-## Scale-in
-
-Scale in only when:
-
-- The placement has no active fibers.
-- Minimum zonal capacity remains.
-- Artifacts can be reloaded within the service objective.
-- Leases and routing entries are drained.
+Scale in only when the placement has no active fibers, minimum zonal capacity
+remains, artifacts can be reloaded within the service objective, and leases and
+routing entries are drained.
 
 ## Accounting
 
-Capacity is reserved and charged at the Grant level.
-
-Per-fiber usage is metered for:
-
-- Tenant allocation.
-- Cost reporting.
-- Pressure decisions.
-- Capacity planning.
-- Abuse detection.
-
-Tracked integrals include:
-
-- CPU time.
-- Memory-time.
-- Fiber duration.
-- Requests and bytes.
-- Snapshot page faults.
-- Activation count.
+Capacity is reserved and charged at the Grant level. Per-fiber usage is metered
+for tenant allocation, cost reporting, pressure decisions, capacity planning,
+and abuse detection. Tracked integrals include CPU time, memory-time, fiber
+duration, requests and bytes, snapshot page faults, and activation count.
 
 ## Security model
 
 ## Tenant boundary
 
-A Grant belongs to exactly one tenant and one immutable Revision.
-
-Cross-tenant shared Grants are not allowed in v1.
+A Grant belongs to exactly one tenant and one immutable Revision. Cross-tenant
+shared Grants are not allowed in v1.
 
 ## KVM access
 
@@ -700,333 +474,145 @@ node runtime without a broadly privileged Pod.
 
 ## Resource isolation
 
-Each Fiber receives a child cgroup containing:
-
-- `memory.max`.
-- CPU controls.
-- `pids.max`.
-- `memory.oom.group`.
-
-The Grant cgroup remains the aggregate hard ceiling.
+Each Fiber receives a child cgroup with `memory.max`, CPU controls, `pids.max`,
+and `memory.oom.group`. The Grant cgroup remains the aggregate hard ceiling.
 
 ## Network isolation
 
-Network policy is layered:
-
-1. Kubernetes policy restricts the Grant placement.
-2. Hyperlight per-fiber allowlists restrict outbound destinations.
-3. The node runtime allocates only approved listen ports.
+Network policy is layered: Kubernetes policy restricts the Grant placement,
+Hyperlight per-fiber allowlists restrict outbound destinations, and the node
+runtime allocates only approved listen ports.
 
 ## Filesystem isolation
 
-- Snapshots contain immutable guest data only.
-- Host mounts are pre-admitted in the Revision policy.
-- Hyperlight filesystem capabilities are explicitly allowlisted.
-- No Fiber may select an arbitrary host path at activation time.
+Snapshots contain immutable guest data only. Host mounts are pre-admitted in the
+Revision policy, Hyperlight filesystem capabilities are explicitly allowlisted,
+and no Fiber may select an arbitrary host path at activation time.
 
 ## Identity
 
 Snapshots contain no tokens, secrets, certificates, or inherited credentials.
-
-After clone:
-
-1. Agent mints a short-lived per-fiber identity derived from the Grant.
-2. Identity is bound to the exact fence and lease.
-3. Credential lifetime cannot exceed the Fiber lease.
-4. Restart epoch invalidates earlier credentials.
+After clone, the agent mints a short-lived per-fiber identity derived from the
+Grant and bound to the exact fence and lease. Credential lifetime cannot exceed
+the Fiber lease, and a restart epoch invalidates earlier credentials.
 
 ## Audit
 
-Two audit classes:
-
-- Best effort: append locally, acknowledge activation, ship asynchronously.
-- Compliance: persist remotely before acknowledging activation.
-
-Each record includes:
-
-- Tenant.
-- Service and Revision.
-- Grant and placement.
-- Fiber and fence.
-- Operation.
-- Result.
-- Resource usage.
-- Timestamps.
+Audit has two classes. Best-effort records append locally, acknowledge
+activation, and ship asynchronously. Compliance records persist remotely before
+activation is acknowledged. Each record includes tenant, Service and Revision,
+Grant and placement, Fiber and fence, operation, result, resource usage, and
+timestamps.
 
 ## Failure model
 
 ## Node or placement failure
 
 The activator retries once against another ready placement. If no capacity is
-available, the request fails fast.
-
-There is no automatic normal-Pod fallback in v1.
+available, the request fails fast. There is no automatic normal-Pod fallback in v1.
 
 ## Node-agent restart
 
-Startup sequence:
-
-1. Increment the agent epoch.
-2. Load the last local ledger snapshot.
-3. List runtime reality.
-4. Match live fibers to valid Grants and leases.
-5. Adopt valid fibers.
-6. Reap orphans and stale identities.
-7. Publish readiness.
-
+On startup, the agent increments its epoch, loads the last local ledger snapshot,
+lists runtime reality, matches live fibers to valid Grants and leases, adopts
+valid fibers, reaps orphans and stale identities, and then publishes readiness.
 Runtime reality wins over stale ledger data.
 
 ## External control-plane outage
 
-Existing authenticated Grants continue operating:
-
-- No new regional capacity may be supplied.
-- Existing placements may create fibers within current ceilings.
-- Leases and expiries remain enforced.
-- Audit is spooled locally within its configured durability class.
-- When capacity is exhausted, requests fail fast.
+Existing authenticated Grants keep operating. No new regional capacity may be
+supplied, but existing placements may create fibers within current ceilings.
+Leases and expiries remain enforced, audit is spooled locally within its
+configured durability class, and requests fail fast once capacity is exhausted.
 
 ## Observability
 
 ## Required metrics
 
-Activation:
-
-- Request to Fiber endpoint.
-- Snapshot load.
-- VM restore.
-- Application readiness.
-- Directory lookup.
-- Agent admission.
-
-Capacity:
-
-- Ready placements.
-- Available fiber slots.
-- Active fibers.
-- Rejections.
-- Pressure.
-
-Reliability:
-
-- Activation failures.
-- Leaked fibers.
-- Orphan cleanup.
-- Agent restart recovery.
-- Route and directory staleness.
-
-Economics:
-
-- Idle memory per Grant placement.
-- Incremental memory per Fiber.
-- CPU per activation.
-- Cost per million requests.
-- Snapshot storage and transfer.
+- **Activation:** request to Fiber endpoint, snapshot load, VM restore,
+  application readiness, directory lookup, and agent admission.
+- **Capacity:** ready placements, available fiber slots, active fibers,
+  rejections, and pressure.
+- **Reliability:** activation failures, leaked fibers, orphan cleanup, agent
+  restart recovery, and route and directory staleness.
+- **Economics:** idle memory per Grant placement, incremental memory per Fiber,
+  CPU per activation, cost per million requests, and snapshot storage and transfer.
 
 ## Tracing
 
-A trace spans:
-
-```text
-edge route
-  -> activator
-  -> Grant selection
-  -> node admission
-  -> snapshot clone
-  -> application
-  -> release
-```
-
-Trace context must be injected after clone, not baked into snapshots.
+A trace spans edge route, activator, Grant selection, node admission, snapshot
+clone, application, and release. Trace context must be injected after clone,
+not baked into snapshots.
 
 ## Reliability and performance gates
 
 ## Performance
 
-For cached production-compatible artifacts:
-
-- p95 request-to-first-byte activation below 250ms.
-- Publish p50, p90, p95, and p99.
-- Measure under single request and activation storms.
-- Separate control-plane, agent, restore, and application phases.
+For cached production-compatible artifacts, p95 request-to-first-byte activation
+must be below 250ms. Publish p50, p90, p95, and p99, measured under single-request
+and activation-storm load. Report control-plane, agent, restore, and application
+phases separately.
 
 ## Reliability
 
-v1 must pass:
+v1 must pass the 10,000-request stress test with no lost requests and no leaked
+Fibers, plus agent restart reconciliation, node failure with alternate-placement
+retry, network and filesystem policy tests, streaming and WebSocket disconnect
+tests, and event retry and dead-letter tests.
 
-- 10,000-request stress tests with no lost requests.
-- Zero leaked Fibers after completion.
-- Agent restart reconciliation.
-- Node failure and alternate-placement retry.
-- Network and filesystem policy tests.
-- Streaming and WebSocket disconnect tests.
-- Event retry and dead-letter tests.
-
-Routine CI and publication use smoke gates rather than the full stress target:
-100 sequential requests for cached latency and 300 requests at concurrency 4
-for reliability, with no lost requests. Disruption checks cover
-agent restart, placement failure and recovery, invalid-grant rejection, and
-serving during a Knative control-plane outage. CI allows 15 seconds for placement
-to return HTTP 503. Dedicated `just release-reliability-gate` and
-`just release-disruption-gate` runs retain the 10,000-request stress workload and
-5-second placement deadline, respectively; publication does not require these
-dedicated runs.
+Routine CI and publication use smoke gates instead: 100 sequential requests for
+cached latency and 300 requests at concurrency 4 for reliability, with no lost
+requests. Disruption checks cover agent restart, placement failure and recovery,
+invalid-grant rejection, and serving during a Knative control-plane outage. CI
+allows 15 seconds for placement to return HTTP 503. The dedicated
+`just release-reliability-gate` (10,000-request stress workload) and
+`just release-disruption-gate` (5-second placement deadline) runs are not
+required for publication.
 
 ## Economics
 
-Compare against:
-
-1. Normal Knative scale-to-zero.
-2. A representative managed-functions baseline.
-
-Required evidence:
-
-- Idle cost.
-- Activation CPU.
-- Memory density.
-- Cost per million requests.
-- Artifact storage and transfer.
-- Crossover point between ready Grant capacity and full scale-to-zero.
+Compare against normal Knative scale-to-zero and a representative managed-functions
+baseline. Required evidence: idle cost, activation CPU, memory density, cost per
+million requests, artifact storage and transfer, and the crossover point between
+ready Grant capacity and full scale-to-zero.
 
 ## Delivery plan
 
-## Milestone 0: prototype
-
-Completed or demonstrated:
-
-- Hyperlight-Unikraft Node.js service.
-- Knative scale-to-zero.
-- Snapshot creation and restore.
-- hostsock reliability fix.
-- fiberd gateway.
-- fiberd-aware custom Knative activator.
-- Measured direct and node-local activation.
-
-## Milestone 1: initial release
-
-Deliver:
-
-- CLI.
-- Project manifest.
-- Native local development.
-- One supported Kubernetes production environment.
-- Platform-managed domain and TLS.
-- Regional Grant and placement CRDs.
-- Node runtime agent.
-- All available Hyperlight-Unikraft runtime templates with published tiers.
-- HTTP, streaming, WebSocket, and event contracts.
-- Content-addressed target-specific snapshots.
-
-Exit criteria:
-
-- Clean deployment from an empty supported environment.
-- No manual node patching.
-- Immutable and reproducible artifacts.
-- p95 activation below 250ms.
-- CI reliability smoke gate: 300 requests at concurrency 4 without loss.
-- Dedicated reliability stress target: 10,000 requests without loss.
-
-## Milestone 2: alpha
-
-Deliver:
-
-- Resident in-process Hyperlight runtime.
-- Snapshot loaded once per placement.
-- Child cgroups.
-- Per-fiber identity and fencing.
-- Policy enforcement.
-- Artifact cache and reaper.
-- Zonal Grant placement and demand scaling.
-- Failure recovery.
-- Cost and density dashboard.
-
-## Milestone 3: multi-region preview
-
-Deliver:
-
-- External multi-region control plane.
-- Regional Grant directory.
-- Latency and health routing.
-- Residency-aware placement.
-- Regional artifact distribution.
-- Immutable cluster replacement.
-- Cross-region failure testing.
+- **Milestone 0 (prototype, completed):** Hyperlight-Unikraft Node.js service,
+  Knative scale-to-zero, snapshot creation and restore, the hostsock reliability
+  fix, the fiberd gateway, the fiberd-aware custom Knative activator, and measured
+  direct and node-local activation.
+- **Milestone 1 (initial release):** CLI, project manifest, native local
+  development, one supported Kubernetes production environment, platform-managed
+  domain and TLS, regional Grant and placement CRDs, the node runtime agent, all
+  available Hyperlight-Unikraft runtime templates with published tiers, HTTP,
+  streaming, WebSocket, and event contracts, and content-addressed target-specific
+  snapshots.
+  - Exit criteria: clean deployment from an empty supported environment, no manual
+    node patching, immutable and reproducible artifacts, p95 activation below
+    250ms, a CI smoke gate of 300 requests at concurrency 4 without loss, and a
+    dedicated stress target of 10,000 requests without loss.
+- **Milestone 2 (alpha):** resident in-process Hyperlight runtime, snapshot loaded
+  once per placement, child cgroups, per-fiber identity and fencing, policy
+  enforcement, artifact cache and reaper, zonal Grant placement and demand
+  scaling, failure recovery, and a cost and density dashboard.
+- **Milestone 3 (multi-region preview):** external multi-region control plane,
+  regional Grant directory, latency and health routing, residency-aware placement,
+  regional artifact distribution, immutable cluster replacement, and cross-region
+  failure testing.
 
 ## Source and dependency strategy
 
-The project is open source:
-
-- Runtime.
-- Control plane.
-- CLI.
-- Templates.
-- Conformance and stress tests.
-- Reference deployment.
-
-Dependencies are pinned Go/npm modules and checksum-verified runtime release
-assets.
-
-Dependency maintenance requirements:
-
-- Runtime releases declare their source revision and checksums.
-- Dependency updates run conformance and performance gates.
-- Upstream-equivalent fixes are preferred when available.
-- Long-lived divergence is tracked explicitly.
+The project is open source: runtime, control plane, CLI, templates, conformance
+and stress tests, and the reference deployment. Dependencies are pinned Go and npm
+modules and checksum-verified runtime release assets. Runtime releases declare
+their source revision and checksums, dependency updates run conformance and
+performance gates, upstream-equivalent fixes are preferred, and long-lived
+divergence is tracked explicitly.
 
 ## v1 non-goals
 
-- Stateful databases.
-- General-purpose Kubernetes replacement.
-- Arbitrary privileged workloads.
-- GPU workloads.
-- Cross-tenant shared Grants.
-- Unlimited long-running services.
-- Exactly-once event processing.
-- Windows production workers.
+Stateful databases, general-purpose Kubernetes replacement, arbitrary privileged
+workloads, GPU workloads, cross-tenant shared Grants, unlimited long-running
+services, exactly-once event processing, and Windows production workers.
 
-## Confirmed decisions
-
-| Decision | Resolution |
-|---|---|
-| Product identity | Focused Lampyr Services platform |
-| Beachhead scenario | Small edge HTTP services |
-| Kubernetes boundary | Pre-admitted Grant capacity |
-| Scale to zero | Function Fibers reach zero; shared infrastructure remains |
-| Public API | CLI and small project manifest |
-| Grant sharing | One tenant and immutable app Revision |
-| State contract | Stateless services |
-| Protocol scope | HTTP, streaming, WebSockets, and events in v1 |
-| Fiber lifetime | One request or connection |
-| Fiber concurrency | One active request or connection |
-| Product core | Independent core; Knative is the first adapter |
-| Routing | Platform-managed DNS and TLS |
-| Identity | Short-lived fenced identity minted after clone |
-| Local/production | Native local Hyperlight; target-compatible production backend |
-| Snapshot portability | Target-specific compatibility classes |
-| Runtime catalog | All available runtimes with tiered support |
-| Application model | Normal HTTP servers plus optional adapters |
-| Snapshot builds | Dedicated CI builders |
-| Upgrade model | Immutable Revision and canary |
-| Grant scope | Regional Grant spanning node placements |
-| Warm floor | At least one ready placement per zone |
-| Autoscaling | Demand, latency, active fibers, and pressure |
-| Routing directory | Ready Grant directory |
-| Failure | Retry another ready placement once, then fail fast |
-| Control plane | Cluster CRDs plus external multi-region service |
-| Accounting | Reserve Grant capacity and meter Fiber usage |
-| Multi-region | Latency, health, capacity, and policy |
-| Tenant isolation | Single tenant per Grant |
-| KVM | DRA or device plugin |
-| Resources | Child cgroup per Fiber |
-| Network | Grant policy plus per-fiber allowlists |
-| Secrets | No secrets in snapshots; identity after clone |
-| Artifacts | Content-addressed, provenance-recorded, and compatibility-checked |
-| Audit | Async default and synchronous compliance tier |
-| Restart | Epoch, reconcile, adopt valid, reap orphaned |
-| Outage | Existing Grants continue within limits |
-| First deliverable | Initial CLI release |
-| Performance gate | Cached p95 below 250ms |
-| Reliability gate | CI: 300 requests at concurrency 4 without loss; dedicated stress target: 10,000 requests |
-| Cost evidence | Full infrastructure and managed-service comparison |
-| Dependency strategy | Pinned modules and verified runtime release assets |
-| Open source | Runtime, control plane, CLI, templates, and tests |
