@@ -972,12 +972,17 @@ cleanup
 
     def test_azure_ingress_docs_cover_managed_cert_manager_and_self_signed_dns(self):
         guide = (ROOT / "docs/cluster-aks.md").read_text(encoding="utf-8")
+        tls_guide = (ROOT / "docs/ingress-tls.md").read_text(encoding="utf-8")
         self.assertIn("HTTP-01", guide)
         self.assertIn("--resolve", guide)
         self.assertIn("--cacert", guide)
         self.assertIn("exact Service certificate", guide)
         self.assertIn("not wildcard names", guide)
         self.assertNotIn("--insecure", guide)
+        self.assertIn(
+            "On Azure, `acme` requires `azureDnsZoneResourceId`",
+            tls_guide,
+        )
 
     def test_archive_attestations_and_verification(self):
         subjects = {
