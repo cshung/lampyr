@@ -1630,6 +1630,16 @@ mod tests {
             "tls":{"mode":"acme","email":"platform@example.com"},
             "service":{"annotations":{"example.dev/profile":"private"}}
         }});
+        let mut keep_dns = json!({"ingress":{
+            "tls":{"mode":"issuer","issuerRef":{"name":"corporate-ca","kind":"ClusterIssuer"}}
+        }});
+        keep_platform_inputs(&mut keep_dns, &previous);
+        assert_eq!(
+            keep_dns["ingress"]["azureDnsZoneResourceId"],
+            previous["ingress"]["azureDnsZoneResourceId"]
+        );
+        assert_eq!(keep_dns["ingress"]["tls"]["mode"], "issuer");
+
         let mut disable_dns = json!({"ingress":{
             "azureDnsZoneResourceId":null,
             "tls":{"mode":"selfSigned"}

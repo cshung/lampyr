@@ -983,6 +983,7 @@ cleanup
             guide,
         )
         self.assertIn("set `azureDnsZoneResourceId: null`", guide)
+        self.assertIn("also clears the saved `ingress.service`", guide)
         self.assertNotIn("--insecure", guide)
         self.assertIn(
             "On Azure, `acme` requires `azureDnsZoneResourceId`",
@@ -994,6 +995,7 @@ cleanup
             tls_guide,
         )
         self.assertIn("set `azureDnsZoneResourceId: null`", tls_guide)
+        self.assertIn("also clears the saved `ingress.service`", tls_guide)
 
     def test_archive_attestations_and_verification(self):
         subjects = {
