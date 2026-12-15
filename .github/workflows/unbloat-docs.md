@@ -2,6 +2,7 @@
 name: Documentation Unbloat
 description: Reviews and simplifies documentation by reducing verbosity while maintaining clarity and completeness
 on:
+  schedule: daily
   # Command trigger for /unbloat in PR comments
   slash_command:
     name: unbloat
