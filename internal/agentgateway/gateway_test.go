@@ -585,6 +585,39 @@ func TestStableRouteIDAndRetiredGraceLookup(t *testing.T) {
 	}
 }
 
+func TestTableLookupReturnsIndependentCopy(t *testing.T) {
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID:        "route-1",
+		Hostnames: []string{"a.example"},
+		Headers:   map[string]string{"x-match": "1"},
+		Append:    map[string]string{"x-append": "1"},
+		Splits: []WeightedSplit{{
+			Namespace:     "ns",
+			Revision:      "rev-1",
+			Percent:       100,
+			AppendHeaders: map[string]string{"x-split": "1"},
+		}},
+	}})
+
+	got, ok := table.Lookup("route-1")
+	if !ok {
+		t.Fatal("route-1 not found")
+	}
+	got.Hostnames[0] = "mutated"
+	got.Headers["x-match"] = "mutated"
+	got.Append["x-append"] = "mutated"
+	got.Splits[0].AppendHeaders["x-split"] = "mutated"
+
+	again, _ := table.Lookup("route-1")
+	if again.Hostnames[0] != "a.example" ||
+		again.Headers["x-match"] != "1" ||
+		again.Append["x-append"] != "1" ||
+		again.Splits[0].AppendHeaders["x-split"] != "1" {
+		t.Fatalf("Lookup result aliases stored rule: %+v", again)
+	}
+}
+
 func TestRenderConfigHTTPRedirectAndMixedProtocolSplit(t *testing.T) {
 	redirRule := RouteRule{
 		ID:           "redir-1",
