@@ -50,7 +50,7 @@ old generations without claiming customer-owned Secrets.
 | `acme` | The Service has a public domain and should use a publicly trusted certificate | cert-manager validates each hostname with HTTP-01 through Kourier. |
 | `issuer` | The cluster already has an approved cert-manager `ClusterIssuer` | Trust depends on that issuer. |
 
-Omitting `ingress.tls` selects `selfSigned`:
+On a new installation, omitting `ingress.tls` selects `selfSigned`:
 
 ```yaml
 domain: localhost
@@ -71,6 +71,10 @@ The ingress provider must arrange for each Service hostname to reach Kourier.
 On Azure, `acme` requires `azureDnsZoneResourceId`; `issuer` may omit it when
 the public ingress address and DNS records are managed externally
 (`selfSigned` must omit it).
+Reconciliation preserves omitted ingress fields. To stop managing a zone
+configured by an earlier installation, set `azureDnsZoneResourceId: null`;
+simply omitting the field keeps the saved zone. Set the TLS mode explicitly
+when changing modes.
 
 To use an existing issuer:
 
