@@ -978,6 +978,10 @@ cleanup
         self.assertIn("--cacert", guide)
         self.assertIn("exact Service certificate", guide)
         self.assertIn("not wildcard names", guide)
+        self.assertIn(
+            "With `issuer`, omit `azureDnsZoneResourceId` only when",
+            guide,
+        )
         self.assertNotIn("--insecure", guide)
         self.assertIn(
             "On Azure, `acme` requires `azureDnsZoneResourceId`",
