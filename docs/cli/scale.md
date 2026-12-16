@@ -22,9 +22,9 @@ kubeconfig `current-context`.
 `ly scale` sets the Revision's `autoscaling.knative.dev/max-scale`, from which
 Lampyr rewrites the Revision's CapacityGrant. It then waits up to 4 minutes for
 fiberd-k8s-controller to report the grant Ready with the new limit and finish
-replacing its Pod. If the controller refuses the grant, `ly scale` fails at
-once. If the rollout gives up first, it fails after the wait. Either way it
-restores the previous limit.
+replacing its Pod. If the controller refuses the grant or gives up on the
+rollout, `ly scale` fails immediately. On failure or timeout, it restores the
+previous limit.
 
 ## Sizing
 
