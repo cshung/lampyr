@@ -102,6 +102,17 @@ impl Helper {
         writeln!(self.ctl, "{line}").unwrap();
     }
 
+    fn send_with_fd(&mut self, line: &str, fd: std::os::fd::BorrowedFd<'_>) {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        let bytes = format!("{line}\n");
+        let iov = [std::io::IoSlice::new(bytes.as_bytes())];
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut cmsg = SendAncillaryBuffer::new(&mut space);
+        let fds = [fd];
+        assert!(cmsg.push(SendAncillaryMessage::ScmRights(&fds)));
+        sendmsg(&self.ctl, &iov, &mut cmsg, SendFlags::empty()).unwrap();
+    }
+
     fn line(&mut self) -> String {
         let mut line = String::new();
         self.lines.read_line(&mut line).unwrap();
@@ -1094,4 +1105,272 @@ fn idle_fibers_cost() {
         "a KILL of an idle fiber took a median {median:?} to be EXITED, as \
          if it waited out its 250 ms step rather than being woken"
     );
+}
+
+#[test]
+fn handoff_clone_park_and_resume_over_fd3_channel() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use rustix::net::{
+        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags,
+        SocketType, sendmsg, socketpair,
+    };
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+    use rustls::{
+        CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
+        RootCertStore, SignatureScheme, StreamOwned, version,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io::IoSlice;
+    use std::mem::MaybeUninit;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::sync::Arc;
+
+    const SRV_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEINQD6zM8iFJGn22NK5MslQnHcJOU1t9VKSu7+vf4cWii\n-----END PRIVATE KEY-----\n";
+    const SRV_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBHjCB0aADAgECAgEBMAUGAytlcDAZMRcwFQYDVQQDEw5maWJlcmQgaGFuZG9m\nZjAgFw03MDAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowGTEXMBUGA1UEAxMO\nZmliZXJkIGhhbmRvZmYwKjAFBgMrZXADIQCEtp1e7ah5iBc2kLLncicgG7nCkmzF\nZj2jTZSXHywyr6M8MDowDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUF\nBwMBMBMGA1UdEQQMMAqCCCouZmliZXJkMAUGAytlcANBAIfENGBQNWnqXbX6eu5L\nG8oqgNumhi/xlOzfQumTIaPiLKe6pt3+Yov+k9YMPXSovIAzTplgivuiI5bmQNcC\nJwo=\n-----END CERTIFICATE-----\n";
+    const CALLER1_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBZTCCAQqgAwIBAgIBAjAKBggqhkjOPQQDAjAUMRIwEAYDVQQDEwlmaWJlcmQt\nY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMBcxFTATBgNVBAMT\nDGZpYmVyLXJvdXRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG/tEdj0iZW9\n4VTDrzy1Iu/q69ZAIhNHvybmq3QkR7YFTeHJ18DcjkvTkHjE8SxKIPZagG9qDnHY\nRjRz4vmKp3ajSDBGMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcD\nAjAfBgNVHSMEGDAWgBRfognmSzL8XEgT5NoirU4H8tLQTDAKBggqhkjOPQQDAgNJ\nADBGAiEA2SbJ0zuuD28uTmcG43pvyli+pt02diytfNK9IWp3ntkCIQCZYHqI82hP\nvlUPVekui2VMmeJAgjdAlgJ8hB9AdxDKnA==\n-----END CERTIFICATE-----\n";
+    const CALLER1_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgy8OAc5sqEO4OxXZc\njbwi4qI7+8ZGshdRL1qDdTiiwt+hRANCAARv7RHY9ImVveFUw688tSLv6uvWQCIT\nR78m5qt0JEe2BU3hydfA3I5L05B4xPEsSiD2WoBvag5x2EY0c+L5iqd2\n-----END PRIVATE KEY-----\n";
+    const CALLER2_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBazCCARKgAwIBAgIBAzAKBggqhkjOPQQDAjAUMRIwEAYDVQQDEwlmaWJlcmQt\nY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMB8xHTAbBgNVBAMT\nFG90aGVyLWNhbGxlci1zYW1lLWNhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nuJbHGBzoCtudtTwCpoH5CJ4texxifn1YtoKOfhBUe+fHrd2Ttp6CIw3JPQyVaVZ6\nwRyEeI0qnmd7a7aUOFOsq6NIMEYwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoG\nCCsGAQUFBwMCMB8GA1UdIwQYMBaAFF+iCeZLMvxcSBPk2iKtTgfy0tBMMAoGCCqG\nSM49BAMCA0cAMEQCIE0/osXJ2pRhMSD1KYjRThkgQ/2Tz5hNd7p+AKwKUMj+AiAw\nF3/y0cLj/DTUeBYzhjcpmqLWKYLH2XZh2gTaLZNSDg==\n-----END CERTIFICATE-----\n";
+    const CALLER2_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQggRh3/9kB8IUZFTCW\nKbcF5jgVfeYB/FqlHRAzJFGwyWehRANCAAS4lscYHOgK2521PAKmgfkIni17HGJ+\nfVi2go5+EFR758et3ZO2noIjDck9DJVpVnrBHIR4jSqeZ3trtpQ4U6yr\n-----END PRIVATE KEY-----\n";
+
+    #[derive(Debug)]
+    struct PinnedSrvVerifier(Arc<dyn ServerCertVerifier>);
+    impl ServerCertVerifier for PinnedSrvVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, TlsError> {
+            let expected = CertificateDer::from_pem_slice(SRV_CERT_PEM.as_bytes()).unwrap();
+            if end_entity.as_ref() != expected.as_ref() {
+                return Err(TlsError::InvalidCertificate(
+                    CertificateError::UnknownIssuer,
+                ));
+            }
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            self.0.verify_tls12_signature(message, cert, dss)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            self.0.verify_tls13_signature(message, cert, dss)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.supported_verify_schemes()
+        }
+    }
+
+    #[allow(deprecated)]
+    let make_client_cfg = |cert_pem: &str, key_pem: &str| -> Arc<ClientConfig> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(SRV_CERT_PEM.as_bytes()).unwrap())
+            .unwrap();
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedSrvVerifier(inner)))
+                .with_client_auth_cert(certs, key)
+                .unwrap(),
+        )
+    };
+
+    let x5t_of = |pem: &str| -> String {
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        URL_SAFE_NO_PAD.encode(Sha256::digest(der.as_ref()))
+    };
+
+    let make_incarnation =
+        |generation: &str, kind: &str, fence: &str, caller_pem: &str| -> Vec<u8> {
+            let x5t = x5t_of(caller_pem);
+            let mut out = vec![b'i'];
+            for f in [
+                generation,
+                kind,
+                fence,
+                "handoff",
+                "-",
+                "-",
+                SRV_KEY_PEM,
+                SRV_CERT_PEM,
+                &x5t,
+                caller_pem,
+                SEED,
+            ] {
+                out.extend_from_slice(f.as_bytes());
+                out.push(0);
+            }
+            out
+        };
+
+    let send_channel = |ch: &OwnedFd, bytes: &[u8], fds: &[std::os::fd::BorrowedFd<'_>]| {
+        let iov = [IoSlice::new(bytes)];
+        if fds.is_empty() {
+            let mut empty = SendAncillaryBuffer::default();
+            sendmsg(ch, &iov, &mut empty, SendFlags::empty()).unwrap();
+        } else {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut cmsg = SendAncillaryBuffer::new(&mut space);
+            assert!(cmsg.push(SendAncillaryMessage::ScmRights(fds)));
+            sendmsg(ch, &iov, &mut cmsg, SendFlags::empty()).unwrap();
+        }
+    };
+
+    let tls_get_json = |host_ch: &OwnedFd,
+                        cfg: Arc<ClientConfig>,
+                        path: &str|
+     -> Result<serde_json::Value, String> {
+        let ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = ln.local_addr().unwrap();
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        client_tcp
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (server_tcp, _) = ln.accept().unwrap();
+        let server_fd = OwnedFd::from(server_tcp);
+        send_channel(host_ch, b"c", &[server_fd.as_fd()]);
+        drop(server_fd);
+
+        let sni = ServerName::try_from("rk000000000000000000000001.fiberd").unwrap();
+        let conn = ClientConnection::new(cfg, sni).unwrap();
+        let mut tls = StreamOwned::new(conn, client_tcp);
+        if let Err(e) = write!(
+            tls,
+            "GET {path} HTTP/1.1\r\nHost: fiber\r\nConnection: close\r\n\r\n"
+        ) {
+            return Err(e.to_string());
+        }
+        let mut response = String::new();
+        if let Err(e) = tls.read_to_string(&mut response)
+            && !response.starts_with("HTTP/1.1 200")
+        {
+            return Err(e.to_string());
+        }
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body = response
+            .find('{')
+            .zip(response.rfind('}'))
+            .map(|(start, end)| &response[start..=end])
+            .unwrap_or_else(|| panic!("no JSON body: {response}"));
+        Ok(serde_json::from_str(body).unwrap())
+    };
+
+    let inc_template =
+        PathBuf::from(std::env::var("LAMPYR_HELPER_INCARNATION_TEMPLATE").expect(
+            "LAMPYR_HELPER_INCARNATION_TEMPLATE names the tests/fixtures/incarnation build",
+        ));
+    let runs = tempfile::tempdir().unwrap();
+    let mut helper = Helper::start(&inc_template);
+    let ready = helper.line();
+    assert!(
+        ready.starts_with("READY "),
+        "got {ready:?}; log:\n{}",
+        helper.log()
+    );
+
+    // 1. CLONE handoff over fd 3 with SCM_RIGHTS SEQPACKET channel + 'i' record.
+    let (host_ch1, helper_ch1) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    let rec1 = make_incarnation("1", "clone", "g/10/1", CALLER1_CERT_PEM);
+    send_channel(&host_ch1, &rec1, &[]);
+    helper.send_with_fd(
+        &format!("CLONE g/10/1 handoff 60000 - 1 {SEED}"),
+        helper_ch1.as_fd(),
+    );
+    drop(helper_ch1);
+    assert_eq!(helper.reply(), "CLONED g/10/1");
+
+    let cfg1 = make_client_cfg(CALLER1_CERT_PEM, CALLER1_KEY_PEM);
+    let cfg2 = make_client_cfg(CALLER2_CERT_PEM, CALLER2_KEY_PEM);
+
+    let seen1 = tls_get_json(&host_ch1, cfg1.clone(), "/?mutate=1").unwrap();
+    assert_eq!(
+        seen1["incarnation"],
+        serde_json::json!({"fence": "g/10/1", "generation": 1}),
+        "{seen1}"
+    );
+    assert_eq!(seen1["fiber_id"], "g/10/1", "{seen1}");
+    assert_eq!(seen1["kept_len"], 1, "{seen1}");
+    assert!(
+        tls_get_json(&host_ch1, cfg2.clone(), "/").is_err(),
+        "stranger caller certificate succeeded against g/10/1"
+    );
+
+    // 2. PARK g/10/1 and close its initial channel.
+    let park = runs.path().join("handoff-park");
+    std::fs::create_dir(&park).unwrap();
+    helper.send(&format!("PARK g/10/1 {} 0", park.display()));
+    assert!(helper.reply().starts_with("PARKED g/10/1 "));
+    assert_eq!(helper.reply(), "EXITED g/10/1 exit:0");
+    drop(host_ch1);
+
+    // 3. RESUME g/10/2 with a fresh SEQPACKET channel and rotated caller cert (CALLER2).
+    let (host_ch2, helper_ch2) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    let rec2 = make_incarnation("2", "resume", "g/10/2", CALLER2_CERT_PEM);
+    send_channel(&host_ch2, &rec2, &[]);
+    helper.send_with_fd(
+        &format!("RESUME g/10/2 {} handoff 60000 2 {SEED}", park.display()),
+        helper_ch2.as_fd(),
+    );
+    drop(helper_ch2);
+    assert_eq!(helper.reply(), "CLONED g/10/2");
+
+    assert!(
+        tls_get_json(&host_ch2, cfg1, "/").is_err(),
+        "previous caller certificate succeeded after RESUME rebound caller pin"
+    );
+    let seen2 = tls_get_json(&host_ch2, cfg2, "/").unwrap();
+    assert_eq!(
+        seen2["incarnation"],
+        serde_json::json!({"fence": "g/10/2", "generation": 2}),
+        "{seen2}"
+    );
+    assert_eq!(seen2["fiber_id"], "g/10/1", "{seen2}");
+    assert_eq!(
+        seen2["kept_len"], 1,
+        "resumed handoff guest lost in-memory state from before PARK: {seen2}"
+    );
+
+    helper.send("KILL g/10/2");
+    assert_eq!(helper.reply(), "EXITED g/10/2 exit:137");
 }
