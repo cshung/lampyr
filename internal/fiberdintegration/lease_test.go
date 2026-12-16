@@ -1262,7 +1262,17 @@ func TestHandoffRealGRPCInterceptorCertRenewalFreshAndH2C(t *testing.T) {
 	go func() { _ = gs.Serve(grpcLn) }()
 	t.Cleanup(gs.Stop)
 
-	grants := &CallerGrants{CAFile: caFile, CertFile: certFile, KeyFile: keyFile}
+	var fakeNow atomic.Pointer[time.Time]
+	t0 := time.Now()
+	fakeNow.Store(&t0)
+	advanceClock := func(d time.Duration) {
+		next := fakeNow.Load().Add(d)
+		fakeNow.Store(&next)
+	}
+	grants := &CallerGrants{
+		CAFile: caFile, CertFile: certFile, KeyFile: keyFile,
+		Now: func() time.Time { return *fakeNow.Load() },
+	}
 	t.Cleanup(func() { _ = grants.Close() })
 	grants.mu.Lock()
 	connV1, err := grants.connect(context.Background(), homeAddress{
@@ -1317,6 +1327,7 @@ func TestHandoffRealGRPCInterceptorCertRenewalFreshAndH2C(t *testing.T) {
 	}
 
 	// Next connect() after leaf rotation rolls over to a fresh gRPC connection presenting v2!
+	advanceClock(2 * time.Second)
 	grants.mu.Lock()
 	connV2, err := grants.connect(context.Background(), homeAddress{
 		address:    grpcLn.Addr().String(),
@@ -1851,7 +1862,17 @@ func TestHandoffCertRenewalWithMaxFibersOneSharesBusyReuseSlot(t *testing.T) {
 	go func() { _ = gs.Serve(grpcLn) }()
 	t.Cleanup(gs.Stop)
 
-	grants := &CallerGrants{CAFile: caFile, CertFile: certFile, KeyFile: keyFile}
+	var fakeNow atomic.Pointer[time.Time]
+	t0 := time.Now()
+	fakeNow.Store(&t0)
+	advanceClock := func(d time.Duration) {
+		next := fakeNow.Load().Add(d)
+		fakeNow.Store(&next)
+	}
+	grants := &CallerGrants{
+		CAFile: caFile, CertFile: certFile, KeyFile: keyFile,
+		Now: func() time.Time { return *fakeNow.Load() },
+	}
 	t.Cleanup(func() { _ = grants.Close() })
 	resolver := &connectHomeResolver{
 		grants:    grants,
@@ -1893,6 +1914,7 @@ func TestHandoffCertRenewalWithMaxFibersOneSharesBusyReuseSlot(t *testing.T) {
 	// 2. Rotate client certificate on disk to x5tV2 and refresh grant token so
 	// CallerGrants.connect rolls over to a fresh homeConnection for the SAME home.
 	x5tV2 := writeClientLeaf(41)
+	advanceClock(2 * time.Second)
 	resolver.token.Store("token-v2")
 
 	// 3. Concurrent request while l1 is still active MUST share the busy slot
@@ -2046,11 +2068,19 @@ func TestCallerGrantsResolveRevalidatesCachedHomeAfterLeafRotation(t *testing.T)
 			}}
 		},
 	}
+	var fakeNow atomic.Pointer[time.Time]
+	t0 := time.Now()
+	fakeNow.Store(&t0)
+	advanceClock := func(d time.Duration) {
+		next := fakeNow.Load().Add(d)
+		fakeNow.Store(&next)
+	}
 	grants := fixture.start(t)
 	grants.Dial = nil
 	grants.CAFile = caFile
 	grants.CertFile = certFile
 	grants.KeyFile = keyFile
+	grants.Now = func() time.Time { return *fakeNow.Load() }
 	t.Cleanup(func() { _ = grants.Close() })
 
 	hashOf := func(c *tls.Certificate) string {
@@ -2073,10 +2103,46 @@ func TestCallerGrantsResolveRevalidatesCachedHomeAfterLeafRotation(t *testing.T)
 		t.Fatalf("initial Clone callerCert = %q, want %q", got, x5tV1)
 	}
 
+	// 50 warm Resolve calls within the bounded cache window must NOT re-read or
+	// reparse CertFile/KeyFile from disk on every request!
+	parsesBeforeWarm := grants.certParseCount.Load()
+	for range 50 {
+		if _, rErr := grants.Resolve(context.Background(), "default", "demo"); rErr != nil {
+			t.Fatal(rErr)
+		}
+	}
+	if delta := grants.certParseCount.Load() - parsesBeforeWarm; delta > 1 {
+		t.Fatalf("50 warm Resolve calls reparsed client keypair %d times, want <= 1", delta)
+	}
+
+	// A transient unreadable/corrupt write after cache expiry must keep the
+	// existing live home connection rather than poisoning the cache or failing Resolve,
+	// and must not hammer disk on subsequent warm calls within activeCertCacheTTL.
+	if wErr := os.WriteFile(certFile, []byte("not-a-valid-pem"), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	advanceClock(2 * time.Second)
+	parsesBeforeCorrupt := grants.certParseCount.Load()
+	var gCorrupt HomeGrant
+	for range 50 {
+		var rErr error
+		gCorrupt, rErr = grants.Resolve(context.Background(), "default", "demo")
+		if rErr != nil {
+			t.Fatalf("Resolve during transient corrupt cert write failed: %v", rErr)
+		}
+	}
+	if delta := grants.certParseCount.Load() - parsesBeforeCorrupt; delta != 1 {
+		t.Fatalf("50 Resolve calls during corrupt cert write reparsed %d times, want 1", delta)
+	}
+	if gCorrupt.Client != g1.Client {
+		t.Fatal("Resolve evicted healthy home connection during transient corrupt cert write")
+	}
+
 	// Rotate client leaf to v2 while cache.refreshAt is still ~45m in the future!
-	// CallerGrants.Resolve MUST revalidate the cached home connection and dial a
-	// fresh connection presenting v2 without needing a grant refresh!
+	// Advancing past activeCertCacheTTL, CallerGrants.Resolve MUST revalidate the
+	// cached home connection and dial a fresh connection presenting v2!
 	x5tV2 := writeClientLeaf(61)
+	advanceClock(2 * time.Second)
 	g2, err := grants.Resolve(context.Background(), "default", "demo")
 	if err != nil {
 		t.Fatal(err)

@@ -132,6 +132,8 @@ type CallerGrants struct {
 	// synchronized call (for example, returning the in-memory keypair
 	// already confirmed in agentgateway without racing file pruning).
 	LoadClientCert func() (tls.Certificate, error)
+	// Now overrides time.Now for bounded certificate cache expiry in tests.
+	Now func() time.Time
 	// HTTP overrides the client built from the files, for tests.
 	HTTP *http.Client
 	// Dial overrides how a home is dialled, for tests.
@@ -146,8 +148,23 @@ type CallerGrants struct {
 	draining map[*homeConnection]bool
 	client   *http.Client
 
-	tlsMu sync.Mutex
-	tls   *tls.Config
+	tlsMu                sync.Mutex
+	tls                  *tls.Config
+	certCacheMu          sync.Mutex
+	cachedClientCert     tls.Certificate
+	cachedCertExpires    time.Time
+	cachedCertErr        error
+	cachedCertErrExpires time.Time
+	certParseCount       atomic.Int64
+}
+
+const activeCertCacheTTL = time.Second
+
+func (grants *CallerGrants) now() time.Time {
+	if grants.Now != nil {
+		return grants.Now()
+	}
+	return time.Now()
 }
 
 func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string) (HomeGrant, error) {
@@ -829,13 +846,36 @@ func (grants *CallerGrants) loadActiveClientCert() (tls.Certificate, error) {
 	if grants.LoadClientCert != nil {
 		return grants.LoadClientCert()
 	}
+	return grants.loadDiskClientCert(true)
+}
+
+func (grants *CallerGrants) loadDiskClientCert(useCache bool) (tls.Certificate, error) {
 	if grants.CertFile == "" || grants.KeyFile == "" {
 		return tls.Certificate{}, errors.New("router client certificate files are not configured")
 	}
-	cert, err := tls.LoadX509KeyPair(grants.CertFile, grants.KeyFile)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("load client certificate: %w", err)
+	grants.certCacheMu.Lock()
+	defer grants.certCacheMu.Unlock()
+	if useCache {
+		now := grants.now()
+		if len(grants.cachedClientCert.Certificate) > 0 && now.Before(grants.cachedCertExpires) {
+			return grants.cachedClientCert, nil
+		}
+		if grants.cachedCertErr != nil && now.Before(grants.cachedCertErrExpires) {
+			return tls.Certificate{}, grants.cachedCertErr
+		}
 	}
+	cert, err := tls.LoadX509KeyPair(grants.CertFile, grants.KeyFile)
+	grants.certParseCount.Add(1)
+	if err != nil {
+		wrapped := fmt.Errorf("load client certificate: %w", err)
+		grants.cachedCertErr = wrapped
+		grants.cachedCertErrExpires = grants.now().Add(activeCertCacheTTL)
+		return tls.Certificate{}, wrapped
+	}
+	grants.cachedClientCert = cert
+	grants.cachedCertExpires = grants.now().Add(activeCertCacheTTL)
+	grants.cachedCertErr = nil
+	grants.cachedCertErrExpires = time.Time{}
 	return cert, nil
 }
 
@@ -868,7 +908,15 @@ func (grants *CallerGrants) tlsConfig() (*tls.Config, error) {
 		// the mounted Secret is presented without a restart. The renewal
 		// keeps the key, which is what the grants are bound to.
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			certificate, loadErr := grants.loadActiveClientCert()
+			var (
+				certificate tls.Certificate
+				loadErr     error
+			)
+			if grants.LoadClientCert != nil {
+				certificate, loadErr = grants.LoadClientCert()
+			} else {
+				certificate, loadErr = grants.loadDiskClientCert(false)
+			}
 			if loadErr != nil {
 				return nil, loadErr
 			}
