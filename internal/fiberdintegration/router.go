@@ -321,6 +321,7 @@ type watchSeqKey struct {
 type routerPool struct {
 	mu                  sync.Mutex
 	namespace, revision string
+	revisionUID         string
 	slots               []*routerSlot
 	waiters             []*slotWaiter
 	minWatchSeq         map[watchSeqKey]uint64
@@ -415,10 +416,15 @@ type Router struct {
 	// available).
 	ClientCert func() (tls.Certificate, error)
 	// OnHandoffPubCert is notified whenever a handoff Fiber is cloned with a
-	// verified public X.509 server certificate (alongside the Fiber's pinned
-	// callerCert) so external proxies such as agentgateway can materialize
-	// per-Revision backendTLS trust files once any pre-rotation slots drain.
-	OnHandoffPubCert func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate)
+	// verified public X.509 server certificate (alongside the Revision's UID
+	// and the Fiber's pinned callerCert) so external proxies such as
+	// agentgateway can materialize UID-bound per-Revision backendTLS trust
+	// files once any pre-rotation slots drain.
+	OnHandoffPubCert func(namespace, revision, revisionUID, serverPubCertPEM string, callerCert *tls.Certificate)
+	// OnRevisionUIDChanged is notified whenever a RevisionRoute's Kubernetes
+	// UID is added or replaced under the same namespace/name so external trust
+	// stores invalidate any prior UID's state immediately.
+	OnRevisionUIDChanged func(namespace, revision, newUID string)
 	// OnReuseSlotDrained is notified whenever a reuse slot is removed from its
 	// pool so rotation/overflow watchers can re-promote direct TLS once all
 	// pre-rotation or overflowed slots have drained.
@@ -1018,10 +1024,12 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 		}
 	}
 	var resetKeys []string
+	var uidNotifies [][3]string
 	for key, next := range revisions {
 		previous, hadPrev := router.revisions[key]
 		if (!hadPrev && next.UID != "") || (hadPrev && previous.UID != "" && next.UID != "" && previous.UID != next.UID) {
 			resetKeys = append(resetKeys, key)
+			uidNotifies = append(uidNotifies, [3]string{next.Namespace, next.Revision, next.UID})
 		}
 	}
 	type revisionResetter interface {
@@ -1069,6 +1077,11 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 		pool.mu.Unlock()
 	}
 	router.mu.Unlock()
+	if router.OnRevisionUIDChanged != nil {
+		for _, n := range uidNotifies {
+			router.OnRevisionUIDChanged(n[0], n[1], n[2])
+		}
+	}
 	for _, pool := range removed {
 		router.endPool(pool, true, time.Now())
 	}
@@ -1337,15 +1350,16 @@ func (router *Router) RetireUnmatchedReuseSlots(namespace, revision string, want
 }
 
 // LiveReuseServerPubCerts returns the public X.509 server certificate PEMs
-// held by live reuse slots in `namespace/revision`.
-func (router *Router) LiveReuseServerPubCerts(namespace, revision string) []string {
+// held by live reuse slots in `namespace/revision` matching `expectedUID`
+// (when non-empty).
+func (router *Router) LiveReuseServerPubCerts(namespace, revision, expectedUID string) []string {
 	if router == nil {
 		return nil
 	}
 	router.mu.RLock()
 	pool := router.pools[namespace+"/"+revision]
 	router.mu.RUnlock()
-	if pool == nil {
+	if pool == nil || (expectedUID != "" && pool.revisionUID != "" && pool.revisionUID != expectedUID) {
 		return nil
 	}
 	pool.mu.Lock()
@@ -1808,7 +1822,7 @@ func (router *Router) cloneReuseSlot(
 	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
 	if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
-		router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
+		router.OnHandoffPubCert(namespace, revision, pool.revisionUID, fiber.serverPubCertPEM, fiber.callerCert)
 	}
 	return fiber, true, nil
 }
@@ -1917,6 +1931,7 @@ func (router *Router) clone(
 	if execution.Mode == project.ExecutionFresh {
 		router.mu.RLock()
 		currentGeneration := router.generations[poolKey]
+		revUID := router.revisions[poolKey].UID
 		router.mu.RUnlock()
 		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
 			drop(grant.Client)
@@ -1935,13 +1950,14 @@ func (router *Router) clone(
 		}
 		router.mu.RLock()
 		currentGeneration = router.generations[poolKey]
+		curUID := router.revisions[poolKey].UID
 		router.mu.RUnlock()
-		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
+		if (revisionGeneration != 0 && currentGeneration != revisionGeneration) || (revUID != "" && curUID != revUID) {
 			router.endSlot(slotRelease{client: grant.Client, id: fiber.ID})
 			return clonedFiber{}, nil, nil, errRevisionChanged
 		}
 		if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
-			router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
+			router.OnHandoffPubCert(namespace, revision, revUID, fiber.serverPubCertPEM, fiber.callerCert)
 		}
 		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
@@ -1963,18 +1979,21 @@ func (router *Router) clone(
 	}
 	slotCap := int64(1)
 	slotTarget := 1.0
+	var revUID string
 	if rev, ok := router.revisions[poolKey]; ok {
 		slotCap = rev.SlotConcurrency(execution)
 		slotTarget = rev.SlotTarget(execution)
+		revUID = rev.UID
 	}
 	pool := router.pools[poolKey]
 	if pool == nil {
 		pool = &routerPool{
-			namespace:  namespace,
-			revision:   revision,
-			idle:       idle,
-			slotCap:    slotCap,
-			slotTarget: slotTarget,
+			namespace:   namespace,
+			revision:    revision,
+			revisionUID: revUID,
+			idle:        idle,
+			slotCap:     slotCap,
+			slotTarget:  slotTarget,
 		}
 		router.pools[poolKey] = pool
 	}

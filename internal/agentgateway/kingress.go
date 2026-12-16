@@ -539,11 +539,19 @@ func (c *Controller) Sync(ctx context.Context) error {
 	opts := c.Options
 	var stagedHandoffCfg HandoffTLSConfig
 	if c.HandoffTLS != nil {
-		activeRevs := make(map[string]bool, len(revisions))
-		for k := range revisions {
-			activeRevs[k] = true
+		activeUIDs := make(map[string]string, len(revisions)+len(stagedRevisions)+len(revSnap.uids))
+		for k, r := range stagedRevisions {
+			activeUIDs[k] = r.UID
 		}
-		c.HandoffTLS.RetainRevisions(activeRevs)
+		for k, r := range revisions {
+			activeUIDs[k] = r.UID
+		}
+		for k, uid := range revSnap.uids {
+			if _, ok := activeUIDs[k]; ok && uid != "" {
+				activeUIDs[k] = uid
+			}
+		}
+		c.HandoffTLS.RetainRevisionUIDs(activeUIDs)
 		hcfg, hErr := c.HandoffTLS.RefreshForSync()
 		if hErr != nil {
 			log.Printf("refresh handoff client TLS: %v", hErr)

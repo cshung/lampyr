@@ -336,12 +336,17 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		fiberTarget = routingKey + handoff.Suffix + ":" + portStr
 		if s.HandoffTLS != nil {
 			splitKey := split.Namespace + "/" + split.Revision
+			if !s.HandoffTLS.MatchesRevisionUID(splitKey, lease.RevisionUID) {
+				recordedStatus = http.StatusServiceUnavailable
+				outcome = fiberdintegration.LeaseDestroySlot
+				return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Revision rollout in progress\n", "1"))
+			}
 			pubCertConfirmed := s.HandoffTLS.GenerationCoversPubCert(matchedTLSGen, splitKey, serverPubCertPEM)
 			callerConfirmed := s.HandoffTLS.GenerationCoversCallerCert(matchedTLSGen, lease.CallerCert)
 			if !pubCertConfirmed || !callerConfirmed {
 				if matchedTLSGen != "" {
 					if !pubCertConfirmed && serverPubCertPEM != "" {
-						s.HandoffTLS.TriggerEnsureRevisionTrustedAsync(splitKey, serverPubCertPEM)
+						s.HandoffTLS.TriggerEnsureRevisionUIDTrustedAsync(splitKey, lease.RevisionUID, serverPubCertPEM)
 					}
 					if !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
 						s.HandoffTLS.TriggerSyncClientCertAsync()
@@ -365,7 +370,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 						recordedStatus = http.StatusServiceUnavailable
 						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS public certificate unavailable\n", "1"))
 					}
-					if tlsErr := s.HandoffTLS.EnsureRevisionTrusted(reqCtx, splitKey, serverPubCertPEM); tlsErr != nil {
+					if tlsErr := s.HandoffTLS.EnsureRevisionUIDTrusted(reqCtx, splitKey, lease.RevisionUID, serverPubCertPEM); tlsErr != nil {
 						if reqCtx.Err() != nil {
 							recordedStatus = 499
 							outcome = cancelOutcome(lease)

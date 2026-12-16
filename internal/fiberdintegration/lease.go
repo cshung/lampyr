@@ -47,6 +47,7 @@ func (rev ReverifiedLease) IsHandoff() bool {
 type Lease struct {
 	EndpointHostPort string
 	FiberID          string
+	RevisionUID      string
 	CloneKind        string
 	CloneMS          int64
 	RoutingKey       string
@@ -902,6 +903,7 @@ func (router *Router) beginAcquisition(
 	lease := &Lease{
 		EndpointHostPort: target.Host,
 		FiberID:          fiber.ID,
+		RevisionUID:      revision.UID,
 		CloneKind:        fiber.Kind.String(),
 		CloneMS:          acquired.Milliseconds(),
 		RoutingKey:       fiber.RoutingKey,

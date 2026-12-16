@@ -29,8 +29,19 @@ const (
 	maxPerRevisionHandoffRoots = 8
 	maxParsedCertCache         = 2048
 	maxRecentClientLeaves      = 8
+	maxRetiredRevisionUIDs     = 512
 	confirmedCertExpiryMargin  = 10 * time.Minute
 )
+
+type retiredUIDState uint8
+
+const (
+	retiredNone retiredUIDState = iota
+	retiredDropped
+	retiredSuperseded
+)
+
+var errSupersededRevisionUID = errors.New("handoff Revision UID has been superseded")
 
 type parsedPubCertEntry struct {
 	canonical string
@@ -128,6 +139,9 @@ type HandoffTLSStore struct {
 	order                  []string                   // LRU hash order (oldest -> most recent)
 	pems                   map[string]string          // cert hash -> canonical public cert PEM
 	confirmedHashes        map[string]bool            // cert hash -> confirmed (for revKey=="" callers)
+	revisionUIDs           map[string]string          // "ns/rev" -> active Revision UID
+	retiredUIDs            map[string]retiredUIDState // "ns/rev|<uid>" -> dropped or superseded
+	retiredUIDOrder        []string                   // bounded FIFO order of retiredUIDs keys
 	revisionEntries        map[string][]parsedPubCertEntry
 	revisionRoots          map[string]string          // "ns/rev" -> .../grant-<tag>.pem
 	confirmedRevisionRoots map[string]string          // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
@@ -159,6 +173,8 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		bgCancel:               bgCancel,
 		pems:                   make(map[string]string),
 		confirmedHashes:        make(map[string]bool),
+		revisionUIDs:           make(map[string]string),
+		retiredUIDs:            make(map[string]retiredUIDState),
 		revisionEntries:        make(map[string][]parsedPubCertEntry),
 		revisionRoots:          make(map[string]string),
 		confirmedRevisionRoots: make(map[string]string),
@@ -248,17 +264,149 @@ func (s *HandoffTLSStore) AttachRouter(router *fiberdintegration.Router) {
 	}
 	s.LiveRevisionPubCerts = func(revKey string) []string {
 		if ns, rev, ok := strings.Cut(revKey, "/"); ok {
-			return router.LiveReuseServerPubCerts(ns, rev)
+			return router.LiveReuseServerPubCerts(ns, rev, s.RevisionUID(revKey))
 		}
 		return nil
 	}
 	s.mu.Unlock()
-	router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate) {
-		s.ObserveClonedHandoffFiber(namespace+"/"+revision, serverPubCertPEM, callerCert)
+	router.OnHandoffPubCert = func(namespace, revision, revisionUID, serverPubCertPEM string, callerCert *tls.Certificate) {
+		s.ObserveClonedHandoffFiberWithUID(namespace+"/"+revision, revisionUID, serverPubCertPEM, callerCert)
+	}
+	router.OnRevisionUIDChanged = func(namespace, revision, newUID string) {
+		s.BindRevisionUID(namespace+"/"+revision, newUID)
 	}
 	router.OnReuseSlotDrained = func(namespace, revision string) {
 		s.NotifyRevisionSlotDrained(namespace + "/" + revision)
 	}
+}
+
+// RevisionUID returns the active Revision UID currently bound to `revKey`.
+func (s *HandoffTLSStore) RevisionUID(revKey string) string {
+	if s == nil || revKey == "" {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revisionUIDs[revKey]
+}
+
+// MatchesRevisionUID reports whether `revUID` (when non-empty) is valid and not
+// superseded for `revKey`.
+func (s *HandoffTLSStore) MatchesRevisionUID(revKey, revUID string) bool {
+	if s == nil || revKey == "" || revUID == "" {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.retiredUIDs[revKey+"|"+revUID] != retiredNone {
+		return false
+	}
+	known := s.revisionUIDs[revKey]
+	return known == "" || known == revUID
+}
+
+func (s *HandoffTLSStore) recordRetiredUIDLocked(revKey, oldUID string, state retiredUIDState) {
+	if revKey == "" || oldUID == "" || state == retiredNone {
+		return
+	}
+	k := revKey + "|" + oldUID
+	if cur := s.retiredUIDs[k]; cur != retiredNone {
+		if state > cur {
+			s.retiredUIDs[k] = state
+		}
+		return
+	}
+	for len(s.retiredUIDOrder) >= maxRetiredRevisionUIDs {
+		evict := s.retiredUIDOrder[0]
+		s.retiredUIDOrder = s.retiredUIDOrder[1:]
+		delete(s.retiredUIDs, evict)
+	}
+	s.retiredUIDs[k] = state
+	s.retiredUIDOrder = append(s.retiredUIDOrder, k)
+}
+
+func (s *HandoffTLSStore) unretireDroppedUIDLocked(revKey, uid string) bool {
+	if revKey == "" || uid == "" {
+		return true
+	}
+	k := revKey + "|" + uid
+	switch s.retiredUIDs[k] {
+	case retiredSuperseded:
+		return false
+	case retiredDropped:
+		delete(s.retiredUIDs, k)
+		if idx := slices.Index(s.retiredUIDOrder, k); idx >= 0 {
+			s.retiredUIDOrder = slices.Delete(s.retiredUIDOrder, idx, idx+1)
+		}
+	}
+	return true
+}
+
+func (s *HandoffTLSStore) invalidateRevisionStateLocked(revKey string) {
+	_, had := s.revisionRoots[revKey]
+	delete(s.revisionRoots, revKey)
+	delete(s.revisionEntries, revKey)
+	delete(s.deferredRotations, revKey)
+	delete(s.deferredPendingCert, revKey)
+	delete(s.overflowRevisions, revKey)
+	delete(s.overflowPendingCert, revKey)
+	if had || s.confirmedRevisionRoots[revKey] != "" {
+		s.pendingDemotes[revKey] = true
+	} else {
+		delete(s.pendingDemotes, revKey)
+	}
+}
+
+func (s *HandoffTLSStore) matchesOrBindsUIDLocked(revKey, revUID string) bool {
+	if revKey == "" || revUID == "" {
+		return true
+	}
+	if s.retiredUIDs[revKey+"|"+revUID] != retiredNone {
+		return false
+	}
+	known := s.revisionUIDs[revKey]
+	if known != "" && known != revUID {
+		return false
+	}
+	if known == "" {
+		s.revisionUIDs[revKey] = revUID
+	}
+	return true
+}
+
+// BindRevisionUID records `uid` as the active UID for `revKey`, invalidating
+// any prior UID's root bundle and scheduling an async demotion reload if an
+// earlier UID's root is still active in agentgateway.
+func (s *HandoffTLSStore) BindRevisionUID(revKey, uid string) {
+	if s == nil || revKey == "" || uid == "" {
+		return
+	}
+	flightKey := "demote|" + revKey
+	s.mu.Lock()
+	if !s.unretireDroppedUIDLocked(revKey, uid) {
+		s.mu.Unlock()
+		return
+	}
+	prev := s.revisionUIDs[revKey]
+	var invalidated bool
+	if prev != "" && prev != uid {
+		s.recordRetiredUIDLocked(revKey, prev, retiredSuperseded)
+		s.invalidateRevisionStateLocked(revKey)
+		invalidated = true
+	}
+	s.revisionUIDs[revKey] = uid
+	needReload := invalidated && (s.confirmedRevisionRoots[revKey] != "" || s.pendingDemotes[revKey])
+	onReload := s.OnReload
+	canRun := needReload && !s.closed && s.bgCtx.Err() == nil && onReload != nil && !s.inflight[flightKey]
+	if canRun {
+		s.inflight[flightKey] = true
+		s.bgWG.Add(1)
+	}
+	s.mu.Unlock()
+	if !canRun {
+		return
+	}
+	go s.runDemoteWorker(revKey, flightKey, onReload)
 }
 
 // RetainRevisions drops `RevisionRoots` bindings for Revisions that are no
@@ -268,31 +416,68 @@ func (s *HandoffTLSStore) RetainRevisions(active map[string]bool) {
 	if s == nil {
 		return
 	}
+	uids := make(map[string]string, len(active))
+	for k, ok := range active {
+		if ok {
+			uids[k] = ""
+		}
+	}
+	s.RetainRevisionUIDs(uids)
+}
+
+// RetainRevisionUIDs reconciles active `revKey -> revisionUID` bindings,
+// dropping removed Revisions and invalidating per-Revision TLS state whenever
+// a Revision is recreated under the same `namespace/name` with a new UID.
+func (s *HandoffTLSStore) RetainRevisionUIDs(active map[string]string) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for revKey := range s.revisionRoots {
-		if !active[revKey] {
-			delete(s.revisionRoots, revKey)
-			delete(s.revisionEntries, revKey)
+	dropIfInactive := func(revKey string) {
+		if _, ok := active[revKey]; ok {
+			return
 		}
+		if prev := s.revisionUIDs[revKey]; prev != "" {
+			s.recordRetiredUIDLocked(revKey, prev, retiredDropped)
+		}
+		delete(s.revisionUIDs, revKey)
+		delete(s.revisionRoots, revKey)
+		delete(s.revisionEntries, revKey)
+		delete(s.deferredRotations, revKey)
+		delete(s.deferredPendingCert, revKey)
+		delete(s.pendingDemotes, revKey)
+		delete(s.overflowRevisions, revKey)
+		delete(s.overflowPendingCert, revKey)
+	}
+	for revKey := range s.revisionUIDs {
+		dropIfInactive(revKey)
+	}
+	for revKey := range s.revisionRoots {
+		dropIfInactive(revKey)
 	}
 	for revKey := range s.deferredRotations {
-		if !active[revKey] {
-			delete(s.deferredRotations, revKey)
-			delete(s.deferredPendingCert, revKey)
-			delete(s.pendingDemotes, revKey)
-		}
+		dropIfInactive(revKey)
 	}
 	for revKey := range s.pendingDemotes {
-		if !active[revKey] {
-			delete(s.pendingDemotes, revKey)
-		}
+		dropIfInactive(revKey)
 	}
 	for revKey := range s.overflowRevisions {
-		if !active[revKey] {
-			delete(s.overflowRevisions, revKey)
-			delete(s.overflowPendingCert, revKey)
+		dropIfInactive(revKey)
+	}
+	for revKey, uid := range active {
+		if uid == "" {
+			continue
 		}
+		if !s.unretireDroppedUIDLocked(revKey, uid) {
+			continue
+		}
+		prev := s.revisionUIDs[revKey]
+		if prev != "" && prev != uid {
+			s.recordRetiredUIDLocked(revKey, prev, retiredSuperseded)
+			s.invalidateRevisionStateLocked(revKey)
+		}
+		s.revisionUIDs[revKey] = uid
 	}
 }
 
@@ -331,47 +516,58 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 	if !canRun {
 		return
 	}
-	go func() {
-		defer s.bgWG.Done()
-		s.reloadMu.Lock()
-		defer s.reloadMu.Unlock()
+	go s.runDemoteWorker(revKey, flightKey, onReload)
+}
 
-		s.mu.Lock()
-		stillNeedsDemote := s.revisionRoots[revKey] == "" &&
-			(s.confirmedRevisionRoots[revKey] != "" || s.pendingDemotes[revKey])
-		if !stillNeedsDemote {
-			delete(s.inflight, flightKey)
-			s.mu.Unlock()
-			return
-		}
-		seqBefore := s.confirmedSeq
-		cfg := s.configLocked()
+func (s *HandoffTLSStore) runDemoteWorker(revKey, flightKey string, onReload func(context.Context) error) {
+	defer s.bgWG.Done()
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+
+	s.mu.Lock()
+	stillNeedsDemote := s.revisionRoots[revKey] == "" &&
+		(s.confirmedRevisionRoots[revKey] != "" || s.pendingDemotes[revKey])
+	if !stillNeedsDemote {
+		delete(s.inflight, flightKey)
 		s.mu.Unlock()
+		return
+	}
+	seqBefore := s.confirmedSeq
+	cfg := s.configLocked()
+	s.mu.Unlock()
 
-		defer func() {
-			s.mu.Lock()
-			delete(s.inflight, flightKey)
-			s.mu.Unlock()
-		}()
-
-		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
-		defer cancel()
-		if err := onReload(ctx); err == nil {
-			s.confirmIfUnchanged(seqBefore, cfg)
-		}
+	defer func() {
+		s.mu.Lock()
+		delete(s.inflight, flightKey)
+		s.mu.Unlock()
 	}()
+
+	ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
+	defer cancel()
+	if err := onReload(ctx); err == nil {
+		s.confirmIfUnchanged(seqBefore, cfg)
+	}
 }
 
 // ObserveClonedHandoffFiber records a newly cloned or attached handoff Fiber's
-// public certificate, blocking re-promotion until every pre-rotation reuse slot
-// in `revKey` has drained and re-promoting once all live slots match the
-// confirmed client leaf.
+// public certificate without an explicit Revision UID constraint.
 func (s *HandoffTLSStore) ObserveClonedHandoffFiber(revKey, serverPubCertPEM string, callerCert *tls.Certificate) {
+	s.ObserveClonedHandoffFiberWithUID(revKey, "", serverPubCertPEM, callerCert)
+}
+
+// ObserveClonedHandoffFiberWithUID records a newly cloned or attached handoff
+// Fiber's public certificate, rejecting superseded Revision UIDs and blocking
+// re-promotion until every pre-rotation reuse slot in `revKey` has drained.
+func (s *HandoffTLSStore) ObserveClonedHandoffFiberWithUID(revKey, revUID, serverPubCertPEM string, callerCert *tls.Certificate) {
 	if s == nil || serverPubCertPEM == "" {
 		return
 	}
 	for {
 		s.mu.Lock()
+		if !s.matchesOrBindsUIDLocked(revKey, revUID) {
+			s.mu.Unlock()
+			return
+		}
 		_, isDeferred := s.deferredRotations[revKey]
 		confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
 		hasFn := s.HasUnrotatedSlots
@@ -401,6 +597,10 @@ func (s *HandoffTLSStore) ObserveClonedHandoffFiber(revKey, serverPubCertPEM str
 		}
 
 		s.mu.Lock()
+		if !s.matchesOrBindsUIDLocked(revKey, revUID) {
+			s.mu.Unlock()
+			return
+		}
 		if !bytes.Equal(s.confirmedLeafDER, confirmedLeaf) {
 			s.mu.Unlock()
 			continue
@@ -410,7 +610,7 @@ func (s *HandoffTLSStore) ObserveClonedHandoffFiber(revKey, serverPubCertPEM str
 		s.mu.Unlock()
 		break
 	}
-	s.TriggerEnsureRevisionTrustedAsync(revKey, serverPubCertPEM)
+	s.TriggerEnsureRevisionUIDTrustedAsync(revKey, revUID, serverPubCertPEM)
 }
 
 // NotifyRevisionSlotDrained re-evaluates deferred rotation or root-bundle
@@ -422,6 +622,7 @@ func (s *HandoffTLSStore) NotifyRevisionSlotDrained(revKey string) {
 	}
 	for {
 		s.mu.RLock()
+		snapUID := s.revisionUIDs[revKey]
 		_, isDeferred := s.deferredRotations[revKey]
 		pendingCert := s.deferredPendingCert[revKey]
 		isOverflow := s.overflowRevisions[revKey]
@@ -444,14 +645,25 @@ func (s *HandoffTLSStore) NotifyRevisionSlotDrained(revKey string) {
 				}
 				if restoreCert != "" {
 					s.mu.Lock()
+					if s.revisionUIDs[revKey] != snapUID {
+						s.mu.Unlock()
+						if snapUID == "" {
+							continue
+						}
+						return
+					}
 					if !bytes.Equal(s.confirmedLeafDER, confirmedLeaf) {
 						s.mu.Unlock()
 						continue
 					}
+					if _, stillDef := s.deferredRotations[revKey]; !stillDef || (pendingCert != "" && s.deferredPendingCert[revKey] != pendingCert) {
+						s.mu.Unlock()
+						return
+					}
 					delete(s.deferredRotations, revKey)
 					delete(s.deferredPendingCert, revKey)
 					s.mu.Unlock()
-					s.TriggerEnsureRevisionTrustedAsync(revKey, restoreCert)
+					s.TriggerEnsureRevisionUIDTrustedAsync(revKey, snapUID, restoreCert)
 					return
 				}
 			}
@@ -470,10 +682,21 @@ func (s *HandoffTLSStore) NotifyRevisionSlotDrained(revKey string) {
 				}
 				if distinct <= maxPerRevisionHandoffRoots {
 					s.mu.Lock()
+					if s.revisionUIDs[revKey] != snapUID {
+						s.mu.Unlock()
+						if snapUID == "" {
+							continue
+						}
+						return
+					}
+					if !s.overflowRevisions[revKey] || s.overflowPendingCert[revKey] != overflowCert {
+						s.mu.Unlock()
+						return
+					}
 					delete(s.overflowRevisions, revKey)
 					delete(s.overflowPendingCert, revKey)
 					s.mu.Unlock()
-					s.TriggerEnsureRevisionTrustedAsync(revKey, restoreCert)
+					s.TriggerEnsureRevisionUIDTrustedAsync(revKey, snapUID, restoreCert)
 				}
 			}
 		}
@@ -792,10 +1015,15 @@ func (s *HandoffTLSStore) IsRevisionTrustedConfirmed(revKey, serverPubCertPEM st
 }
 
 // TriggerEnsureRevisionTrustedAsync starts a singleflight background
-// EnsureRevisionTrusted reload for `(revKey, serverPubCertPEM)` so cold
-// requests served over the 127.0.0.1 local proxy promote the Revision onto
-// zero-loopback direct backendTLS once agentgateway confirms the new root file.
+// EnsureRevisionTrusted reload for `(revKey, serverPubCertPEM)`.
 func (s *HandoffTLSStore) TriggerEnsureRevisionTrustedAsync(revKey, serverPubCertPEM string) {
+	s.TriggerEnsureRevisionUIDTrustedAsync(revKey, "", serverPubCertPEM)
+}
+
+// TriggerEnsureRevisionUIDTrustedAsync starts a singleflight background
+// EnsureRevisionUIDTrusted reload for `(revKey, revUID, serverPubCertPEM)`,
+// rejecting observations from superseded Revision UIDs.
+func (s *HandoffTLSStore) TriggerEnsureRevisionUIDTrustedAsync(revKey, revUID, serverPubCertPEM string) {
 	if s == nil || serverPubCertPEM == "" {
 		return
 	}
@@ -803,9 +1031,10 @@ func (s *HandoffTLSStore) TriggerEnsureRevisionTrustedAsync(revKey, serverPubCer
 	if err != nil {
 		return
 	}
-	flightKey := revKey + "|" + entry.hash
+	flightKey := revKey + "|" + revUID + "|" + entry.hash
 	s.mu.Lock()
-	if s.isRevisionEntryConfirmedLocked(revKey, entry) ||
+	if !s.matchesOrBindsUIDLocked(revKey, revUID) ||
+		s.isRevisionEntryConfirmedLocked(revKey, entry) ||
 		s.closed || s.inflight[flightKey] || s.bgCtx.Err() != nil {
 		s.mu.Unlock()
 		return
@@ -823,7 +1052,7 @@ func (s *HandoffTLSStore) TriggerEnsureRevisionTrustedAsync(revKey, serverPubCer
 		}()
 		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
 		defer cancel()
-		_ = s.EnsureRevisionTrusted(ctx, revKey, serverPubCertPEM)
+		_ = s.EnsureRevisionUIDTrusted(ctx, revKey, revUID, serverPubCertPEM)
 	}()
 }
 
@@ -927,9 +1156,15 @@ func (s *HandoffTLSStore) isDeferredBlocked(revKey string) bool {
 }
 
 // EnsureRevisionTrusted materializes an isolated per-Revision grant root
-// bundle (`grant-<tag>.pem`, `0600`, holding only `revKey`'s verified `fiberd`
-// public X.509 server certificates) and waits for `OnReload` confirmation.
+// bundle without an explicit Revision UID constraint.
 func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, serverPubCertPEM string) error {
+	return s.EnsureRevisionUIDTrusted(ctx, revKey, "", serverPubCertPEM)
+}
+
+// EnsureRevisionUIDTrusted materializes an isolated UID-bound per-Revision
+// grant root bundle (`grant-<tag>.pem`, `0600`) and waits for `OnReload`
+// confirmation, rejecting requests from superseded Revision UIDs.
+func (s *HandoffTLSStore) EnsureRevisionUIDTrusted(ctx context.Context, revKey, revUID, serverPubCertPEM string) error {
 	if s == nil {
 		return nil
 	}
@@ -943,6 +1178,10 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 	liveEntries, liveHashes := s.collectLiveCertState(revKey)
 
 	s.mu.Lock()
+	if !s.matchesOrBindsUIDLocked(revKey, revUID) {
+		s.mu.Unlock()
+		return errSupersededRevisionUID
+	}
 	if revKey != "" {
 		if _, deferred := s.deferredRotations[revKey]; deferred {
 			s.mu.Unlock()
@@ -980,6 +1219,11 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 	liveEntries, liveHashes = s.collectLiveCertState(revKey)
 
 	s.mu.Lock()
+	if !s.matchesOrBindsUIDLocked(revKey, revUID) {
+		s.mu.Unlock()
+		return errSupersededRevisionUID
+	}
+	boundUID := s.revisionUIDs[revKey]
 	if revKey != "" {
 		if _, deferred := s.deferredRotations[revKey]; deferred {
 			s.mu.Unlock()
@@ -1076,6 +1320,11 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 	}
 
 	s.mu.Lock()
+	uidStillCurrent := revKey == "" || (s.matchesOrBindsUIDLocked(revKey, revUID) && (boundUID == "" || s.revisionUIDs[revKey] == boundUID))
+	if !uidStillCurrent {
+		s.mu.Unlock()
+		return errSupersededRevisionUID
+	}
 	if _, stillPresent := s.pems[entry.hash]; stillPresent {
 		s.confirmedHashes[entry.hash] = true
 	}

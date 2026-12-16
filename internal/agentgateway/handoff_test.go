@@ -44,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
@@ -2310,6 +2311,211 @@ func TestRetiringMaxOneSlotWakesQueuedWaiterWhenSeatFreesAndEvictsOnFinalDrain(t
 		t.Fatalf("slot was not evicted on final seat drain: still got %q", freshLease.RoutingKey)
 	}
 }
+
+func TestControllerSyncInvalidatesHandoffTLSOnRevisionUIDChange(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tlsStore.Close() })
+
+	srvV1, pinV1 := newTestGrantServerIdentity(t, 151, "grant-uid-v1")
+	srvV2, pinV2 := newTestGrantServerIdentity(t, 152, "grant-uid-v2")
+
+	fc := &handoffFakeFiberClient{
+		endpoint:         "10.244.11.1:8485",
+		serverPubCertPEM: string(srvV1.CertPEM),
+		serverPin:        pinV1,
+		callerCert:       &pair1,
+	}
+	router, err := fiberdintegration.NewRouter(&handoffFakeResolver{client: fc}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	tlsStore.AttachRouter(router)
+
+	makeRev := func(uid string) *servingv1.Revision {
+		r := &servingv1.Revision{
+			TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "app-uid-recreate",
+				UID:       types.UID(uid),
+				Annotations: map[string]string{
+					"lampyr.dev/fiberd-template":       "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+					"lampyr.dev/execution-mode":        "reuse",
+					"serving.knative.dev/routingState": "active",
+				},
+				Labels: map[string]string{
+					"serving.knative.dev/routingState": "active",
+				},
+			},
+		}
+		r.Status.InitializeConditions()
+		r.Status.MarkResourcesAvailableTrue()
+		r.Status.MarkContainerHealthyTrue()
+		r.Status.MarkActiveTrue()
+		return r
+	}
+
+	scheme := runtime.NewScheme()
+	_ = servingv1.AddToScheme(scheme)
+	_ = netv1alpha1.AddToScheme(scheme)
+
+	grant := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "fiberd.io/v1alpha1",
+			"kind":       "CapacityGrant",
+			"metadata":   map[string]any{"namespace": "default", "name": "app-uid-recreate"},
+			"spec":       map[string]any{"endpointMode": "handoff"},
+		},
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		kingressGVR:      "IngressList",
+		revisionGVR:      "RevisionList",
+		secretGVR:        "SecretList",
+		serviceGVR:       "ServiceList",
+		configMapGVR:     "ConfigMapList",
+		capacityGrantGVR: "CapacityGrantList",
+	}, makeRev("uid-v1"), grant)
+
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeLis.Close()
+	go func() {
+		_ = (&http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})}).Serve(probeLis)
+	}()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	ctrl := &Controller{
+		API:                dyn,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      true,
+		ConfigPath:         cfgPath,
+		CertsDir:           filepath.Join(certDir, "certs"),
+		HandoffTLS:         tlsStore,
+		HandoffDNSEnabled:  true,
+		GenerationProbeURL: "http://" + probeLis.Addr().String(),
+	}
+	tlsStore.OnReload = ctrl.ReloadHandoffTLS
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Clone under uid-v1 -> promotes srvV1.CertPEM onto default/app-uid-recreate.
+	l1, f1 := router.BeginAcquisition(context.Background(), "default", "app-uid-recreate", http.MethodGet, "/v1")
+	if f1 != nil {
+		t.Fatalf("uid-v1 BeginAcquisition: %+v", f1)
+	}
+	l1.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	waitV1 := time.Now().Add(time.Second)
+	for !tlsStore.IsRevisionTrustedConfirmed("default/app-uid-recreate", string(srvV1.CertPEM)) {
+		if time.Now().After(waitV1) {
+			t.Fatal("timed out waiting for uid-v1 certificate confirmation")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 2. Recreate default/app-uid-recreate in place with new UID "uid-v2" without
+	// an intermediate Sync observing deletion!
+	if err := dyn.Tracker().Delete(revisionGVR, "default", "app-uid-recreate"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dyn.Tracker().Add(makeRev("uid-v2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if gotRoot := tlsStore.Config().RevisionRoots["default/app-uid-recreate"]; gotRoot != "" {
+		t.Fatalf("Sync after Revision UID change kept previous UID's RevisionRoot %q", gotRoot)
+	}
+
+	// Late certificate observations or trust ensures from superseded uid-v1 MUST be rejected!
+	tlsStore.ObserveClonedHandoffFiberWithUID("default/app-uid-recreate", "uid-v1", string(srvV1.CertPEM), &pair1)
+	if err := tlsStore.EnsureRevisionUIDTrusted(context.Background(), "default/app-uid-recreate", "uid-v1", string(srvV1.CertPEM)); err == nil {
+		t.Fatal("expected EnsureRevisionUIDTrusted to reject superseded uid-v1")
+	}
+	if gotRoot := tlsStore.Config().RevisionRoots["default/app-uid-recreate"]; gotRoot != "" {
+		t.Fatalf("superseded uid-v1 observation restored stale RevisionRoot %q", gotRoot)
+	}
+
+	// 3. Clone under uid-v2 with srvV2: srvV2 must be trusted and srvV1 must NOT remain trusted!
+	fc.mu.Lock()
+	fc.serverPubCertPEM = string(srvV2.CertPEM)
+	fc.serverPin = pinV2
+	fc.mu.Unlock()
+
+	l2, f2 := router.BeginAcquisition(context.Background(), "default", "app-uid-recreate", http.MethodGet, "/v2")
+	if f2 != nil {
+		t.Fatalf("uid-v2 BeginAcquisition: %+v", f2)
+	}
+	l2.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	waitV2 := time.Now().Add(time.Second)
+	for !tlsStore.IsRevisionTrustedConfirmed("default/app-uid-recreate", string(srvV2.CertPEM)) {
+		if time.Now().After(waitV2) {
+			t.Fatal("timed out waiting for uid-v2 certificate confirmation")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, genV2 := tlsStore.Config().RouteRootAndID([]WeightedSplit{{Namespace: "default", Revision: "app-uid-recreate", Handoff: true}})
+	if tlsStore.GenerationCoversPubCert(genV2, "default/app-uid-recreate", string(srvV1.CertPEM)) {
+		t.Fatal("recreated Revision uid-v2 still trusts deleted uid-v1's server certificate")
+	}
+
+	// 4. Verify NotifyRevisionSlotDrained racing with a UID switch to uid-v3
+	// cannot write uid-v2's pending cert into uid-v3, AND temporarily dropping
+	// uid-v3 from activeUIDs and returning with the SAME uid-v3 works cleanly.
+	tlsStore.mu.Lock()
+	tlsStore.deferredRotations["default/app-uid-recreate"] = append([]byte(nil), pair1.Certificate[0]...)
+	tlsStore.deferredPendingCert["default/app-uid-recreate"] = string(srvV2.CertPEM)
+	origHas := tlsStore.HasUnrotatedSlots
+	var switchedOnce sync.Once
+	tlsStore.HasUnrotatedSlots = func(rk string, leaf []byte) bool {
+		switchedOnce.Do(func() {
+			tlsStore.BindRevisionUID("default/app-uid-recreate", "uid-v3")
+		})
+		return false
+	}
+	tlsStore.mu.Unlock()
+
+	tlsStore.NotifyRevisionSlotDrained("default/app-uid-recreate")
+	time.Sleep(40 * time.Millisecond)
+	tlsStore.mu.Lock()
+	tlsStore.HasUnrotatedSlots = origHas
+	tlsStore.mu.Unlock()
+	if got := tlsStore.Config().RevisionRoots["default/app-uid-recreate"]; got != "" {
+		t.Fatalf("NotifyRevisionSlotDrained leaked uid-v2 certificate into uid-v3: %q", got)
+	}
+
+	// Temporarily drop default/app-uid-recreate and re-retain the SAME uid-v3.
+	tlsStore.RetainRevisionUIDs(map[string]string{})
+	tlsStore.RetainRevisionUIDs(map[string]string{"default/app-uid-recreate": "uid-v3"})
+	if !tlsStore.MatchesRevisionUID("default/app-uid-recreate", "uid-v3") {
+		t.Fatal("same Revision UID returning after temporary validation drop stayed retired")
+	}
+}
+
 
 
 
