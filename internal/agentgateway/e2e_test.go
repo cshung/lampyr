@@ -1247,9 +1247,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tlsStore.Close() })
-	router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate) {
-		tlsStore.ObserveClonedHandoffFiber(namespace+"/"+revision, serverPubCertPEM, callerCert)
-	}
+	tlsStore.AttachRouter(router)
 
 	extProcLis, err := net.Listen("tcp", hostIP+":0")
 	if err != nil {

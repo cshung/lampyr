@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 )
 
 const (
@@ -96,12 +98,15 @@ func (c HandoffTLSConfig) RouteRootAndID(splits []WeightedSplit) (rootFile, tlsG
 // 127.0.0.1 local proxy until their first Clone reveals `ServerPubCertPEM` and
 // OnReload confirms the new route generation in agentgateway.
 type HandoffTLSStore struct {
-	dir      string
-	srcCert  string
-	srcKey   string
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
-	OnReload func(context.Context) error
+	dir                  string
+	srcCert              string
+	srcKey               string
+	bgCtx                context.Context
+	bgCancel             context.CancelFunc
+	OnReload             func(context.Context) error
+	HasUnrotatedSlots    func(revKey string, wantLeafDER []byte) bool
+	RetireUnrotatedSlots func(revKey string, wantLeafDER []byte)
+	LiveRevisionPubCerts func(revKey string) []string
 
 	mu                     sync.RWMutex
 	reloadMu               sync.Mutex
@@ -126,6 +131,9 @@ type HandoffTLSStore struct {
 	revisionRoots          map[string]string          // "ns/rev" -> .../grant-<tag>.pem
 	confirmedRevisionRoots map[string]string          // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
 	deferredRotations      map[string][]byte          // "ns/rev" -> confirmedLeafDER awaiting replacement Clone
+	deferredPendingCert    map[string]string          // "ns/rev" -> latest confirmed-leaf serverPubCertPEM observed during drain
+	overflowRevisions      map[string]bool            // "ns/rev" -> demoted to local proxy while >maxPerRevisionHandoffRoots live Homes exist
+	overflowPendingCert    map[string]string          // "ns/rev" -> latest serverPubCertPEM to restore once live Homes drop below cap
 	rootBundles            map[string]map[string]bool // grant-<tag>.pem -> included public cert hashes
 	certLeaves             map[string][]byte          // cert file basename -> client leaf DER (recent ring)
 	recentCertOrder        []string                   // bounded FIFO order of certLeaves keys
@@ -153,6 +161,9 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		revisionRoots:          make(map[string]string),
 		confirmedRevisionRoots: make(map[string]string),
 		deferredRotations:      make(map[string][]byte),
+		deferredPendingCert:    make(map[string]string),
+		overflowRevisions:      make(map[string]bool),
+		overflowPendingCert:    make(map[string]string),
 		rootBundles:            make(map[string]map[string]bool),
 		certLeaves:             make(map[string][]byte),
 		inflight:               make(map[string]bool),
@@ -215,6 +226,38 @@ func (s *HandoffTLSStore) ConfirmedClientCertificate() (tls.Certificate, error) 
 	return s.confirmedPair, nil
 }
 
+// AttachRouter wires `router` and `s` together so handoff Clone observations,
+// slot-drain notifications, pre-rotation slot checks, and live public-cert
+// retention stay synchronized across direct backendTLS and local-proxy fallback.
+func (s *HandoffTLSStore) AttachRouter(router *fiberdintegration.Router) {
+	if s == nil || router == nil {
+		return
+	}
+	s.mu.Lock()
+	s.HasUnrotatedSlots = func(revKey string, wantLeafDER []byte) bool {
+		ns, rev, ok := strings.Cut(revKey, "/")
+		return ok && router.HasUnrotatedReuseSlot(ns, rev, wantLeafDER)
+	}
+	s.RetireUnrotatedSlots = func(revKey string, wantLeafDER []byte) {
+		if ns, rev, ok := strings.Cut(revKey, "/"); ok {
+			router.RetireUnmatchedReuseSlots(ns, rev, wantLeafDER)
+		}
+	}
+	s.LiveRevisionPubCerts = func(revKey string) []string {
+		if ns, rev, ok := strings.Cut(revKey, "/"); ok {
+			return router.LiveReuseServerPubCerts(ns, rev)
+		}
+		return nil
+	}
+	s.mu.Unlock()
+	router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate) {
+		s.ObserveClonedHandoffFiber(namespace+"/"+revision, serverPubCertPEM, callerCert)
+	}
+	router.OnReuseSlotDrained = func(namespace, revision string) {
+		s.NotifyRevisionSlotDrained(namespace + "/" + revision)
+	}
+}
+
 // RetainRevisions drops `RevisionRoots` bindings for Revisions that are no
 // longer active or retained so their per-Revision grant root files can be
 // pruned once the next generation confirms.
@@ -233,14 +276,21 @@ func (s *HandoffTLSStore) RetainRevisions(active map[string]bool) {
 	for revKey := range s.deferredRotations {
 		if !active[revKey] {
 			delete(s.deferredRotations, revKey)
+			delete(s.deferredPendingCert, revKey)
+		}
+	}
+	for revKey := range s.overflowRevisions {
+		if !active[revKey] {
+			delete(s.overflowRevisions, revKey)
+			delete(s.overflowPendingCert, revKey)
 		}
 	}
 }
 
 // DeferRevisionDirectTLS temporarily removes `revKey`'s direct backendTLS root
-// binding, marks `revKey` deferred until a Fiber cloned under the confirmed
-// leaf arrives, and schedules an async reload so RenderConfig routes `revKey`
-// over the 127.0.0.1 local proxy while shared pre-rotation reuse slots drain.
+// binding, marks remaining pre-rotation reuse slots for retirement on drain,
+// and schedules an async reload so RenderConfig routes `revKey` over the
+// 127.0.0.1 local proxy while shared pre-rotation reuse slots drain.
 func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 	if s == nil || revKey == "" {
 		return
@@ -251,13 +301,21 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 		delete(s.revisionRoots, revKey)
 		delete(s.revisionEntries, revKey)
 	}
-	s.deferredRotations[revKey] = append([]byte(nil), s.confirmedLeafDER...)
+	needReload := had || s.confirmedRevisionRoots[revKey] != ""
+	confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
+	s.deferredRotations[revKey] = confirmedLeaf
+	retireFn := s.RetireUnrotatedSlots
 	onReload := s.OnReload
-	canRun := had && !s.closed && s.bgCtx.Err() == nil && onReload != nil
+	canRun := needReload && !s.closed && s.bgCtx.Err() == nil && onReload != nil
 	if canRun {
 		s.bgWG.Add(1)
 	}
 	s.mu.Unlock()
+
+	if retireFn != nil && len(confirmedLeaf) > 0 {
+		retireFn(revKey, confirmedLeaf)
+	}
+	s.NotifyRevisionSlotDrained(revKey)
 	if !canRun {
 		return
 	}
@@ -265,33 +323,132 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 		defer s.bgWG.Done()
 		s.reloadMu.Lock()
 		defer s.reloadMu.Unlock()
+		cfg := s.Config()
 		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
 		defer cancel()
-		_ = onReload(ctx)
+		if err := onReload(ctx); err == nil {
+			s.MarkGenerationConfirmed(cfg)
+		}
 	}()
 }
 
 // ObserveClonedHandoffFiber records a newly cloned or attached handoff Fiber's
-// public certificate, blocking re-promotion while `revKey` is draining an
-// older pre-rotation caller certificate and re-promoting once a Fiber cloned
-// under the active confirmed client leaf is observed.
+// public certificate, blocking re-promotion until every pre-rotation reuse slot
+// in `revKey` has drained and re-promoting once all live slots match the
+// confirmed client leaf.
 func (s *HandoffTLSStore) ObserveClonedHandoffFiber(revKey, serverPubCertPEM string, callerCert *tls.Certificate) {
 	if s == nil || serverPubCertPEM == "" {
 		return
 	}
-	s.mu.Lock()
-	_, isDeferred := s.deferredRotations[revKey]
-	hasCaller := callerCert != nil && len(callerCert.Certificate) > 0
-	matchesConfirmed := (!isDeferred && !hasCaller) || (hasCaller && bytes.Equal(callerCert.Certificate[0], s.confirmedLeafDER))
-	if !matchesConfirmed {
+	for {
+		s.mu.Lock()
+		_, isDeferred := s.deferredRotations[revKey]
+		confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
+		hasFn := s.HasUnrotatedSlots
+		retireFn := s.RetireUnrotatedSlots
+		hasCaller := callerCert != nil && len(callerCert.Certificate) > 0
+		matchesConfirmed := (!isDeferred && !hasCaller) || (hasCaller && bytes.Equal(callerCert.Certificate[0], confirmedLeaf))
+		if !matchesConfirmed {
+			s.mu.Unlock()
+			if isDeferred && retireFn != nil && len(confirmedLeaf) > 0 {
+				retireFn(revKey, confirmedLeaf)
+			}
+			return
+		}
+		if !isDeferred || revKey == "" {
+			s.mu.Unlock()
+			break
+		}
+		// Record pending cert BEFORE unlocking to check HasUnrotatedSlots so a
+		// concurrent NotifyRevisionSlotDrained on the last draining slot cannot
+		// miss `deferredPendingCert`.
+		s.deferredPendingCert[revKey] = serverPubCertPEM
 		s.mu.Unlock()
+
+		stillUnrotated := hasFn != nil && len(confirmedLeaf) > 0 && hasFn(revKey, confirmedLeaf)
+		if stillUnrotated {
+			return
+		}
+
+		s.mu.Lock()
+		if !bytes.Equal(s.confirmedLeafDER, confirmedLeaf) {
+			s.mu.Unlock()
+			continue
+		}
+		delete(s.deferredRotations, revKey)
+		delete(s.deferredPendingCert, revKey)
+		s.mu.Unlock()
+		break
+	}
+	s.TriggerEnsureRevisionTrustedAsync(revKey, serverPubCertPEM)
+}
+
+// NotifyRevisionSlotDrained re-evaluates deferred rotation or root-bundle
+// overflow state for `revKey` after a reuse slot drains, scheduling direct TLS
+// restoration once all blocking pre-rotation or excess-Home slots are gone.
+func (s *HandoffTLSStore) NotifyRevisionSlotDrained(revKey string) {
+	if s == nil || revKey == "" {
 		return
 	}
-	if revKey != "" {
-		delete(s.deferredRotations, revKey)
+	for {
+		s.mu.RLock()
+		_, isDeferred := s.deferredRotations[revKey]
+		pendingCert := s.deferredPendingCert[revKey]
+		isOverflow := s.overflowRevisions[revKey]
+		overflowCert := s.overflowPendingCert[revKey]
+		confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
+		hasFn := s.HasUnrotatedSlots
+		s.mu.RUnlock()
+
+		if !isDeferred && !isOverflow {
+			return
+		}
+		if isDeferred {
+			stillUnrotated := hasFn != nil && len(confirmedLeaf) > 0 && hasFn(revKey, confirmedLeaf)
+			if !stillUnrotated {
+				restoreCert := pendingCert
+				if restoreCert == "" {
+					if liveEntries, _ := s.collectLiveCertState(revKey); len(liveEntries) > 0 {
+						restoreCert = liveEntries[len(liveEntries)-1].canonical
+					}
+				}
+				if restoreCert != "" {
+					s.mu.Lock()
+					if !bytes.Equal(s.confirmedLeafDER, confirmedLeaf) {
+						s.mu.Unlock()
+						continue
+					}
+					delete(s.deferredRotations, revKey)
+					delete(s.deferredPendingCert, revKey)
+					s.mu.Unlock()
+					s.TriggerEnsureRevisionTrustedAsync(revKey, restoreCert)
+					return
+				}
+			}
+		}
+		if isOverflow && overflowCert != "" {
+			liveEntries, liveHashes := s.collectLiveCertState(revKey)
+			restoreCert := overflowCert
+			if entry, err := s.resolvePubCertEntry(overflowCert); err == nil {
+				distinct := len(liveHashes)
+				if !liveHashes[entry.hash] {
+					if len(liveEntries) > 0 && len(liveHashes) <= maxPerRevisionHandoffRoots {
+						restoreCert = liveEntries[len(liveEntries)-1].canonical
+					} else {
+						distinct++
+					}
+				}
+				if distinct <= maxPerRevisionHandoffRoots {
+					s.mu.Lock()
+					delete(s.overflowRevisions, revKey)
+					delete(s.overflowPendingCert, revKey)
+					s.mu.Unlock()
+					s.TriggerEnsureRevisionTrustedAsync(revKey, restoreCert)
+				}
+			}
+		}
+		return
 	}
-	s.mu.Unlock()
-	s.TriggerEnsureRevisionTrustedAsync(revKey, serverPubCertPEM)
 }
 
 // RefreshForSync refreshes the materialized client certificate from disk during
@@ -334,7 +491,7 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	if cfg.RevisionRoots != nil {
 		nextConfirmed := make(map[string]string, len(cfg.RevisionRoots))
 		for revKey, grantPath := range cfg.RevisionRoots {
-			if cur, ok := s.revisionRoots[revKey]; ok && cur != "" {
+			if grantPath != "" {
 				nextConfirmed[revKey] = grantPath
 			}
 		}
@@ -585,10 +742,7 @@ func (s *HandoffTLSStore) IsRevisionTrustedConfirmed(revKey, serverPubCertPEM st
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if revKey != "" {
-		return s.rootBundles[filepath.Base(s.confirmedRevisionRoots[revKey])][entry.hash]
-	}
-	return s.confirmedHashes[entry.hash]
+	return s.isRevisionEntryConfirmedLocked(revKey, entry)
 }
 
 // TriggerEnsureRevisionTrustedAsync starts a singleflight background
@@ -605,7 +759,8 @@ func (s *HandoffTLSStore) TriggerEnsureRevisionTrustedAsync(revKey, serverPubCer
 	}
 	flightKey := revKey + "|" + entry.hash
 	s.mu.Lock()
-	if s.isRevisionEntryConfirmedLocked(revKey, entry) || s.closed || s.inflight[flightKey] || s.bgCtx.Err() != nil {
+	if s.isRevisionEntryConfirmedLocked(revKey, entry) ||
+		s.closed || s.inflight[flightKey] || s.bgCtx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -647,9 +802,82 @@ func (s *HandoffTLSStore) EnsureTrusted(ctx context.Context, serverPubCertPEM st
 
 func (s *HandoffTLSStore) isRevisionEntryConfirmedLocked(revKey string, entry parsedPubCertEntry) bool {
 	if revKey != "" {
-		return s.rootBundles[filepath.Base(s.confirmedRevisionRoots[revKey])][entry.hash]
+		desired := s.revisionRoots[revKey]
+		confirmed := s.confirmedRevisionRoots[revKey]
+		return desired != "" && desired == confirmed && s.rootBundles[filepath.Base(confirmed)][entry.hash]
 	}
 	return s.confirmedHashes[entry.hash]
+}
+
+func (s *HandoffTLSStore) collectLiveCertState(revKey string) ([]parsedPubCertEntry, map[string]bool) {
+	if s == nil || revKey == "" {
+		return nil, nil
+	}
+	s.mu.RLock()
+	fn := s.LiveRevisionPubCerts
+	s.mu.RUnlock()
+	if fn == nil {
+		return nil, nil
+	}
+	rawPEMs := fn(revKey)
+	if len(rawPEMs) == 0 {
+		return nil, nil
+	}
+	live := make(map[string]bool, len(rawPEMs))
+	entries := make([]parsedPubCertEntry, 0, len(rawPEMs))
+	for _, raw := range rawPEMs {
+		if e, err := s.resolvePubCertEntry(raw); err == nil && !live[e.hash] {
+			live[e.hash] = true
+			entries = append(entries, e)
+		}
+	}
+	return entries, live
+}
+
+func (s *HandoffTLSStore) allEntriesConfirmedLocked(revKey string, entry parsedPubCertEntry, liveEntries []parsedPubCertEntry) bool {
+	if !s.isRevisionEntryConfirmedLocked(revKey, entry) {
+		return false
+	}
+	if revKey != "" {
+		for _, le := range liveEntries {
+			if !s.isRevisionEntryConfirmedLocked(revKey, le) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *HandoffTLSStore) isDeferredBlocked(revKey string) bool {
+	if s == nil || revKey == "" {
+		return false
+	}
+	for {
+		s.mu.RLock()
+		_, deferred := s.deferredRotations[revKey]
+		if !deferred {
+			s.mu.RUnlock()
+			return false
+		}
+		hasFn := s.HasUnrotatedSlots
+		confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
+		s.mu.RUnlock()
+		if hasFn == nil || len(confirmedLeaf) == 0 {
+			return true
+		}
+		if hasFn(revKey, confirmedLeaf) {
+			return true
+		}
+		s.mu.Lock()
+		if !bytes.Equal(s.confirmedLeafDER, confirmedLeaf) {
+			s.mu.Unlock()
+			continue
+		}
+		delete(s.deferredRotations, revKey)
+		delete(s.deferredPendingCert, revKey)
+		s.mu.Unlock()
+		return false
+	}
 }
 
 // EnsureRevisionTrusted materializes an isolated per-Revision grant root
@@ -663,6 +891,10 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 	if err != nil {
 		return err
 	}
+	if s.isDeferredBlocked(revKey) {
+		return nil
+	}
+	liveEntries, liveHashes := s.collectLiveCertState(revKey)
 
 	s.mu.Lock()
 	if revKey != "" {
@@ -670,8 +902,21 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 			s.mu.Unlock()
 			return nil
 		}
+		if s.overflowRevisions[revKey] {
+			distinct := len(liveHashes)
+			if !liveHashes[entry.hash] {
+				distinct++
+			}
+			if distinct > maxPerRevisionHandoffRoots {
+				s.overflowPendingCert[revKey] = serverPubCertPEM
+				s.mu.Unlock()
+				return nil
+			}
+			delete(s.overflowRevisions, revKey)
+			delete(s.overflowPendingCert, revKey)
+		}
 	}
-	if s.isRevisionEntryConfirmedLocked(revKey, entry) {
+	if s.allEntriesConfirmedLocked(revKey, entry, liveEntries) {
 		if idx := slices.Index(s.order, entry.hash); idx >= 0 && idx != len(s.order)-1 {
 			s.order = append(append(s.order[:idx], s.order[idx+1:]...), entry.hash)
 		}
@@ -683,25 +928,45 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 
+	if s.isDeferredBlocked(revKey) {
+		return nil
+	}
+	liveEntries, liveHashes = s.collectLiveCertState(revKey)
+
 	s.mu.Lock()
 	if revKey != "" {
 		if _, deferred := s.deferredRotations[revKey]; deferred {
 			s.mu.Unlock()
 			return nil
 		}
+		if s.overflowRevisions[revKey] {
+			distinct := len(liveHashes)
+			if !liveHashes[entry.hash] {
+				distinct++
+			}
+			if distinct > maxPerRevisionHandoffRoots {
+				s.overflowPendingCert[revKey] = serverPubCertPEM
+				s.mu.Unlock()
+				return nil
+			}
+			delete(s.overflowRevisions, revKey)
+			delete(s.overflowPendingCert, revKey)
+		}
 	}
-	if s.isRevisionEntryConfirmedLocked(revKey, entry) {
+	if s.allEntriesConfirmedLocked(revKey, entry, liveEntries) {
 		if idx := slices.Index(s.order, entry.hash); idx >= 0 && idx != len(s.order)-1 {
 			s.order = append(append(s.order[:idx], s.order[idx+1:]...), entry.hash)
 		}
 		s.mu.Unlock()
 		return nil
 	}
-	if _, exists := s.pems[entry.hash]; exists {
-		if idx := slices.Index(s.order, entry.hash); idx >= 0 && idx != len(s.order)-1 {
-			s.order = append(append(s.order[:idx], s.order[idx+1:]...), entry.hash)
+	recordKnownLocked := func(e parsedPubCertEntry) {
+		if _, exists := s.pems[e.hash]; exists {
+			if idx := slices.Index(s.order, e.hash); idx >= 0 && idx != len(s.order)-1 {
+				s.order = append(append(s.order[:idx], s.order[idx+1:]...), e.hash)
+			}
+			return
 		}
-	} else {
 		if len(s.order) >= maxRetainedHandoffRoots {
 			oldest := s.order[0]
 			s.order = s.order[1:]
@@ -717,12 +982,29 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 				delete(s.confirmedHashes, oldest)
 			}
 		}
-		s.order = append(s.order, entry.hash)
-		s.pems[entry.hash] = entry.canonical
+		s.order = append(s.order, e.hash)
+		s.pems[e.hash] = e.canonical
 	}
-	grantPath, writeErr := s.writeRevisionRootLocked(revKey, entry)
-	if writeErr == nil && revKey != "" {
-		s.revisionRoots[revKey] = grantPath
+	for _, le := range liveEntries {
+		recordKnownLocked(le)
+	}
+	recordKnownLocked(entry)
+	grantPath, overflowed, writeErr := s.writeRevisionRootLocked(revKey, entry, liveEntries, liveHashes)
+	var needReload bool
+	if writeErr == nil {
+		if overflowed {
+			_, hadRoot := s.revisionRoots[revKey]
+			delete(s.revisionRoots, revKey)
+			delete(s.revisionEntries, revKey)
+			s.overflowRevisions[revKey] = true
+			s.overflowPendingCert[revKey] = serverPubCertPEM
+			needReload = hadRoot || s.confirmedRevisionRoots[revKey] != ""
+		} else {
+			if revKey != "" {
+				s.revisionRoots[revKey] = grantPath
+			}
+			needReload = true
+		}
 	}
 	cfg := s.configLocked()
 	onReload := s.OnReload
@@ -731,10 +1013,18 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 		return writeErr
 	}
 
-	if onReload != nil {
+	if needReload && onReload != nil {
 		if err := onReload(ctx); err != nil {
 			return err
 		}
+	}
+
+	if overflowed {
+		if needReload {
+			s.MarkGenerationConfirmed(cfg)
+		}
+		s.NotifyRevisionSlotDrained(revKey)
+		return nil
 	}
 
 	s.mu.Lock()
@@ -807,23 +1097,47 @@ func (s *HandoffTLSStore) refreshClientPairLocked() (bool, error) {
 	return leafChanged, nil
 }
 
-func (s *HandoffTLSStore) writeRevisionRootLocked(revKey string, entry parsedPubCertEntry) (string, error) {
+func (s *HandoffTLSStore) writeRevisionRootLocked(revKey string, entry parsedPubCertEntry, liveEntries []parsedPubCertEntry, liveHashes map[string]bool) (string, bool, error) {
 	entries := []parsedPubCertEntry{entry}
 	if revKey != "" {
+		distinctLive := len(liveHashes)
+		if !liveHashes[entry.hash] {
+			distinctLive++
+		}
+		if distinctLive > maxPerRevisionHandoffRoots {
+			return "", true, nil
+		}
 		cur := s.revisionEntries[revKey]
-		found := false
-		for i, existing := range cur {
-			if existing.hash == entry.hash {
-				cur = append(append(cur[:i], cur[i+1:]...), entry)
-				found = true
-				break
+		insertOne := func(target parsedPubCertEntry) bool {
+			for i, existing := range cur {
+				if existing.hash == target.hash {
+					cur = append(append(cur[:i], cur[i+1:]...), target)
+					return true
+				}
+			}
+			if len(cur) >= maxPerRevisionHandoffRoots {
+				evictIdx := -1
+				for i, existing := range cur {
+					if !liveHashes[existing.hash] && existing.hash != entry.hash {
+						evictIdx = i
+						break
+					}
+				}
+				if evictIdx < 0 {
+					return false
+				}
+				cur = append(cur[:evictIdx], cur[evictIdx+1:]...)
+			}
+			cur = append(cur, target)
+			return true
+		}
+		for _, le := range liveEntries {
+			if le.hash != entry.hash && !insertOne(le) {
+				return "", true, nil
 			}
 		}
-		if !found {
-			if len(cur) >= maxPerRevisionHandoffRoots {
-				cur = cur[1:]
-			}
-			cur = append(cur, entry)
+		if !insertOne(entry) {
+			return "", true, nil
 		}
 		s.revisionEntries[revKey] = cur
 		entries = cur
@@ -839,10 +1153,10 @@ func (s *HandoffTLSStore) writeRevisionRootLocked(revKey string, entry parsedPub
 	tag := hex.EncodeToString(sum[:8])
 	grantRoot := filepath.Join(s.dir, "grant-"+tag+".pem")
 	if _, err := writeAtomicMode(grantRoot, []byte(bundle), 0o600, 0o755); err != nil {
-		return "", fmt.Errorf("write handoff grant root: %w", err)
+		return "", false, fmt.Errorf("write handoff grant root: %w", err)
 	}
 	s.rootBundles[filepath.Base(grantRoot)] = hashes
-	return grantRoot, nil
+	return grantRoot, false, nil
 }
 
 func normalizePubCertPEM(raw string) (string, string, error) {

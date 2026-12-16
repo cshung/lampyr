@@ -17,9 +17,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1357,9 +1359,7 @@ func TestExtProcHandoffResumesParkedReuseFiberAndDefersBusyRotationEviction(t *t
 	}
 	router.AcquireTimeout = 150 * time.Millisecond
 	router.CacheReuseEndpoints = true
-	router.OnHandoffPubCert = func(ns, rev, pubCertPEM string, callerCert *tls.Certificate) {
-		tlsStore.ObserveClonedHandoffFiber(ns+"/"+rev, pubCertPEM, callerCert)
-	}
+	tlsStore.AttachRouter(router)
 	t.Cleanup(func() { _ = router.Close() })
 
 	table := NewTable()
@@ -1595,4 +1595,502 @@ func TestConfirmedClientCertificateConcurrentPruneRaceFree(t *testing.T) {
 		t.Fatalf("concurrent certificate load raced file pruning: %v", gotErr)
 	}
 }
+
+func TestDemotedRouteRetiresBusySlotOnceDrainedAndRepromotesViaWebSocketHandler(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	cert2, key2, pair2 := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tlsStore.Close() })
+	tlsStore.OnReload = func(context.Context) error {
+		tlsStore.MarkGenerationConfirmed(tlsStore.Config())
+		return nil
+	}
+
+	// Stand up a real TLS 1.3 mTLS handoff backend echoing its routing key.
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	// Re-sign client leaves under caCert so mutual TLS verifies cleanly, or accept any client cert on listener:
+	srvID, srvPin := newTestGrantServerIdentity(t, 121, "grant-demoted-ws")
+	srvTLS, err := tls.X509KeyPair(srvID.CertPEM, srvID.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = caCert
+	handoffLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvTLS},
+		ClientAuth:   tls.RequireAnyClientCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handoffLn.Close()
+	go func() {
+		_ = http.Serve(handoffLn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sni := ""
+			if r.TLS != nil {
+				sni = r.TLS.ServerName
+			}
+			_, _ = w.Write([]byte(sni))
+		}))
+	}()
+
+	if err := tlsStore.EnsureRevisionTrusted(context.Background(), "default/demoted-ws", string(srvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := &handoffFakeFiberClient{
+		endpoint:         handoffLn.Addr().String(),
+		serverPubCertPEM: string(srvID.CertPEM),
+		serverPin:        srvPin,
+		callerCert:       &pair1,
+	}
+	routesDir := t.TempDir()
+	cc := int64(4)
+	target := 4.0
+	rev := fiberdintegration.RevisionRoute{
+		Kind:                 "revision",
+		Namespace:            "default",
+		Revision:             "demoted-ws",
+		Execution:            project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "5m"},
+		ContainerConcurrency: &cc,
+		TargetConcurrency:    &target,
+		Handoff:              true,
+		Timeout:              "30s",
+		Routed:               true,
+	}
+	raw, _ := json.Marshal(rev)
+	_ = os.WriteFile(filepath.Join(routesDir, "rev.json"), raw, 0o644)
+	router, err := fiberdintegration.NewRouter(&maxOneHandoffResolver{client: fc}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	router.CacheReuseEndpoints = true
+	router.ClientCert = tlsStore.ConfirmedClientCertificate
+	tlsStore.AttachRouter(router)
+
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID:         "demoted-ws-route",
+		PathPrefix: "/",
+		Timeout:    30 * time.Second,
+		Splits:     []WeightedSplit{{Namespace: "default", Revision: "demoted-ws", Percent: 100, Handoff: true, Reuse: true}},
+	}})
+
+	wsSrv := httptest.NewServer(&WebSocketHandler{Table: table, Router: router})
+	defer wsSrv.Close()
+
+	// 1. Acquire long-lived stream 1 under cert v1.
+	heldLease, fail := router.BeginAcquisition(context.Background(), "default", "demoted-ws", http.MethodGet, "/stream")
+	if fail != nil {
+		t.Fatalf("heldLease failed: %+v", fail)
+	}
+
+	// 2. Rotate client cert to v2 and trigger busy EvictForRotation + DeferRevisionDirectTLS.
+	_ = os.WriteFile(srcCert, cert2, 0o600)
+	_ = os.WriteFile(srcKey, key2, 0o600)
+	if err := tlsStore.SyncClientCert(context.Background()); err != nil {
+		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatal(err)
+	}
+	secondLease, fail2 := router.BeginUpgradeAcquisition(context.Background(), "default", "demoted-ws", http.MethodGet, "/trigger-rot")
+	if fail2 != nil {
+		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("secondLease failed: %+v", fail2)
+	}
+	if secondLease.EvictForRotation() {
+		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatal("EvictForRotation unexpectedly evicted busy shared slot")
+	}
+	tlsStore.DeferRevisionDirectTLS("default/demoted-ws")
+
+	// Wait for demotion reload to confirm.
+	deadline := time.Now().Add(time.Second)
+	for tlsStore.Config().RevisionRoots["default/demoted-ws"] != "" {
+		if time.Now().After(deadline) {
+			heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+			t.Fatal("timed out waiting for demotion")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 3. Request through the demoted WebSocketHandler while heldLease is still active succeeds on v1 Fiber!
+	callDemoted := func() string {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/check", nil)
+		req.Header.Set("X-Lampyr-Route-Id", "demoted-ws-route")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatal(doErr)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("demoted WebSocketHandler status = %d, body = %q", resp.StatusCode, body)
+		}
+		return string(body)
+	}
+	if sni := callDemoted(); sni != "rkey0000000000000000000001.fiberd" {
+		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("in-flight demoted SNI = %q, want rkey...1", sni)
+	}
+
+	// 4. Finish heldLease so active seats hit 0; subsequent requests through the
+	// demoted WebSocketHandler (NOT ext_proc!) MUST see the v1 slot retired,
+	// clone a fresh v2 Fiber, and re-promote RevisionRoots!
+	fc.mu.Lock()
+	fc.callerCert = &pair2
+	fc.mu.Unlock()
+	heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	if sni := callDemoted(); sni == "rkey0000000000000000000001.fiberd" {
+		t.Fatalf("demoted WebSocketHandler kept reusing stale v1 slot %q after active stream drained", sni)
+	}
+	repromoteDeadline := time.Now().Add(time.Second)
+	for tlsStore.Config().RevisionRoots["default/demoted-ws"] == "" {
+		if time.Now().After(repromoteDeadline) {
+			t.Fatal("RevisionRoot was not re-promoted after traffic recovered through demoted WebSocketHandler")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestMultiSlotRotationWaitsForAllOldLeafSlotsBeforeRepromoting(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	cert2, key2, pair2 := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tlsStore.Close() })
+	tlsStore.OnReload = func(context.Context) error {
+		tlsStore.MarkGenerationConfirmed(tlsStore.Config())
+		return nil
+	}
+
+	srvID, srvPin := newTestGrantServerIdentity(t, 122, "grant-multi-slot")
+	if err := tlsStore.EnsureRevisionTrusted(context.Background(), "default/multi-slot", string(srvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := &handoffFakeFiberClient{
+		endpoint:         "10.244.9.1:8485",
+		serverPubCertPEM: string(srvID.CertPEM),
+		serverPin:        srvPin,
+		callerCert:       &pair1,
+	}
+	routesDir := t.TempDir()
+	cc := int64(2)
+	target := 1.0
+	rev := fiberdintegration.RevisionRoute{
+		Kind:                 "revision",
+		Namespace:            "default",
+		Revision:             "multi-slot",
+		Execution:            project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "5m"},
+		ContainerConcurrency: &cc,
+		TargetConcurrency:    &target,
+		Handoff:              true,
+		Timeout:              "30s",
+		Routed:               true,
+	}
+	raw, _ := json.Marshal(rev)
+	_ = os.WriteFile(filepath.Join(routesDir, "rev.json"), raw, 0o644)
+	router, err := fiberdintegration.NewRouter(&handoffFakeResolver{client: fc}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	router.CacheReuseEndpoints = true
+	tlsStore.AttachRouter(router)
+
+	// Hold Slot 1 and Slot 2 simultaneously under v1 (MaxFibers=4 in handoffFakeResolver).
+	slot1Lease, f1 := router.BeginAcquisition(context.Background(), "default", "multi-slot", http.MethodGet, "/s1")
+	if f1 != nil {
+		t.Fatalf("slot1Lease: %+v", f1)
+	}
+	slot2Lease, f2 := router.BeginAcquisition(context.Background(), "default", "multi-slot", http.MethodGet, "/s2")
+	if f2 != nil {
+		slot1Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("slot2Lease: %+v", f2)
+	}
+
+	// Rotate to v2 and defer direct TLS while Slot 1 and Slot 2 are busy.
+	_ = os.WriteFile(srcCert, cert2, 0o600)
+	_ = os.WriteFile(srcKey, key2, 0o600)
+	if err := tlsStore.SyncClientCert(context.Background()); err != nil {
+		slot1Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		slot2Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatal(err)
+	}
+	tlsStore.DeferRevisionDirectTLS("default/multi-slot")
+	deadline := time.Now().Add(time.Second)
+	for tlsStore.Config().RevisionRoots["default/multi-slot"] != "" {
+		if time.Now().After(deadline) {
+			slot1Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+			slot2Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+			t.Fatal("timed out waiting for demotion")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Drain Slot 2, then clone a fresh v2 slot while Slot 1 (v1) is STILL active!
+	slot2Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	fc.mu.Lock()
+	fc.callerCert = &pair2
+	fc.mu.Unlock()
+	v2Lease, f3 := router.BeginAcquisition(context.Background(), "default", "multi-slot", http.MethodGet, "/s3-v2")
+	if f3 != nil {
+		slot1Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("v2Lease: %+v", f3)
+	}
+	v2Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	time.Sleep(40 * time.Millisecond)
+	if got := tlsStore.Config().RevisionRoots["default/multi-slot"]; got != "" {
+		slot1Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("prematurely re-promoted RevisionRoot %q while Slot 1 (v1) was still active", got)
+	}
+
+	// Now drain Slot 1 (v1); once all old-leaf slots have drained, RevisionRoot MUST re-promote!
+	slot1Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	repromoteDeadline := time.Now().Add(time.Second)
+	for tlsStore.Config().RevisionRoots["default/multi-slot"] == "" {
+		if time.Now().After(repromoteDeadline) {
+			t.Fatal("RevisionRoot did not re-promote after last v1 slot drained")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Also verify the reverse ordering: a v2 slot is ALREADY warm BEFORE DeferRevisionDirectTLS
+	// runs for another busy old-leaf slot; when that old-leaf slot drains with no new Clone,
+	// NotifyRevisionSlotDrained still finds the warm v2 slot's cert and re-promotes!
+	fc.mu.Lock()
+	fc.callerCert = &pair1
+	fc.mu.Unlock()
+	cert3, key3, pair3 := generateTestClientKeyPair(t, priv, "fiber-router", 3)
+	oldBusy, f4 := router.BeginUpgradeAcquisition(context.Background(), "default", "multi-slot", http.MethodGet, "/s4-old")
+	if f4 != nil {
+		t.Fatalf("oldBusy: %+v", f4)
+	}
+	_ = os.WriteFile(srcCert, cert3, 0o600)
+	_ = os.WriteFile(srcKey, key3, 0o600)
+	if err := tlsStore.SyncClientCert(context.Background()); err != nil {
+		oldBusy.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatal(err)
+	}
+	// Evict any idle v2 slot first, clone a warm v3 slot BEFORE DeferRevisionDirectTLS!
+	tlsStore.RetireUnrotatedSlots("default/multi-slot", pair3.Certificate[0])
+	fc.mu.Lock()
+	fc.callerCert = &pair3
+	fc.mu.Unlock()
+	preWarmV3, f5 := router.BeginAcquisition(context.Background(), "default", "multi-slot", http.MethodGet, "/s5-v3")
+	if f5 != nil {
+		oldBusy.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("preWarmV3: %+v", f5)
+	}
+	preWarmV3.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	tlsStore.DeferRevisionDirectTLS("default/multi-slot")
+	demote2Deadline := time.Now().Add(time.Second)
+	for tlsStore.Config().RevisionRoots["default/multi-slot"] != "" {
+		if time.Now().After(demote2Deadline) {
+			oldBusy.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+			t.Fatal("timed out waiting for second demotion")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	oldBusy.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	repromote2Deadline := time.Now().Add(time.Second)
+	for tlsStore.Config().RevisionRoots["default/multi-slot"] == "" {
+		if time.Now().After(repromote2Deadline) {
+			t.Fatal("RevisionRoot did not re-promote when warm v3 slot predated DeferRevisionDirectTLS")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCloneBeforeDemotionReloadConfirmsRestoresDirectTLS(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	demoteEntered := make(chan struct{})
+	releaseDemote := make(chan struct{})
+	var blockNext atomic.Bool
+	store.OnReload = func(context.Context) error {
+		if blockNext.CompareAndSwap(true, false) {
+			close(demoteEntered)
+			<-releaseDemote
+		}
+		store.MarkGenerationConfirmed(store.Config())
+		return nil
+	}
+
+	srvID, _ := newTestGrantServerIdentity(t, 123, "grant-demote-race")
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/demote-race", string(srvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start DeferRevisionDirectTLS and pause inside OnReload BEFORE MarkGenerationConfirmed
+	// clears confirmedRevisionRoots!
+	blockNext.Store(true)
+	store.DeferRevisionDirectTLS("default/demote-race")
+	<-demoteEntered
+
+	// While demotion reload is still in flight, a confirmed-leaf Clone arrives!
+	store.ObserveClonedHandoffFiber("default/demote-race", string(srvID.CertPEM), &pair1)
+	close(releaseDemote)
+
+	deadline := time.Now().Add(time.Second)
+	for !store.IsRevisionTrustedConfirmed("default/demote-race", string(srvID.CertPEM)) ||
+		store.Config().RevisionRoots["default/demote-race"] == "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("RevisionRoot stayed unpromoted after demotion reload race: Config=%+v, Confirmed=%v",
+				store.Config().RevisionRoots, store.IsRevisionTrustedConfirmed("default/demote-race", string(srvID.CertPEM)))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPerRevisionBundleRetainsLiveFibersAndDemotesOnActiveOverflow(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, _ := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.OnReload = func(context.Context) error {
+		store.MarkGenerationConfirmed(store.Config())
+		return nil
+	}
+
+	var certs [10]string
+	for i := range certs {
+		id, _ := newTestGrantServerIdentity(t, byte(130+i), fmt.Sprintf("grant-cap-%d", i))
+		certs[i] = string(id.CertPEM)
+	}
+
+	// Simulate live Fiber holding certs[0] while certs[1..7] are inactive; adding
+	// certs[8] must evict an inactive cert (certs[1]) and KEEP certs[0] trusted!
+	var liveMu sync.Mutex
+	liveSet := map[string]bool{certs[0]: true}
+	store.LiveRevisionPubCerts = func(revKey string) []string {
+		liveMu.Lock()
+		defer liveMu.Unlock()
+		var out []string
+		for pemStr := range liveSet {
+			out = append(out, pemStr)
+		}
+		return out
+	}
+
+	for i := range 8 {
+		if err := store.EnsureRevisionTrusted(context.Background(), "default/cap-rev", certs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/cap-rev", certs[8]); err != nil {
+		t.Fatal(err)
+	}
+	_, genAfter9 := store.Config().RouteRootAndID([]WeightedSplit{{Namespace: "default", Revision: "cap-rev", Handoff: true}})
+	if !store.GenerationCoversPubCert(genAfter9, "default/cap-rev", certs[0]) {
+		t.Fatal("adding 9th cert evicted certs[0] while a live Fiber was still using it")
+	}
+	if !store.GenerationCoversPubCert(genAfter9, "default/cap-rev", certs[8]) {
+		t.Fatal("9th cert was not included in bundle after evicting inactive cert")
+	}
+
+	// Now mark ALL 8 currently bundled certs live and introduce certs[9]: instead
+	// of evicting an active live Fiber's trust and thrashing reloads, the Revision
+	// must fall back cleanly to the local proxy (RevisionRoots["default/cap-rev"] == "").
+	liveMu.Lock()
+	liveSet = map[string]bool{certs[0]: true, certs[2]: true, certs[3]: true, certs[4]: true, certs[5]: true, certs[6]: true, certs[7]: true, certs[8]: true}
+	liveMu.Unlock()
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/cap-rev", certs[9]); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Config().RevisionRoots["default/cap-rev"]; got != "" {
+		t.Fatalf("expected RevisionRoots fallback to local proxy when all %d bundle slots are held by live Fibers, got %q", maxPerRevisionHandoffRoots, got)
+	}
+
+	// Drain from 9 distinct live Homes down to exact cap 8 (certs[2..9]):
+	// NotifyRevisionSlotDrained must restore direct TLS in ONE reload covering
+	// ALL 8 remaining live Homes!
+	liveMu.Lock()
+	liveSet = map[string]bool{certs[2]: true, certs[3]: true, certs[4]: true, certs[5]: true, certs[6]: true, certs[7]: true, certs[8]: true, certs[9]: true}
+	liveMu.Unlock()
+	store.NotifyRevisionSlotDrained("default/cap-rev")
+
+	restoreDeadline := time.Now().Add(time.Second)
+	for store.Config().RevisionRoots["default/cap-rev"] == "" {
+		if time.Now().After(restoreDeadline) {
+			t.Fatal("RevisionRoots did not restore after active Homes drained to bundle cap")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, restoredGen := store.Config().RouteRootAndID([]WeightedSplit{{Namespace: "default", Revision: "cap-rev", Handoff: true}})
+	for idx := 2; idx <= 9; idx++ {
+		if !store.GenerationCoversPubCert(restoredGen, "default/cap-rev", certs[idx]) {
+			t.Fatalf("restored bundle after overflow omitted live Home certs[%d]", idx)
+		}
+	}
+}
+
 
