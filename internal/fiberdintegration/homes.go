@@ -128,11 +128,10 @@ type CallerGrants struct {
 	// CertFile and KeyFile are the router's client certificate, and CAFile
 	// the fiberd CA that signs it, the controller's and every grant Pod's.
 	CertFile, KeyFile, CAFile string
-	// CertFiles optionally returns the active client certificate and key
-	// paths (for example, the pair already confirmed in agentgateway so
-	// gRPC Clone connections do not roll to a renewed leaf before the
-	// data plane does).
-	CertFiles func() (certFile, keyFile string)
+	// LoadClientCert optionally loads the active client certificate in a
+	// synchronized call (for example, returning the in-memory keypair
+	// already confirmed in agentgateway without racing file pruning).
+	LoadClientCert func() (tls.Certificate, error)
 	// HTTP overrides the client built from the files, for tests.
 	HTTP *http.Client
 	// Dial overrides how a home is dialled, for tests.
@@ -179,7 +178,7 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 	asking := cache.asking
 	if home, failed, ok := cache.first(now); ok && (!failed || asking == nil) {
 		cache.mu.Unlock()
-		return home, nil
+		return grants.revalidateHome(ctx, cache, home)
 	}
 	cache.mu.Unlock()
 	if asking != nil {
@@ -196,10 +195,11 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 		}
 	}
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
 	if home, _, ok := cache.first(time.Now()); ok {
-		return home, nil
+		cache.mu.Unlock()
+		return grants.revalidateHome(ctx, cache, home)
 	}
+	defer cache.mu.Unlock()
 	// Clients are told to retry when the backoff the refusal set ends, in
 	// whole seconds rounded up, not after the whole of it again.
 	var refused *GrantsRefused
@@ -803,27 +803,46 @@ func (grants *CallerGrants) httpClient() (*http.Client, error) {
 	return grants.client, nil
 }
 
-func (grants *CallerGrants) activeCertFiles() (string, string) {
-	if grants.CertFiles != nil {
-		if cf, kf := grants.CertFiles(); cf != "" && kf != "" {
-			return cf, kf
+func (grants *CallerGrants) revalidateHome(ctx context.Context, cache *homeCache, home HomeGrant) (HomeGrant, error) {
+	conn, ok := home.Client.(*homeConnection)
+	if !ok || conn == nil || !grants.connectionLeafStale(conn) {
+		return home, nil
+	}
+	grants.mu.Lock()
+	freshClient, err := grants.connect(ctx, conn.home)
+	grants.mu.Unlock()
+	if err != nil {
+		return HomeGrant{}, err
+	}
+	cache.mu.Lock()
+	for i := range cache.homes {
+		if cache.homes[i].UID == home.UID && cache.homes[i].Client == conn {
+			cache.homes[i].Client = freshClient
 		}
 	}
-	return grants.CertFile, grants.KeyFile
+	cache.mu.Unlock()
+	home.Client = freshClient
+	return home, nil
 }
 
-// ClientCertificate loads the router's current mTLS client certificate and
-// private key from activeCertFiles for handoff data-plane connections.
-func (grants *CallerGrants) ClientCertificate() (tls.Certificate, error) {
-	certFile, keyFile := grants.activeCertFiles()
-	if certFile == "" || keyFile == "" {
+func (grants *CallerGrants) loadActiveClientCert() (tls.Certificate, error) {
+	if grants.LoadClientCert != nil {
+		return grants.LoadClientCert()
+	}
+	if grants.CertFile == "" || grants.KeyFile == "" {
 		return tls.Certificate{}, errors.New("router client certificate files are not configured")
 	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	cert, err := tls.LoadX509KeyPair(grants.CertFile, grants.KeyFile)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("load client certificate: %w", err)
 	}
 	return cert, nil
+}
+
+// ClientCertificate loads the router's current mTLS client certificate and
+// private key for handoff data-plane connections.
+func (grants *CallerGrants) ClientCertificate() (tls.Certificate, error) {
+	return grants.loadActiveClientCert()
 }
 
 // tlsConfig is the router's mutual TLS to the controller and to grant Pods.
@@ -849,10 +868,9 @@ func (grants *CallerGrants) tlsConfig() (*tls.Config, error) {
 		// the mounted Secret is presented without a restart. The renewal
 		// keeps the key, which is what the grants are bound to.
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			certFile, keyFile := grants.activeCertFiles()
-			certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
-			if err != nil {
-				return nil, fmt.Errorf("load client certificate: %w", err)
+			certificate, loadErr := grants.loadActiveClientCert()
+			if loadErr != nil {
+				return nil, loadErr
 			}
 			return &certificate, nil
 		},
@@ -898,10 +916,6 @@ func (grants *CallerGrants) connect(ctx context.Context, home homeAddress) (Fibe
 }
 
 func (grants *CallerGrants) connectionLeafStale(connection *homeConnection) bool {
-	certFile, keyFile := grants.activeCertFiles()
-	if certFile == "" || keyFile == "" {
-		return false
-	}
 	hc, ok := connection.FiberClient.(*homeClient)
 	if !ok || !hc.sawHandoff.Load() {
 		return false
@@ -910,7 +924,7 @@ func (grants *CallerGrants) connectionLeafStale(connection *homeConnection) bool
 	if presented == nil || len(presented.Certificate) == 0 {
 		return false
 	}
-	current, err := tls.LoadX509KeyPair(certFile, keyFile)
+	current, err := grants.loadActiveClientCert()
 	if err != nil || len(current.Certificate) == 0 {
 		return false
 	}

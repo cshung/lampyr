@@ -1957,4 +1957,138 @@ func TestHandoffCertRenewalWithMaxFibersOneSharesBusyReuseSlot(t *testing.T) {
 	}
 }
 
+func TestCallerGrantsResolveRevalidatesCachedHomeAfterLeafRotation(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caFile := filepath.Join(dir, "ca.crt")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
+
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		DNSNames:     []string{"fiberd-demo.default.svc"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, _ := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	srvCert := tls.Certificate{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}
+
+	clientKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	keyPKCS8, _ := x509.MarshalPKCS8PrivateKey(clientKey)
+	certFile := filepath.Join(dir, "tls.crt")
+	keyFile := filepath.Join(dir, "tls.key")
+	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyPKCS8}), 0o600)
+
+	writeClientLeaf := func(serial int64) string {
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		der, cErr := x509.CreateCertificate(rand.Reader, tmpl, caCert, &clientKey.PublicKey, caKey)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		_ = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+		sum := sha256.Sum256(der)
+		return base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+	x5tV1 := writeClientLeaf(60)
+
+	handoffID, err := handoff.Derive(bytes.Repeat([]byte{8}, 32), "grant-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSvc := &realGRPCFibersServer{handoffAddr: "127.0.0.1:8485", id: handoffID}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+	gs := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	})))
+	grantv1.RegisterFibersServer(gs, grpcSvc)
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = gs.Serve(grpcLn) }()
+	t.Cleanup(gs.Stop)
+
+	fixture := &controllerFixture{
+		answer: func() (int, []callerGrant) {
+			return http.StatusOK, []callerGrant{{
+				UID:       "grant-1",
+				Address:   grpcLn.Addr().String(),
+				Token:     "tok-long-lived",
+				ExpiresAt: time.Now().Add(time.Hour),
+			}}
+		},
+	}
+	grants := fixture.start(t)
+	grants.Dial = nil
+	grants.CAFile = caFile
+	grants.CertFile = certFile
+	grants.KeyFile = keyFile
+	t.Cleanup(func() { _ = grants.Close() })
+
+	hashOf := func(c *tls.Certificate) string {
+		if c == nil || len(c.Certificate) == 0 {
+			return ""
+		}
+		sum := sha256.Sum256(c.Certificate[0])
+		return base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+
+	g1, err := grants.Resolve(context.Background(), "default", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1, err := cloneWithCert(context.Background(), g1.Client, g1.Token, "", time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hashOf(f1.callerCert); got != x5tV1 {
+		t.Fatalf("initial Clone callerCert = %q, want %q", got, x5tV1)
+	}
+
+	// Rotate client leaf to v2 while cache.refreshAt is still ~45m in the future!
+	// CallerGrants.Resolve MUST revalidate the cached home connection and dial a
+	// fresh connection presenting v2 without needing a grant refresh!
+	x5tV2 := writeClientLeaf(61)
+	g2, err := grants.Resolve(context.Background(), "default", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := cloneWithCert(context.Background(), g2.Client, g2.Token, "", time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hashOf(f2.callerCert); got != x5tV2 {
+		t.Fatalf("post-rotation Resolve still used stale connection leaf %q, want %q", got, x5tV2)
+	}
+}
+
+
 
