@@ -2090,5 +2090,165 @@ func TestCallerGrantsResolveRevalidatesCachedHomeAfterLeafRotation(t *testing.T)
 	}
 }
 
+type badCertGRPCFibersServer struct {
+	grantv1.UnimplementedFibersServer
+	mu       sync.Mutex
+	nextResp *grantv1.CloneResponse
+	releases []string
+}
+
+func (s *badCertGRPCFibersServer) Clone(context.Context, *grantv1.CloneRequest) (*grantv1.CloneResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.nextResp, nil
+}
+
+func (s *badCertGRPCFibersServer) Release(_ context.Context, req *grantv1.ReleaseRequest) (*emptypb.Empty, error) {
+	s.mu.Lock()
+	s.releases = append(s.releases, req.GetFiberId())
+	s.mu.Unlock()
+	return &emptypb.Empty{}, nil
+}
+
+func TestCloneInterceptorRejectsInvalidServerCertAndReleasesOnce(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	caFile := filepath.Join(dir, "ca.crt")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
+
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		DNSNames:     []string{"fiberd-demo.default.svc"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, _ := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	srvCert := tls.Certificate{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}
+
+	clientKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	clientTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	clientDER, _ := x509.CreateCertificate(rand.Reader, clientTmpl, caCert, &clientKey.PublicKey, caKey)
+	keyPKCS8, _ := x509.MarshalPKCS8PrivateKey(clientKey)
+	certFile := filepath.Join(dir, "tls.crt")
+	keyFile := filepath.Join(dir, "tls.key")
+	_ = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientDER}), 0o600)
+	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyPKCS8}), 0o600)
+
+	validID, _ := handoff.Derive(bytes.Repeat([]byte{9}, 32), "grant-ok")
+	otherID, _ := handoff.Derive(bytes.Repeat([]byte{10}, 32), "grant-other")
+
+	badSvc := &badCertGRPCFibersServer{}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+	gs := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	})))
+	grantv1.RegisterFibersServer(gs, badSvc)
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = gs.Serve(grpcLn) }()
+	t.Cleanup(gs.Stop)
+
+	grants := &CallerGrants{CAFile: caFile, CertFile: certFile, KeyFile: keyFile}
+	t.Cleanup(func() { _ = grants.Close() })
+	grants.mu.Lock()
+	conn, err := grants.connect(context.Background(), homeAddress{
+		address:    grpcLn.Addr().String(),
+		serverName: "fiberd-demo.default.svc",
+	})
+	grants.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		resp *grantv1.CloneResponse
+	}{
+		{
+			name: "malformed_der",
+			resp: &grantv1.CloneResponse{
+				FiberId:         "grant-1/1/101",
+				Endpoint:        "tcp://127.0.0.1:8485",
+				RoutingKey:      "rkbad00000000000000000001",
+				ServerKeySha256: validID.KeySHA256,
+				ServerCert:      []byte("not-valid-x509-der"),
+				Kind:            grantv1.CloneKind_CREATE,
+				Fence:           &grantv1.Fence{GrantUid: "grant-1", Epoch: 1, Seq: 1},
+			},
+		},
+		{
+			name: "mismatched_spki_pin",
+			resp: &grantv1.CloneResponse{
+				FiberId:         "grant-1/1/102",
+				Endpoint:        "tcp://127.0.0.1:8485",
+				RoutingKey:      "rkbad00000000000000000002",
+				ServerKeySha256: otherID.KeySHA256,
+				ServerCert:      validID.Cert,
+				Kind:            grantv1.CloneKind_CREATE,
+				Fence:           &grantv1.Fence{GrantUid: "grant-1", Epoch: 1, Seq: 2},
+			},
+		},
+		{
+			name: "missing_server_cert",
+			resp: &grantv1.CloneResponse{
+				FiberId:         "grant-1/1/103",
+				Endpoint:        "tcp://127.0.0.1:8485",
+				RoutingKey:      "rkbad00000000000000000003",
+				ServerKeySha256: validID.KeySHA256,
+				Kind:            grantv1.CloneKind_CREATE,
+				Fence:           &grantv1.Fence{GrantUid: "grant-1", Epoch: 1, Seq: 3},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			badSvc.mu.Lock()
+			badSvc.nextResp = tc.resp
+			badSvc.releases = nil
+			badSvc.mu.Unlock()
+
+			_, err := cloneWithCert(context.Background(), conn, "tok", "", time.Second, nil)
+			if err == nil {
+				t.Fatalf("expected Clone error for %s, got nil", tc.name)
+			}
+			badSvc.mu.Lock()
+			gotReleases := append([]string(nil), badSvc.releases...)
+			badSvc.mu.Unlock()
+			if len(gotReleases) != 1 || gotReleases[0] != tc.resp.GetFiberId() {
+				t.Fatalf("Release calls for %s = %v, want [%q]", tc.name, gotReleases, tc.resp.GetFiberId())
+			}
+		})
+	}
+}
+
 
 

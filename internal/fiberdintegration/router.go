@@ -413,9 +413,10 @@ type Router struct {
 	// available).
 	ClientCert func() (tls.Certificate, error)
 	// OnHandoffPubCert is notified whenever a handoff Fiber is cloned with a
-	// verified public X.509 server certificate so external proxies (such as
-	// agentgateway) can materialize per-Revision backendTLS trust files.
-	OnHandoffPubCert func(namespace, revision, serverPubCertPEM string)
+	// verified public X.509 server certificate (alongside the Fiber's pinned
+	// callerCert) so external proxies such as agentgateway can materialize
+	// per-Revision backendTLS trust files once any pre-rotation slots drain.
+	OnHandoffPubCert func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate)
 	readyGate        atomic.Bool
 	observer   func(RequestMetric)
 	requests   *requestTracker
@@ -1661,7 +1662,7 @@ func (router *Router) cloneReuseSlot(
 	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
 	if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
-		router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM)
+		router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
 	}
 	return fiber, true, nil
 }
@@ -1784,7 +1785,7 @@ func (router *Router) clone(
 			return clonedFiber{}, nil, nil, errRevisionChanged
 		}
 		if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
-			router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM)
+			router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
 		}
 		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
