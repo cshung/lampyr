@@ -111,6 +111,10 @@ type HandoffTLSStore struct {
 	keyPath                string
 	confirmedCert          string
 	confirmedKey           string
+	prevConfirmedCert      string
+	prevConfirmedKey       string
+	clientPair             tls.Certificate
+	confirmedPair          tls.Certificate
 	clientLeafDER          []byte
 	clientNotAfter         time.Time
 	confirmedLeafDER       []byte
@@ -162,6 +166,7 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 	}
 	s.confirmedCert = s.certPath
 	s.confirmedKey = s.keyPath
+	s.confirmedPair = s.clientPair
 	s.confirmedLeafDER = append([]byte(nil), s.clientLeafDER...)
 	s.confirmedNotAfter = s.clientNotAfter
 	return s, nil
@@ -186,26 +191,26 @@ func (s *HandoffTLSStore) Config() HandoffTLSConfig {
 	return s.configLocked()
 }
 
-// ConfirmedCertFiles returns the client certificate and key paths most recently
-// confirmed active in agentgateway so CallerGrants does not switch gRPC Clone
-// connections to a renewed client leaf before agentgateway has loaded it. If
-// the confirmed certificate is within confirmedCertExpiryMargin of expiring
-// while a fresher certificate is materialized on disk, it falls back to the
-// fresher pair so mTLS to Home Pods never fails closed on an unconfirmed reload.
-func (s *HandoffTLSStore) ConfirmedCertFiles() (certFile, keyFile string) {
+// ConfirmedClientCertificate returns the in-memory client tls.Certificate most
+// recently confirmed active in agentgateway under `s.mu.RLock` (falling back to
+// the freshest materialized pair when within confirmedCertExpiryMargin of
+// expiry), avoiding any file-path TOCTOU race with MarkGenerationConfirmed.
+func (s *HandoffTLSStore) ConfirmedClientCertificate() (tls.Certificate, error) {
 	if s == nil {
-		return "", ""
+		return tls.Certificate{}, errors.New("handoff TLS store is not initialized")
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if !s.confirmedNotAfter.IsZero() &&
 		time.Until(s.confirmedNotAfter) < confirmedCertExpiryMargin &&
-		s.certPath != "" &&
-		s.keyPath != "" &&
+		len(s.clientPair.Certificate) > 0 &&
 		s.clientNotAfter.After(s.confirmedNotAfter) {
-		return s.certPath, s.keyPath
+		return s.clientPair, nil
 	}
-	return s.confirmedCert, s.confirmedKey
+	if len(s.confirmedPair.Certificate) == 0 {
+		return tls.Certificate{}, errors.New("no confirmed handoff client certificate available")
+	}
+	return s.confirmedPair, nil
 }
 
 // RetainRevisions drops `RevisionRoots` bindings for Revisions that are no
@@ -281,7 +286,12 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cfg.CertFile != "" && cfg.CertFile == s.certPath {
+		if s.confirmedCert != "" && s.confirmedCert != cfg.CertFile {
+			s.prevConfirmedCert = s.confirmedCert
+			s.prevConfirmedKey = s.confirmedKey
+		}
 		s.confirmedCert = cfg.CertFile
+		s.confirmedPair = s.clientPair
 		s.confirmedNotAfter = s.clientNotAfter
 		if !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER) {
 			s.confirmedLeafDER = append([]byte(nil), s.clientLeafDER...)
@@ -304,6 +314,12 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 		filepath.Base(s.keyPath):       true,
 		filepath.Base(s.confirmedCert): true,
 		filepath.Base(s.confirmedKey):  true,
+	}
+	if s.prevConfirmedCert != "" {
+		keep[filepath.Base(s.prevConfirmedCert)] = true
+	}
+	if s.prevConfirmedKey != "" {
+		keep[filepath.Base(s.prevConfirmedKey)] = true
 	}
 	for _, grantPath := range s.revisionRoots {
 		if grantPath != "" {
@@ -725,6 +741,7 @@ func (s *HandoffTLSStore) refreshClientPairLocked() (bool, error) {
 	}
 	s.certPath = nextCert
 	s.keyPath = nextKey
+	s.clientPair = pair
 	s.clientLeafDER = append([]byte(nil), pair.Certificate[0]...)
 	s.clientNotAfter = parsedLeaf.NotAfter
 	if s.certLeaves == nil {

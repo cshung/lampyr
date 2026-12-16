@@ -1170,14 +1170,13 @@ func TestHandoffPerRevisionPubCertIsolationAndConfirmedCertSequencing(t *testing
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	// 1. ConfirmedCertFiles must keep returning leaf v1 even after v2 is written
-	// to disk until SyncClientCert confirms reload in agentgateway!
+	// 1. ConfirmedClientCertificate must keep returning leaf v1 even after v2 is
+	// written to disk until SyncClientCert confirms reload in agentgateway!
 	_ = os.WriteFile(srcCert, cert2, 0o600)
 	_ = os.WriteFile(srcKey, key2, 0o600)
-	cfBefore, kfBefore := store.ConfirmedCertFiles()
-	loadedBefore, err := tls.LoadX509KeyPair(cfBefore, kfBefore)
+	loadedBefore, err := store.ConfirmedClientCertificate()
 	if err != nil || !bytes.Equal(loadedBefore.Certificate[0], pair1.Certificate[0]) {
-		t.Fatalf("ConfirmedCertFiles switched to v2 before agentgateway confirmation")
+		t.Fatalf("ConfirmedClientCertificate switched to v2 before agentgateway confirmation")
 	}
 	// RefreshForSync updates clientLeafDER on disk while keeping confirmedLeafDER
 	// on v1 so warm reuse slots are NOT evicted while v2 awaits confirmation!
@@ -1196,10 +1195,9 @@ func TestHandoffPerRevisionPubCertIsolationAndConfirmedCertSequencing(t *testing
 	if err := store.SyncClientCert(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	cfAfter, kfAfter := store.ConfirmedCertFiles()
-	loadedAfter, err := tls.LoadX509KeyPair(cfAfter, kfAfter)
+	loadedAfter, err := store.ConfirmedClientCertificate()
 	if err != nil || !bytes.Equal(loadedAfter.Certificate[0], pair2.Certificate[0]) {
-		t.Fatalf("ConfirmedCertFiles did not advance to v2 after SyncClientCert confirmation")
+		t.Fatalf("ConfirmedClientCertificate did not advance to v2 after SyncClientCert confirmation")
 	}
 
 	// 2. Multi-Home-Pod stability + strict cross-Revision public cert isolation
@@ -1513,4 +1511,53 @@ func (r *maxOneHandoffResolver) Resolve(context.Context, string, string) (fiberd
 func (*maxOneHandoffResolver) Forget(string, string, string) {}
 func (*maxOneHandoffResolver) Retain(map[string]bool)        {}
 func (*maxOneHandoffResolver) Close() error                  { return nil }
+
+func TestConfirmedClientCertificateConcurrentPruneRaceFree(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, _ := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.OnReload = func(context.Context) error { return nil }
+
+	var stopReaders atomic.Bool
+	var loadErr atomic.Value
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for !stopReaders.Load() {
+				if _, rErr := store.ConfirmedClientCertificate(); rErr != nil {
+					loadErr.CompareAndSwap(nil, rErr)
+					return
+				}
+			}
+		})
+	}
+	for s := int64(2); s <= 60; s++ {
+		cBytes, kBytes, _ := generateTestClientKeyPair(t, priv, "fiber-router", s)
+		_ = os.WriteFile(srcCert, cBytes, 0o600)
+		_ = os.WriteFile(srcKey, kBytes, 0o600)
+		if err := store.SyncClientCert(context.Background()); err != nil {
+			stopReaders.Store(true)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+	stopReaders.Store(true)
+	wg.Wait()
+	if gotErr := loadErr.Load(); gotErr != nil {
+		t.Fatalf("concurrent certificate load raced file pruning: %v", gotErr)
+	}
+}
 

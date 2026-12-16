@@ -248,7 +248,7 @@ func main() {
 				log.Printf("zero-loopback HANDOFF disabled (TLS store): %v", err)
 			} else {
 				handoffTLS = store
-				callerGrants.CertFiles = store.ConfirmedCertFiles
+				callerGrants.LoadClientCert = store.ConfirmedClientCertificate
 				router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string) {
 					store.TriggerEnsureRevisionTrustedAsync(namespace+"/"+revision, serverPubCertPEM)
 				}
