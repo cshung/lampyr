@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -62,8 +63,11 @@ type routerFlags struct {
 	probe               string
 	probePort           int
 	initConfig          string
+	initResolv          string
 	gatewayConfig       string
 	gatewayCertsDir     string
+	handoffTLSDir       string
+	handoffDNSListen    string
 	gatewayDefaultCert  string
 	gatewayDefaultKey   string
 	gatewayReadinessURL string
@@ -88,8 +92,11 @@ func parseFlagsTo(args []string, output io.Writer) (routerFlags, error) {
 	fs.StringVar(&cfg.probe, "probe", "", "GET a path from the running local router")
 	fs.IntVar(&cfg.probePort, "probe-port", 8080, "local router port for --probe")
 	fs.StringVar(&cfg.initConfig, "init-config", "", "write bootstrap agentgateway configuration to this file and exit")
+	fs.StringVar(&cfg.initResolv, "init-resolv", "", "write bootstrap agentgateway resolv.conf to this file and exit")
 	fs.StringVar(&cfg.gatewayConfig, "gateway-config", "", "live agentgateway configuration file path")
 	fs.StringVar(&cfg.gatewayCertsDir, "gateway-certs-dir", "/var/run/lampyr-gateway/certs", "directory for materialized SNI TLS secrets")
+	fs.StringVar(&cfg.handoffTLSDir, "handoff-tls-dir", "", "directory for materialized HANDOFF mTLS client keypair and server roots")
+	fs.StringVar(&cfg.handoffDNSListen, "handoff-dns-listen", "127.0.0.1:53", "local .fiberd DNS listen address for agentgateway; empty disables it")
 	fs.StringVar(&cfg.gatewayDefaultCert, "gateway-default-cert", "", "optional default HTTPS certificate file")
 	fs.StringVar(&cfg.gatewayDefaultKey, "gateway-default-key", "", "optional default HTTPS private key file")
 	fs.StringVar(&cfg.gatewayReadinessURL, "gateway-readiness-url", "http://127.0.0.1:15021/healthz/ready", "agentgateway readiness URL")
@@ -128,13 +135,20 @@ func main() {
 	if err != nil {
 		os.Exit(flagExitCode(err))
 	}
-	if cfg.initConfig != "" {
-		rendered, err := agentgateway.RenderConfig(agentgateway.ConfigOptions{}, nil)
-		if err != nil {
-			log.Fatal(err)
+	if cfg.initConfig != "" || cfg.initResolv != "" {
+		if cfg.initConfig != "" {
+			rendered, err := agentgateway.RenderConfig(agentgateway.ConfigOptions{}, nil)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if _, err := agentgateway.WriteAtomic(cfg.initConfig, rendered); err != nil {
+				log.Fatal(err)
+			}
 		}
-		if _, err := agentgateway.WriteAtomic(cfg.initConfig, rendered); err != nil {
-			log.Fatal(err)
+		if cfg.initResolv != "" {
+			if err := agentgateway.WriteAgentgatewayResolvConf("/etc/resolv.conf", cfg.initResolv, "127.0.0.1"); err != nil {
+				log.Fatal(err)
+			}
 		}
 		return
 	}
@@ -194,6 +208,61 @@ func main() {
 			router.Close()
 			log.Fatalf("websocket listener: %v", err)
 		}
+		handoffTLSDir := cfg.handoffTLSDir
+		if handoffTLSDir == "" {
+			handoffTLSDir = filepath.Join(filepath.Dir(cfg.gatewayConfig), "handoff-tls")
+		}
+		var handoffDNS *agentgateway.HandoffDNS
+		if cfg.handoffDNSListen != "" {
+			upstreams, parseErr := agentgateway.ParseResolvConfServers("/etc/resolv.conf")
+			if parseErr != nil && !errors.Is(parseErr, os.ErrNotExist) {
+				log.Printf("parse /etc/resolv.conf: %v", parseErr)
+			}
+			dns := agentgateway.NewHandoffDNS(upstreams, agentgateway.ParseResolvConfSearch("/etc/resolv.conf")...)
+			if err := dns.Start(cfg.handoffDNSListen); err != nil {
+				log.Printf("zero-loopback HANDOFF disabled (DNS listener): %v", err)
+			} else {
+				handoffDNS = dns
+			}
+		}
+		var handoffTLS *agentgateway.HandoffTLSStore
+		if handoffDNS != nil {
+			if store, err := agentgateway.NewHandoffTLSStore(handoffTLSDir, callerCertFile, callerKeyFile); err != nil {
+				log.Printf("zero-loopback HANDOFF disabled (TLS store): %v", err)
+			} else if err := store.StartBridge("", router.DialFiberWithCert); err != nil {
+				log.Printf("zero-loopback HANDOFF disabled (TLS bridge): %v", err)
+				_ = store.Close()
+			} else {
+				handoffTLS = store
+			}
+		}
+		probeAddr := cfg.listen
+		if strings.HasPrefix(probeAddr, ":") {
+			probeAddr = "127.0.0.1" + probeAddr
+		}
+		agwController := &agentgateway.Controller{
+			API:               client,
+			Router:            router,
+			Table:             table,
+			SyncRevisions:     cfg.routes == "",
+			ConfigPath:        cfg.gatewayConfig,
+			CertsDir:          cfg.gatewayCertsDir,
+			DefaultCert:       cfg.gatewayDefaultCert,
+			DefaultKey:        cfg.gatewayDefaultKey,
+			HandoffTLS:        handoffTLS,
+			HandoffDNSEnabled: handoffDNS != nil,
+			Options: agentgateway.ConfigOptions{
+				ExtProcAddr:     cfg.extProcListen,
+				WebSocketAddr:   cfg.wsListen,
+				RouterProbeAddr: probeAddr,
+			},
+			ReadinessURL:       cfg.gatewayReadinessURL,
+			GenerationProbeURL: cfg.gatewayProbeURL,
+		}
+		if handoffTLS != nil {
+			handoffTLS.OnReload = agwController.ReloadHandoffTLS
+		}
+
 		agwReqCtx, cancelAgwRequests := context.WithCancel(context.Background())
 		grpcServer := grpc.NewServer(
 			grpc.NumStreamWorkers(uint32(max(runtime.GOMAXPROCS(0)*4, 32))),
@@ -202,9 +271,11 @@ func main() {
 			grpc.InitialConnWindowSize(1<<20),
 		)
 		extprocv3.RegisterExternalProcessorServer(grpcServer, &agentgateway.ExtProcServer{
-			Router:  router,
-			Table:   table,
-			BaseCtx: agwReqCtx,
+			Router:     router,
+			Table:      table,
+			HandoffDNS: handoffDNS,
+			HandoffTLS: handoffTLS,
+			BaseCtx:    agwReqCtx,
 		})
 		go func() {
 			if err := grpcServer.Serve(extLis); err != nil {
@@ -227,29 +298,17 @@ func main() {
 				log.Printf("websocket server: %v", err)
 			}
 		}()
-		probeAddr := cfg.listen
-		if strings.HasPrefix(probeAddr, ":") {
-			probeAddr = "127.0.0.1" + probeAddr
-		}
-		agwController := &agentgateway.Controller{
-			API:           client,
-			Router:        router,
-			Table:         table,
-			SyncRevisions: cfg.routes == "",
-			ConfigPath:    cfg.gatewayConfig,
-			CertsDir:      cfg.gatewayCertsDir,
-			DefaultCert:   cfg.gatewayDefaultCert,
-			DefaultKey:    cfg.gatewayDefaultKey,
-			Options: agentgateway.ConfigOptions{
-				ExtProcAddr:     cfg.extProcListen,
-				WebSocketAddr:   cfg.wsListen,
-				RouterProbeAddr: probeAddr,
-			},
-			ReadinessURL:       cfg.gatewayReadinessURL,
-			GenerationProbeURL: cfg.gatewayProbeURL,
-		}
 		go agwController.Run(ctx)
-		agwDrain = newAgwDrain(router, wsHandler, wsServer, grpcServer, cancelAgwRequests)
+		baseDrain := newAgwDrain(router, wsHandler, wsServer, grpcServer, cancelAgwRequests)
+		agwDrain = func() {
+			baseDrain()
+			if handoffDNS != nil {
+				_ = handoffDNS.Close()
+			}
+			if handoffTLS != nil {
+				_ = handoffTLS.Close()
+			}
+		}
 	}
 	if cfg.metrics != "" {
 		metricsServer := &http.Server{Addr: cfg.metrics, Handler: fiberdintegration.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second}

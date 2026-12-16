@@ -107,6 +107,9 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         fsGroup: 65532
+        sysctls:
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: "0"
       terminationGracePeriodSeconds: 30
       initContainers:
         - name: init-router
@@ -114,6 +117,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - -init-config=/var/run/lampyr-gateway/config.yaml
+            - -init-resolv=/var/run/lampyr-gateway/resolv.conf
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true
@@ -166,6 +170,10 @@ spec:
             - name: gateway-config
               mountPath: /var/run/lampyr-gateway
               readOnly: true
+            - name: gateway-config
+              mountPath: /etc/resolv.conf
+              subPath: resolv.conf
+              readOnly: true
         - name: router
           image: ghcr.io/hyperlight-dev/lampyr/fiber-router:preview
           imagePullPolicy: IfNotPresent
@@ -173,6 +181,8 @@ spec:
             - -listen=:18090
             - -gateway-config=/var/run/lampyr-gateway/config.yaml
             - -gateway-certs-dir=/var/run/lampyr-gateway/certs
+            - -handoff-tls-dir=/var/run/lampyr-gateway/handoff-tls
+            - -handoff-dns-listen=127.0.0.1:53
           ports:
             - name: admin
               containerPort: 18090

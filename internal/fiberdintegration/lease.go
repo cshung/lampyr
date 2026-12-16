@@ -375,6 +375,46 @@ func (lease *Lease) OnWebSocketSwitch() {
 	})
 }
 
+// EvictForRotation destroys a leased Fiber slot whose caller leaf certificate
+// has rotated and releases all in-flight lease accounting without recording a
+// synthetic HTTP error metric, allowing the caller to immediately acquire a
+// fresh Fiber pinned to the rotated leaf.
+func (lease *Lease) EvictForRotation() {
+	if lease == nil {
+		return
+	}
+	lease.once.Do(func() {
+		defer lease.router.requests.Done()
+		defer lease.router.releases.Done()
+		lease.cancelCtx()
+
+		lease.mu.Lock()
+		lease.finished = true
+		lease.reverifyFn = nil
+		revDone := lease.reverifyDone
+		finalStage := lease.stage
+		lease.stage = ""
+		lease.mu.Unlock()
+		if revDone != nil {
+			<-revDone
+		}
+
+		lease.acquireRecorded.Do(func() {
+			lease.acquireSpan.End()
+		})
+		lease.serverSpan.End()
+		lease.metrics.record(func() {
+			if finalStage != "" {
+				requestsInFlight.WithLabelValues(lease.namespace, lease.revision, finalStage).Dec()
+			}
+			if !lease.AllowConcurrent {
+				fibersBusy.WithLabelValues(lease.namespace, lease.revision).Dec()
+			}
+		})
+		lease.finishSlot(LeaseDestroySlot)
+	})
+}
+
 // Finish releases or returns the Fiber slot and records request metrics.
 // Safe to call multiple times; only the first call has effect.
 func (lease *Lease) Finish(status int, outcome LeaseOutcome) {

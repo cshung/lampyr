@@ -6,6 +6,7 @@
 package agentgateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -13,7 +14,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -24,11 +27,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Azure/fiberd/pkg/handoff"
+	consumer "github.com/Azure/fiberd/sdk/go/client"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/gorilla/websocket"
+	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/project"
 	"google.golang.org/grpc"
 )
@@ -847,5 +855,717 @@ func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 	}
 	if extPrivResp.TLS != nil && len(extPrivResp.TLS.PeerCertificates) > 0 && extPrivResp.TLS.PeerCertificates[0].Subject.CommonName == "priv.default.svc.cluster.local" {
 		t.Fatal("external HTTPS leaked private SNI certificate")
+	}
+}
+
+type e2eHandoffHome struct {
+	mu            sync.Mutex
+	grantUID      string
+	endpoint      string
+	id            handoff.Identity
+	callerCert    *tls.Certificate
+	expectedDER   []byte
+	byRoutingKey  map[string]string // routingKey -> fiberID
+	sessions      map[string]string
+	clones        int
+	attaches      int
+	running       int
+	seq           uint64
+	sawTLS13      atomic.Int32
+	sawEmptyALPN  atomic.Int32
+	rejectedConns atomic.Int32
+}
+
+func startE2EHandoffHome(t *testing.T, hostIP string, seedByte byte, grantUID string, callerPair tls.Certificate) *e2eHandoffHome {
+	t.Helper()
+	srvID, _ := newTestGrantServerIdentity(t, seedByte, grantUID)
+	srvCert, err := tls.X509KeyPair(srvID.CertPEM, srvID.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &e2eHandoffHome{
+		grantUID:     grantUID,
+		id:           srvID,
+		callerCert:   &callerPair,
+		expectedDER:  append([]byte(nil), callerPair.Certificate[0]...),
+		byRoutingKey: make(map[string]string),
+		sessions:     make(map[string]string),
+	}
+	rawLis, err := net.Listen("tcp", hostIP+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.endpoint = rawLis.Addr().String()
+
+	// Emulate fiberd's SNI-peeking :8485 handoff router + lampyr-hluk-helper's
+	// host-terminated TLS 1.3 raw TCP splice (no ALPN negotiation, pinned leaf
+	// client certificate, per-Fiber HTTP/1.1 + cleartext HTTP/2 server).
+	tlsCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+		ClientAuth:   tls.RequireAnyClientCert,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 || !bytes.Equal(rawCerts[0], h.expectedDER) {
+				h.rejectedConns.Add(1)
+				return errors.New("client leaf DER mismatch")
+			}
+			return nil
+		},
+	}
+
+	go func() {
+		for {
+			rawConn, err := rawLis.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				tlsConn := tls.Server(c, tlsCfg)
+				if err := tlsConn.Handshake(); err != nil {
+					_ = c.Close()
+					return
+				}
+				cs := tlsConn.ConnectionState()
+				if cs.Version == tls.VersionTLS13 {
+					h.sawTLS13.Add(1)
+				}
+				if cs.NegotiatedProtocol == "" {
+					h.sawEmptyALPN.Add(1)
+				}
+				sni := strings.ToLower(cs.ServerName)
+				if !strings.HasSuffix(sni, handoff.Suffix) {
+					h.rejectedConns.Add(1)
+					_ = tlsConn.Close()
+					return
+				}
+				rkey := strings.TrimSuffix(sni, handoff.Suffix)
+				h.mu.Lock()
+				fiberID, ok := h.byRoutingKey[rkey]
+				h.mu.Unlock()
+				if !ok {
+					h.rejectedConns.Add(1)
+					_ = tlsConn.Close()
+					return
+				}
+				var connReqs atomic.Int32
+				srv := &http.Server{
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						n := connReqs.Add(1)
+						if r.URL.Path == "/pkg.Handoff/Echo" {
+							w.Header().Set("Content-Type", "application/grpc")
+							w.Header().Set("Trailer", "Grpc-Status")
+							w.WriteHeader(http.StatusOK)
+							_, _ = fmt.Fprintf(w, "h2c:%s:%s:proto=%d", h.grantUID, fiberID, r.ProtoMajor)
+							w.(http.Flusher).Flush()
+							w.Header().Set("Grpc-Status", "0")
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprintf(w, `{"grant":%q,"fiber":%q,"sni":%q,"host":%q,"connReq":%d}`, h.grantUID, fiberID, sni, r.Host, n)
+					}),
+				}
+				srv.Protocols = new(http.Protocols)
+				srv.Protocols.SetHTTP1(true)
+				srv.Protocols.SetUnencryptedHTTP2(true)
+				_ = srv.Serve(&singleConnListener{conn: struct{ net.Conn }{Conn: tlsConn}})
+			}(rawConn)
+		}
+	}()
+	t.Cleanup(func() { _ = rawLis.Close() })
+	return h
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type singleConnListener struct {
+	once sync.Once
+	conn net.Conn
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	var c net.Conn
+	l.once.Do(func() { c = l.conn })
+	if c != nil {
+		return c, nil
+	}
+	return nil, io.EOF
+}
+
+func (l *singleConnListener) Close() error   { return nil }
+func (l *singleConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+func (h *e2eHandoffHome) WatchSnapshot(grantUID string) (consumer.Status, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return consumer.Status{
+		GrantUID: grantUID,
+		Running:  uint32(h.running),
+		Latest:   consumer.Fence{GrantUID: grantUID, Epoch: 1, Seq: h.seq},
+	}, true
+}
+
+func (h *e2eHandoffHome) Clone(ctx context.Context, _, session string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	fiberdintegration.RecordCloneServerCertPEM(ctx, string(h.id.CertPEM))
+	fiberdintegration.RecordCloneCallerCert(ctx, h.callerCert)
+	if session != "" {
+		if existingID, ok := h.sessions[session]; ok {
+			h.attaches++
+			var idx int
+			_, _ = fmt.Sscanf(existingID, "fiber-%d", &idx)
+			rkey := fmt.Sprintf("rk%s%016d", strings.ReplaceAll(h.grantUID, "-", ""), idx)
+			return consumer.Fiber{
+				ID:              existingID,
+				Endpoint:        "tcp://" + h.endpoint,
+				Kind:            consumer.Attach,
+				RoutingKey:      rkey,
+				ServerKeySHA256: h.id.KeySHA256,
+				Fence:           consumer.Fence{GrantUID: h.grantUID, Epoch: 1, Seq: h.seq},
+			}, nil
+		}
+	}
+	h.clones++
+	h.running++
+	h.seq++
+	fiberID := fmt.Sprintf("fiber-%d", h.clones)
+	rkey := fmt.Sprintf("rk%s%016d", strings.ReplaceAll(h.grantUID, "-", ""), h.clones)
+	h.byRoutingKey[rkey] = fiberID
+	h.sessions[fiberID] = fiberID
+	if session != "" {
+		h.sessions[session] = fiberID
+	}
+	return consumer.Fiber{
+		ID:              fiberID,
+		Endpoint:        "tcp://" + h.endpoint,
+		Kind:            consumer.Create,
+		RoutingKey:      rkey,
+		ServerKeySHA256: h.id.KeySHA256,
+		Fence:           consumer.Fence{GrantUID: h.grantUID, Epoch: 1, Seq: h.seq},
+	}, nil
+}
+
+func (h *e2eHandoffHome) Release(_ context.Context, id string, forget bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if forget {
+		if h.running > 0 {
+			h.running--
+		}
+		h.seq++
+		delete(h.sessions, id)
+	}
+	return nil
+}
+
+type multiGrantResolver struct {
+	homes map[string]*e2eHandoffHome
+}
+
+func (m multiGrantResolver) Resolve(_ context.Context, _, name string) (fiberdintegration.HomeGrant, error) {
+	h, ok := m.homes[name]
+	if !ok {
+		return fiberdintegration.HomeGrant{}, fmt.Errorf("unknown revision %s", name)
+	}
+	return fiberdintegration.HomeGrant{
+		UID:       h.grantUID,
+		Token:     "tok-" + h.grantUID,
+		MaxFibers: 8,
+		Client:    h,
+	}, nil
+}
+
+func (m multiGrantResolver) Forget(string, string, string) {}
+func (m multiGrantResolver) Retain(map[string]bool)        {}
+func (m multiGrantResolver) Close() error                  { return nil }
+
+func buildStaticDNSRelayBinary(t *testing.T, outPath string) {
+	t.Helper()
+	srcDir := t.TempDir()
+	src := `package main
+import (
+	"io"
+	"net"
+	"os"
+	"time"
+)
+func main() {
+	target := os.Args[1]
+	tcpLis, err := net.Listen("tcp", "127.0.0.1:53")
+	if err != nil { panic(err) }
+	udpLis, err := net.ListenPacket("udp", "127.0.0.1:53")
+	if err != nil { panic(err) }
+	go func() {
+		for {
+			c, err := tcpLis.Accept()
+			if err != nil { return }
+			go func(in net.Conn) {
+				defer in.Close()
+				up, err := net.DialTimeout("tcp", target, 2*time.Second)
+				if err != nil { return }
+				defer up.Close()
+				go io.Copy(up, in)
+				io.Copy(in, up)
+			}(c)
+		}
+	}()
+	buf := make([]byte, 4096)
+	for {
+		n, clientAddr, err := udpLis.ReadFrom(buf)
+		if err != nil { return }
+		pkt := append([]byte(nil), buf[:n]...)
+		go func(q []byte, addr net.Addr) {
+			up, err := net.DialTimeout("udp", target, 2*time.Second)
+			if err != nil { return }
+			defer up.Close()
+			_ = up.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := up.Write(q); err != nil { return }
+			rbuf := make([]byte, 4096)
+			rn, err := up.Read(rbuf)
+			if err != nil { return }
+			_, _ = udpLis.WriteTo(rbuf[:rn], addr)
+		}(pkt, clientAddr)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module dnsrelay\ngo 1.23\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "build", "-o", outPath, ".")
+	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build dns-relay: %v\n%s", err, out)
+	}
+	if err := os.Chmod(outPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
+	hostIP := hostNonLoopbackIP(t)
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCertPEM, clientKeyPEM, callerPair := generateTestClientKeyPair(t, priv, "system:serviceaccount:lampyr-system:fiber-router", 1)
+
+	cfgDir := t.TempDir()
+	if err := os.Chmod(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcCert := filepath.Join(cfgDir, "src-client.crt")
+	srcKey := filepath.Join(cfgDir, "src-client.key")
+	if err := os.WriteFile(srcCert, clientCertPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcKey, clientKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	home1 := startE2EHandoffHome(t, hostIP, 11, "g1", callerPair)
+	home2 := startE2EHandoffHome(t, hostIP, 77, "g2", callerPair)
+
+	routesDir := t.TempDir()
+	for _, rev := range []fiberdintegration.RevisionRoute{
+		{
+			Kind:      "revision",
+			Namespace: "default",
+			Revision:  "fresh-handoff",
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionFresh},
+			Handoff:   true,
+			Timeout:   "30s",
+			Routed:    true,
+		},
+		{
+			Kind:      "revision",
+			Namespace: "default",
+			Revision:  "reuse-handoff",
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+			Handoff:   true,
+			Timeout:   "30s",
+			Routed:    true,
+		},
+		{
+			Kind:      "revision",
+			Namespace: "default",
+			Revision:  "h2c-handoff",
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+			H2C:       true,
+			Handoff:   true,
+			Timeout:   "30s",
+			Routed:    true,
+		},
+	} {
+		raw, _ := json.Marshal(rev)
+		if err := os.WriteFile(filepath.Join(routesDir, rev.Revision+".json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	router, err := fiberdintegration.NewRouter(multiGrantResolver{
+		homes: map[string]*e2eHandoffHome{
+			"fresh-handoff": home1,
+			"reuse-handoff": home1,
+			"h2c-handoff":   home2, // distinct Home Pod identity discovered dynamically on first request!
+		},
+	}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.CacheReuseEndpoints = true
+	t.Cleanup(func() { _ = router.Close() })
+
+	dns := NewHandoffDNS(nil)
+	if err := dns.Start(hostIP + ":0"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dns.Close() })
+
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(cfgDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tlsStore.StartBridge(hostIP+":0", router.DialFiberWithCert); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tlsStore.Close() })
+
+	extProcLis, err := net.Listen("tcp", hostIP+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsLis, err := net.Listen("tcp", hostIP+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeLis, err := net.Listen("tcp", hostIP+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeSrv := &http.Server{Handler: router.ProbeHandler()}
+	go func() { _ = probeSrv.Serve(probeLis) }()
+	t.Cleanup(func() { _ = probeSrv.Close() })
+
+	rules := []RouteRule{
+		{
+			ID:         "fresh-ho",
+			External:   true,
+			Hostnames:  []string{"fresh-ho.default.localhost"},
+			PathPrefix: "/",
+			Splits: []WeightedSplit{{
+				Namespace: "default",
+				Revision:  "fresh-handoff",
+				Handoff:   true,
+				Percent:   100,
+			}},
+			Timeout: 30 * time.Second,
+		},
+		{
+			ID:         "reuse-ho",
+			External:   true,
+			Hostnames:  []string{"reuse-ho.default.localhost"},
+			PathPrefix: "/",
+			Splits: []WeightedSplit{{
+				Namespace: "default",
+				Revision:  "reuse-handoff",
+				Reuse:     true,
+				Handoff:   true,
+				Percent:   100,
+			}},
+			Timeout: 30 * time.Second,
+		},
+		{
+			ID:         "h2c-ho",
+			External:   false,
+			Hostnames:  []string{"h2c-ho.default.svc.cluster.local"},
+			PathPrefix: "/",
+			Splits: []WeightedSplit{{
+				Namespace: "default",
+				Revision:  "h2c-handoff",
+				H2C:       true,
+				Reuse:     true,
+				Handoff:   true,
+				Percent:   100,
+			}},
+			Timeout: 30 * time.Second,
+			H2C:     true,
+		},
+	}
+	table := NewTable()
+	table.Replace(rules)
+
+	httpPort := freeTCPPort(t)
+	internalPort := freeTCPPort(t)
+	adminPort := freeTCPPort(t)
+	statsPort := freeTCPPort(t)
+	readyPort := freeTCPPort(t)
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+
+	writeAndProbe := func(ctx context.Context, waitReady bool) error {
+		hcfg := tlsStore.Config()
+		hcfg.DNSEnabled = true
+		baseOpts := ConfigOptions{
+			AdminAddr:       fmt.Sprintf("127.0.0.1:%d", adminPort),
+			StatsAddr:       fmt.Sprintf("0.0.0.0:%d", statsPort),
+			ReadinessAddr:   fmt.Sprintf("0.0.0.0:%d", readyPort),
+			HTTPPort:        httpPort,
+			InternalPort:    internalPort,
+			ExtProcAddr:     extProcLis.Addr().String(),
+			WebSocketAddr:   wsLis.Addr().String(),
+			RouterProbeAddr: probeLis.Addr().String(),
+			Handoff:         &hcfg,
+		}
+		seed, err := RenderConfig(baseOpts, rules)
+		if err != nil {
+			return err
+		}
+		gen := ConfigGeneration(seed)
+		baseOpts.Generation = gen
+		rendered, err := RenderConfig(baseOpts, rules)
+		if err != nil {
+			return err
+		}
+		if _, err := WriteAtomic(cfgPath, rendered); err != nil {
+			return err
+		}
+		if !waitReady {
+			return nil
+		}
+		ctrl := &Controller{
+			ReadinessURL:       fmt.Sprintf("http://127.0.0.1:%d/healthz/ready", readyPort),
+			GenerationProbeURL: fmt.Sprintf("http://127.0.0.1:%d", internalPort),
+			ProbeWaitTimeout:   10 * time.Second,
+		}
+		return ctrl.waitAgentgatewayReady(ctx, gen)
+	}
+	if err := writeAndProbe(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	var writeMu sync.Mutex
+	tlsStore.OnReload = func(ctx context.Context) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeAndProbe(ctx, true)
+	}
+
+	grpcSrv := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(grpcSrv, &ExtProcServer{
+		Router:     router,
+		Table:      table,
+		HandoffDNS: dns,
+		HandoffTLS: tlsStore,
+	})
+	go func() { _ = grpcSrv.Serve(extProcLis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	wsSrv := &http.Server{Handler: &WebSocketHandler{Router: router, Table: table}}
+	go func() { _ = wsSrv.Serve(wsLis) }()
+	t.Cleanup(func() { _ = wsSrv.Close() })
+
+	srcResolvPath := filepath.Join(cfgDir, "src-resolv.conf")
+	if err := os.WriteFile(srcResolvPath, []byte("search lampyr-system.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolvPath := filepath.Join(cfgDir, "resolv.conf")
+	if err := WriteAgentgatewayResolvConf(srcResolvPath, resolvPath, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	relayBin := filepath.Join(cfgDir, "dns-relay")
+	buildStaticDNSRelayBinary(t, relayBin)
+
+	const image = "cr.agentgateway.dev/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695"
+	userSpec := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	if out, err := exec.Command("docker", "run", "--rm", "-u", userSpec, "-v", cfgDir+":"+cfgDir+":ro", image, "-f", cfgPath, "--validate-only").CombinedOutput(); err != nil {
+		rawCfg, _ := os.ReadFile(cfgPath)
+		t.Fatalf("validate-only failed: %v\n%s\nconfig:\n%s", err, out, rawCfg)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dnsName := fmt.Sprintf("agw-dns-%d", time.Now().UnixNano())
+	agwName := fmt.Sprintf("agw-ho-%d", time.Now().UnixNano())
+
+	var agwLogs syncLogBuffer
+	var dnsStderr syncLogBuffer
+
+	// Container 1 reproduces the Pod network namespace: safe sysctl
+	// net.ipv4.ip_unprivileged_port_start=0 + non-root listener on 127.0.0.1:53.
+	dnsCmd := exec.CommandContext(
+		ctx, "docker", "run", "--rm", "--name", dnsName,
+		"--sysctl", "net.ipv4.ip_unprivileged_port_start=0",
+		"-u", userSpec,
+		"-p", fmt.Sprintf("127.0.0.1:%d:%d", httpPort, httpPort),
+		"-p", fmt.Sprintf("127.0.0.1:%d:%d", internalPort, internalPort),
+		"-p", fmt.Sprintf("127.0.0.1:%d:%d", readyPort, readyPort),
+		"-v", cfgDir+":"+cfgDir+":ro",
+		"--entrypoint", relayBin,
+		image, dns.Addr(),
+	)
+	dnsCmd.Stderr = &dnsStderr
+	if err := dnsCmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		cancel()
+		_ = exec.Command("docker", "rm", "-f", agwName).Run()
+		_ = exec.Command("docker", "rm", "-f", dnsName).Run()
+	})
+
+	// Wait briefly for dnsName container to exist before joining its network ns.
+	time.Sleep(300 * time.Millisecond)
+	agwCmd := exec.CommandContext(
+		ctx, "docker", "run", "--rm", "--name", agwName,
+		"--network=container:"+dnsName,
+		"-u", userSpec,
+		"-e", "RUST_LOG=debug",
+		"-v", cfgDir+":"+cfgDir+":ro",
+		"-v", resolvPath+":/etc/resolv.conf:ro",
+		image, "-f", cfgPath,
+	)
+	agwCmd.Stdout = &agwLogs
+	agwCmd.Stderr = &agwLogs
+	if err := agwCmd.Start(); err != nil {
+		t.Fatalf("start agentgateway: %v (dns stderr: %s)", err, dnsStderr.String())
+	}
+
+	if err := writeAndProbe(context.Background(), true); err != nil {
+		t.Fatalf("agentgateway did not become ready: %v\nagw logs:\n%s\ndns stderr:\n%s", err, agwLogs.String(), dnsStderr.String())
+	}
+
+	// 1. Cold Request #1 on unseeded home1 succeeds immediately via bootstrap TLS
+	// bridge while roots-<hash>.pem reloads in background; wait for confirmation
+	// and verify subsequent requests bypass the bridge completely (zero-loopback)
+	// while preserving the downstream Host header!
+	for i := 1; i <= 3; i++ {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/hello", httpPort), nil)
+		req.Host = "fresh-ho.default.localhost"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("fresh HANDOFF GET #%d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		want := fmt.Sprintf(`"fiber":"fiber-%d"`, i)
+		if resp.StatusCode != http.StatusOK ||
+			!strings.Contains(string(body), want) ||
+			!strings.Contains(string(body), `"host":"fresh-ho.default.localhost"`) {
+			t.Fatalf("fresh HANDOFF #%d = %d %s, want %s and preserved Host\nagw logs:\n%s", i, resp.StatusCode, body, want, agwLogs.String())
+		}
+		if i == 1 {
+			confirmDeadline := time.Now().Add(5 * time.Second)
+			for !tlsStore.IsTrustedConfirmedAt(string(home1.id.CertPEM), time.Now()) {
+				if time.Now().After(confirmDeadline) {
+					t.Fatal("timed out waiting for async home1 trust confirmation")
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+	}
+
+	// 2. Zero-loopback reuse HANDOFF: 5 sequential requests reuse the SAME direct
+	// agentgateway -> Home Pod TLS 1.3 splice (`connReq` increments 1..5 on the
+	// same fiber) with ZERO bridge hops and ZERO Clone(ATTACH) RPCs!
+	bridgeBeforeReuse := tlsStore.BridgeConns.Load()
+	home1.mu.Lock()
+	clonesBeforeReuse := home1.clones
+	attachesBeforeReuse := home1.attaches
+	home1.mu.Unlock()
+	for i := 1; i <= 5; i++ {
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/reuse", httpPort), nil)
+		req.Host = "reuse-ho.default.localhost"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("reuse HANDOFF GET #%d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		wantConnReq := fmt.Sprintf(`"connReq":%d`, i)
+		if resp.StatusCode != http.StatusOK ||
+			!strings.Contains(string(body), wantConnReq) ||
+			!strings.Contains(string(body), `"host":"reuse-ho.default.localhost"`) {
+			t.Fatalf("reuse HANDOFF #%d = %d %s, want %s and preserved Host", i, resp.StatusCode, body, wantConnReq)
+		}
+	}
+	if gotBridgeDelta := tlsStore.BridgeConns.Load() - bridgeBeforeReuse; gotBridgeDelta != 0 {
+		t.Fatalf("warm reuse HANDOFF used %d bridge connections, want 0 (direct zero-loopback)", gotBridgeDelta)
+	}
+	home1.mu.Lock()
+	clonesDelta := home1.clones - clonesBeforeReuse
+	attachesDelta := home1.attaches - attachesBeforeReuse
+	home1.mu.Unlock()
+	if clonesDelta != 1 || attachesDelta != 0 {
+		t.Fatalf("reuse HANDOFF clonesDelta=%d attachesDelta=%d, want 1 and 0", clonesDelta, attachesDelta)
+	}
+
+	// 3. Cold + warm zero-loopback h2c HANDOFF to a SECOND Home Pod (`home2` with
+	// distinct `*.fiberd` Ed25519 identity): Request #1 succeeds immediately while
+	// triggering async reload, and Request #2 runs zero-loopback direct HTTP/2
+	// prior-knowledge + trailers inside raw TLS 1.3 splice (empty ALPN)!
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	h2cClient := &http.Client{
+		Transport: &http.Transport{Protocols: h2cProtocols},
+		Timeout:   5 * time.Second,
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		bridgeBeforeH2C := tlsStore.BridgeConns.Load()
+		grpcReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/pkg.Handoff/Echo", internalPort), http.NoBody)
+		grpcReq.Host = "h2c-ho.default.svc.cluster.local"
+		grpcReq.Header.Set("Content-Type", "application/grpc")
+		grpcResp, err := h2cClient.Do(grpcReq)
+		if err != nil {
+			t.Fatalf("h2c HANDOFF POST #%d: %v\nagw logs:\n%s", attempt, err, agwLogs.String())
+		}
+		grpcBody, _ := io.ReadAll(grpcResp.Body)
+		_ = grpcResp.Body.Close()
+		if grpcResp.StatusCode != http.StatusOK || string(grpcBody) != "h2c:g2:fiber-1:proto=2" {
+			t.Fatalf("h2c HANDOFF #%d = %d %q, want 200 h2c:g2:fiber-1:proto=2\nagw logs:\n%s", attempt, grpcResp.StatusCode, grpcBody, agwLogs.String())
+		}
+		if gotTrailer := grpcResp.Trailer.Get("Grpc-Status"); gotTrailer != "0" {
+			t.Fatalf("h2c HANDOFF #%d Grpc-Status trailer = %q, want 0", attempt, gotTrailer)
+		}
+		if attempt == 1 {
+			confirmDeadline := time.Now().Add(5 * time.Second)
+			for !tlsStore.IsTrustedConfirmedAt(string(home2.id.CertPEM), time.Now()) {
+				if time.Now().After(confirmDeadline) {
+					t.Fatal("timed out waiting for async home2 trust confirmation")
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		} else if gotBridgeDelta := tlsStore.BridgeConns.Load() - bridgeBeforeH2C; gotBridgeDelta != 0 {
+			t.Fatalf("warm h2c HANDOFF used %d bridge connections, want 0 (direct zero-loopback)", gotBridgeDelta)
+		}
+	}
+
+	if home1.rejectedConns.Load() != 0 || home2.rejectedConns.Load() != 0 {
+		t.Fatalf("rejected handoff connections: home1=%d home2=%d", home1.rejectedConns.Load(), home2.rejectedConns.Load())
+	}
+	if home1.sawTLS13.Load() == 0 || home2.sawTLS13.Load() == 0 {
+		t.Fatalf("expected TLS 1.3 handshakes on both homes: home1=%d home2=%d", home1.sawTLS13.Load(), home2.sawTLS13.Load())
+	}
+	if home2.sawEmptyALPN.Load() == 0 {
+		t.Fatalf("expected empty ALPN on h2c HANDOFF TLS 1.3 splice, got 0")
 	}
 }

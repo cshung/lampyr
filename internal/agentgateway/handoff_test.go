@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+package agentgateway
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Azure/fiberd/pkg/handoff"
+	consumer "github.com/Azure/fiberd/sdk/go/client"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
+	"github.com/hyperlight-dev/lampyr/internal/project"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/structpb"
+	"gopkg.in/yaml.v3"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
+	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
+)
+
+func buildTestDNSQuery(t *testing.T, id uint16, qname string, qtype uint16) []byte {
+	t.Helper()
+	msg := make([]byte, 12)
+	binary.BigEndian.PutUint16(msg[0:2], id)
+	binary.BigEndian.PutUint16(msg[2:4], 0x0100) // RD=1
+	binary.BigEndian.PutUint16(msg[4:6], 1)      // QDCOUNT=1
+	for _, label := range strings.Split(strings.TrimSuffix(qname, "."), ".") {
+		msg = append(msg, byte(len(label)))
+		msg = append(msg, label...)
+	}
+	msg = append(msg, 0)
+	msg = binary.BigEndian.AppendUint16(msg, qtype)
+	msg = binary.BigEndian.AppendUint16(msg, dnsClassIN)
+	return msg
+}
+
+func generateTestClientKeyPair(t *testing.T, priv *ecdsa.PrivateKey, cn string, serial int64) ([]byte, []byte, tls.Certificate) {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certPEM, keyPEM, pair
+}
+
+func newTestGrantServerIdentity(t *testing.T, seedByte byte, grantUID string) (handoff.Identity, string) {
+	t.Helper()
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = seedByte + byte(i)
+	}
+	id, err := handoff.Derive(key, grantUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, id.KeySHA256
+}
+
+func TestHandoffDNSUDPAndTCPAndUpstreamForward(t *testing.T) {
+	// Mock upstream CoreDNS returning TC=1 on UDP and a full answer on TCP.
+	upTCP, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upTCP.Close()
+	upUDP, err := net.ListenPacket("udp", upTCP.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upUDP.Close()
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := upUDP.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n >= 12 {
+				resp := append([]byte(nil), buf[:n]...)
+				binary.BigEndian.PutUint16(resp[2:4], 0x8380^0x0300|0x0200) // QR=1, TC=1, RCODE=0
+				_, _ = upUDP.WriteTo(resp, addr)
+			}
+		}
+	}()
+	go func() {
+		for {
+			c, err := upTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var lenBuf [2]byte
+				if _, err := conn.Read(lenBuf[:]); err != nil {
+					return
+				}
+				qlen := int(binary.BigEndian.Uint16(lenBuf[:]))
+				q := make([]byte, qlen)
+				if _, err := conn.Read(q); err != nil {
+					return
+				}
+				resp := append([]byte(nil), q...)
+				binary.BigEndian.PutUint16(resp[2:4], 0x8180)
+				binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT=1
+				resp = append(resp, 0xc0, 0x0c)
+				resp = binary.BigEndian.AppendUint16(resp, dnsTypeA)
+				resp = binary.BigEndian.AppendUint16(resp, dnsClassIN)
+				resp = binary.BigEndian.AppendUint32(resp, 30)
+				resp = binary.BigEndian.AppendUint16(resp, 4)
+				resp = append(resp, 10, 96, 0, 10)
+				var outLen [2]byte
+				binary.BigEndian.PutUint16(outLen[:], uint16(len(resp)))
+				_, _ = conn.Write(append(outLen[:], resp...))
+			}(c)
+		}
+	}()
+
+	dns := NewHandoffDNS([]string{upTCP.Addr().String()})
+	if err := dns.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+
+	rkey := "k7m2p9x4v8n1q5w3r6t0y2u4i"
+	if err := dns.Register(rkey, "10.244.1.42", time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	udpClient, err := net.Dial("udp", dns.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpClient.Close()
+
+	// 1. A lookup for registered .fiberd returns NOERROR with 10.244.1.42
+	if _, err := udpClient.Write(buildTestDNSQuery(t, 0x1111, strings.ToUpper(rkey)+".FIBERD", dnsTypeA)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	n, err := udpClient.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRcode := binary.BigEndian.Uint16(buf[2:4]) & 0x000f; gotRcode != dnsRcodeNoError {
+		t.Fatalf("A rcode = %d, want 0", gotRcode)
+	}
+	if gotAn := binary.BigEndian.Uint16(buf[6:8]); gotAn != 1 {
+		t.Fatalf("A ancount = %d, want 1", gotAn)
+	}
+	if gotIP := net.IP(buf[n-4 : n]).String(); gotIP != "10.244.1.42" {
+		t.Fatalf("A IP = %s, want 10.244.1.42", gotIP)
+	}
+
+	// 2. AAAA lookup for IPv4-registered .fiberd returns RFC 2308 NODATA (NOERROR, ancount=0)
+	if _, err := udpClient.Write(buildTestDNSQuery(t, 0x2222, rkey+".fiberd", dnsTypeAAAA)); err != nil {
+		t.Fatal(err)
+	}
+	n, err = udpClient.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRcode := binary.BigEndian.Uint16(buf[2:4]) & 0x000f; gotRcode != dnsRcodeNoError {
+		t.Fatalf("AAAA rcode = %d, want NOERROR NODATA", gotRcode)
+	}
+	if gotAn := binary.BigEndian.Uint16(buf[6:8]); gotAn != 0 || n == 0 {
+		t.Fatalf("AAAA ancount = %d, want 0", gotAn)
+	}
+
+	// 3. Unknown .fiberd returns NXDOMAIN locally without upstream forwarding
+	if _, err := udpClient.Write(buildTestDNSQuery(t, 0x3333, "missing.fiberd", dnsTypeA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udpClient.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	if gotRcode := binary.BigEndian.Uint16(buf[2:4]) & 0x000f; gotRcode != dnsRcodeNXDomain {
+		t.Fatalf("missing .fiberd rcode = %d, want NXDOMAIN", gotRcode)
+	}
+
+	// 4. Search-domain expansion `<rk>.fiberd.<search>` returns immediate local NXDOMAIN
+	if _, err := udpClient.Write(buildTestDNSQuery(t, 0x4440, rkey+".fiberd.lampyr-system.svc.cluster.local", dnsTypeA)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udpClient.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	if gotRcode := binary.BigEndian.Uint16(buf[2:4]) & 0x000f; gotRcode != dnsRcodeNXDomain {
+		t.Fatalf("search-expanded .fiberd rcode = %d, want NXDOMAIN", gotRcode)
+	}
+
+	// 5. Non-.fiberd forwards to upstream UDP preserving TC=1, and TCP query forwards over TCP
+	if _, err := udpClient.Write(buildTestDNSQuery(t, 0x4444, "kubernetes.default.svc.cluster.local", dnsTypeA)); err != nil {
+		t.Fatal(err)
+	}
+	n, err = udpClient.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.BigEndian.Uint16(buf[2:4])&0x0200 == 0 || n < 12 {
+		t.Fatalf("expected TC=1 preserved on UDP reply, flags=0x%04x", binary.BigEndian.Uint16(buf[2:4]))
+	}
+	tcpClient, err := net.Dial("tcp", dns.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpClient.Close()
+	tcpQ := buildTestDNSQuery(t, 0x4445, "kubernetes.default.svc.cluster.local", dnsTypeA)
+	var qLen [2]byte
+	binary.BigEndian.PutUint16(qLen[:], uint16(len(tcpQ)))
+	if _, err := tcpClient.Write(append(qLen[:], tcpQ...)); err != nil {
+		t.Fatal(err)
+	}
+	var rLen [2]byte
+	if _, err := tcpClient.Read(rLen[:]); err != nil {
+		t.Fatal(err)
+	}
+	tcpResp := make([]byte, binary.BigEndian.Uint16(rLen[:]))
+	if _, err := tcpClient.Read(tcpResp); err != nil {
+		t.Fatal(err)
+	}
+	if gotAn := binary.BigEndian.Uint16(tcpResp[6:8]); gotAn != 1 {
+		t.Fatalf("forwarded TCP ancount = %d, want 1", gotAn)
+	}
+	if gotIP := net.IP(tcpResp[len(tcpResp)-4:]).String(); gotIP != "10.96.0.10" {
+		t.Fatalf("forwarded TCP IP = %s, want 10.96.0.10", gotIP)
+	}
+
+	// 6. ParseResolvConfServers & WriteAgentgatewayResolvConf (rewrites ndots:5 -> ndots:1)
+	tmp := t.TempDir()
+	srcResolv := filepath.Join(tmp, "src-resolv.conf")
+	dstResolv := filepath.Join(tmp, "dst-resolv.conf")
+	if err := os.WriteFile(srcResolv, []byte("nameserver 127.0.0.1\nnameserver 10.96.0.10\nsearch lampyr-system.svc.cluster.local svc.cluster.local\noptions ndots:5 timeout:2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	servers, err := ParseResolvConfServers(srcResolv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 1 || servers[0] != "10.96.0.10:53" {
+		t.Fatalf("ParseResolvConfServers = %v, want [10.96.0.10:53]", servers)
+	}
+	if err := WriteAgentgatewayResolvConf(srcResolv, dstResolv, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	rewritten, err := os.ReadFile(dstResolv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rewritten), "nameserver 127.0.0.1\n") ||
+		!strings.Contains(string(rewritten), "nameserver 10.96.0.10\n") ||
+		!strings.Contains(string(rewritten), "search lampyr-system.svc.cluster.local") ||
+		!strings.Contains(string(rewritten), "options ndots:1 timeout:2\n") {
+		t.Fatalf("unexpected rewritten resolv.conf:\n%s", rewritten)
+	}
+}
+
+func TestHandoffTLSStoreMaterializeReloadAndBoundedEviction(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDir := t.TempDir()
+	outDir := filepath.Join(t.TempDir(), "handoff-tls")
+	cert1, key1, _ := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(srcDir, "tls.crt")
+	srcKey := filepath.Join(srcDir, "tls.key")
+	if err := os.WriteFile(srcCert, cert1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcKey, key1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewHandoffTLSStore(outDir, srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initCfg := store.Config()
+	for _, p := range []string{initCfg.CertFile, initCfg.KeyFile} {
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %o, want 0600", p, st.Mode().Perm())
+		}
+	}
+
+	var reloadCalls atomic.Int32
+	var failNextReload atomic.Bool
+	store.OnReload = func(context.Context) error {
+		reloadCalls.Add(1)
+		if failNextReload.Load() {
+			return errors.New("gateway busy")
+		}
+		return nil
+	}
+
+	srv1, _ := newTestGrantServerIdentity(t, 1, "grant-1")
+	failNextReload.Store(true)
+	if err := store.EnsureTrusted(context.Background(), string(srv1.CertPEM)); err == nil {
+		t.Fatal("expected EnsureTrusted error when OnReload fails")
+	}
+	// Failed reload must NOT mark srv1 confirmed; retry must invoke OnReload again.
+	failNextReload.Store(false)
+	if err := store.EnsureTrusted(context.Background(), string(srv1.CertPEM)); err != nil {
+		t.Fatalf("retry EnsureTrusted: %v", err)
+	}
+	if got := reloadCalls.Load(); got != 2 {
+		t.Fatalf("reloadCalls = %d, want 2", got)
+	}
+	// Cached hit must not invoke OnReload.
+	if err := store.EnsureTrusted(context.Background(), string(srv1.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloadCalls.Load(); got != 2 {
+		t.Fatalf("cached EnsureTrusted invoked OnReload: got %d", got)
+	}
+
+	// Concurrent MarkGenerationConfirmed vs EnsureTrusted must never delete active rootPath
+	var cwg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		idx := g
+		cwg.Go(func() {
+			srvC, _ := newTestGrantServerIdentity(t, byte(50+idx), fmt.Sprintf("conc-grant-%d", idx))
+			_ = store.EnsureTrusted(context.Background(), string(srvC.CertPEM))
+			store.MarkGenerationConfirmed(store.Config())
+		})
+	}
+	cwg.Wait()
+	activeCfg := store.Config()
+	if _, err := os.Stat(activeCfg.RootFile); err != nil {
+		t.Fatalf("active RootFile %s deleted during concurrent prune: %v", activeCfg.RootFile, err)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootFiles := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "roots-") {
+			rootFiles++
+		}
+	}
+	if rootFiles != 1 {
+		t.Fatalf("retained roots-*.pem files = %d, want 1 after confirmation", rootFiles)
+	}
+}
+
+func TestRenderConfigHandoffBackendTLSAndMixedSplitFallback(t *testing.T) {
+	opts := ConfigOptions{
+		ExtProcAddr:   "127.0.0.1:18080",
+		WebSocketAddr: "127.0.0.1:18081",
+		Handoff: &HandoffTLSConfig{
+			CertFile:   "/var/run/lampyr-gateway/handoff-tls/tls-aaa.crt",
+			KeyFile:    "/var/run/lampyr-gateway/handoff-tls/tls-aaa.key",
+			RootFile:   "/var/run/lampyr-gateway/handoff-tls/roots-bbb.pem",
+			DNSEnabled: true,
+		},
+	}
+	rules := []RouteRule{
+		{
+			ID:         "handoff-reuse",
+			External:   true,
+			Hostnames:  []string{"reuse-handoff.default.localhost"},
+			PathPrefix: "/",
+			Splits: []WeightedSplit{{
+				Namespace: "default",
+				Revision:  "app-00002",
+				Reuse:     true,
+				Handoff:   true,
+				Percent:   100,
+			}},
+		},
+		{
+			ID:         "direct-reuse",
+			External:   true,
+			Hostnames:  []string{"reuse-direct.default.localhost"},
+			PathPrefix: "/",
+			Splits: []WeightedSplit{{
+				Namespace: "default",
+				Revision:  "app-00001",
+				Reuse:     true,
+				Handoff:   false,
+				Percent:   100,
+			}},
+		},
+		{
+			ID:         "canary-mixed",
+			External:   true,
+			Hostnames:  []string{"canary.default.localhost"},
+			PathPrefix: "/",
+			Splits: []WeightedSplit{
+				{Namespace: "default", Revision: "app-00001", Handoff: false, Percent: 50},
+				{Namespace: "default", Revision: "app-00002", Handoff: true, Percent: 50},
+			},
+		},
+	}
+	rendered, err := RenderConfig(opts, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(rendered, &doc); err != nil {
+		t.Fatal(err)
+	}
+	rawJSON, _ := json.Marshal(doc)
+	text := string(rawJSON)
+
+	// 1. handoff-reuse uses zero-loopback dynamic extproc.fiberTarget + backendTLS
+	if !strings.Contains(text, `"insecureHost":true`) || !strings.Contains(text, `roots-bbb.pem"`) {
+		t.Fatalf("expected backendTLS policy in rendered config:\n%s", rendered)
+	}
+	routes := doc["routes"].([]any)
+	foundHandoffDynamic := false
+	foundCanaryLocal := false
+	foundDirectReuseLocal := false
+	for _, rawRoute := range routes {
+		rm := rawRoute.(map[string]any)
+		name, _ := rm["name"].(string)
+		backends, _ := rm["backends"].([]any)
+		if len(backends) == 0 {
+			continue
+		}
+		bm := backends[0].(map[string]any)
+		switch name {
+		case "handoff-reuse":
+			if _, ok := bm["dynamic"]; !ok {
+				t.Fatalf("handoff-reuse should use dynamic extproc.fiberTarget, got %#v", bm)
+			}
+			pol := bm["policies"].(map[string]any)
+			btls := pol["backendTLS"].(map[string]any)
+			if btls["cert"] != opts.Handoff.CertFile || btls["root"] != opts.Handoff.RootFile || btls["insecureHost"] != true {
+				t.Fatalf("unexpected backendTLS policy: %#v", btls)
+			}
+			foundHandoffDynamic = true
+		case "direct-reuse":
+			if bm["host"] != opts.WebSocketAddr {
+				t.Fatalf("direct-reuse should use WebSocketAddr local proxy, got %#v", bm)
+			}
+			foundDirectReuseLocal = true
+		case "canary-mixed":
+			if bm["host"] != opts.WebSocketAddr {
+				t.Fatalf("canary-mixed (direct+handoff) should fall back to WebSocketAddr local proxy, got %#v", bm)
+			}
+			foundCanaryLocal = true
+		}
+	}
+	if !foundHandoffDynamic || !foundDirectReuseLocal || !foundCanaryLocal {
+		t.Fatalf("missing expected routes: handoff=%v directReuse=%v canary=%v", foundHandoffDynamic, foundDirectReuseLocal, foundCanaryLocal)
+	}
+
+	// When DNSEnabled is false (-handoff-dns-listen=""), handoff routes must
+	// fall back to WebSocketAddr rather than emitting unresolvable .fiberd targets.
+	noDNSOpts := opts
+	noDNSCfg := *opts.Handoff
+	noDNSCfg.DNSEnabled = false
+	noDNSOpts.Handoff = &noDNSCfg
+	noDNSRendered, err := RenderConfig(noDNSOpts, rules[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(noDNSRendered), "extproc.fiberTarget") {
+		t.Fatalf("DNSEnabled=false still rendered dynamic extproc.fiberTarget:\n%s", noDNSRendered)
+	}
+}
+
+type handoffFakeFiberClient struct {
+	mu            sync.Mutex
+	endpoint      string
+	serverCertPEM string
+	serverPin     string
+	callerCert    *tls.Certificate
+	sessions      map[string]string
+	fiberSession  map[string]string
+	clones        int
+	attaches      int
+	forgets       int
+	running       int
+	seq           uint64
+}
+
+func (c *handoffFakeFiberClient) WatchSnapshot(grantUID string) (consumer.Status, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return consumer.Status{
+		GrantUID: grantUID,
+		Running:  uint32(c.running),
+		Latest:   consumer.Fence{GrantUID: grantUID, Epoch: 1, Seq: c.seq},
+	}, true
+}
+
+func (c *handoffFakeFiberClient) Clone(ctx context.Context, _, session string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fiberdintegration.RecordCloneServerCertPEM(ctx, c.serverCertPEM)
+	fiberdintegration.RecordCloneCallerCert(ctx, c.callerCert)
+	if c.sessions == nil {
+		c.sessions = make(map[string]string)
+		c.fiberSession = make(map[string]string)
+	}
+	if session != "" {
+		if existingID, ok := c.sessions[session]; ok {
+			c.attaches++
+			var idx int
+			_, _ = fmt.Sscanf(existingID, "fiber-%d", &idx)
+			return consumer.Fiber{
+				ID:              existingID,
+				Endpoint:        "tcp://" + c.endpoint,
+				Kind:            consumer.Attach,
+				RoutingKey:      fmt.Sprintf("rkey%022d", idx),
+				ServerKeySHA256: c.serverPin,
+				Fence:           consumer.Fence{GrantUID: "grant-handoff-1", Epoch: 1, Seq: c.seq},
+			}, nil
+		}
+	}
+	c.clones++
+	c.running++
+	c.seq++
+	id := fmt.Sprintf("fiber-%d", c.clones)
+	c.sessions[id] = id
+	if session != "" {
+		c.sessions[session] = id
+		c.fiberSession[id] = session
+	}
+	return consumer.Fiber{
+		ID:              id,
+		Endpoint:        "tcp://" + c.endpoint,
+		Kind:            consumer.Create,
+		RoutingKey:      fmt.Sprintf("rkey%022d", c.clones),
+		ServerKeySHA256: c.serverPin,
+		Fence:           consumer.Fence{GrantUID: "grant-handoff-1", Epoch: 1, Seq: c.seq},
+	}, nil
+}
+
+func (c *handoffFakeFiberClient) Release(_ context.Context, id string, forget bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if forget {
+		if c.running > 0 {
+			c.running--
+		}
+		c.seq++
+		c.forgets++
+		delete(c.sessions, id)
+		if sess, ok := c.fiberSession[id]; ok {
+			delete(c.sessions, sess)
+			delete(c.fiberSession, id)
+		}
+	}
+	return nil
+}
+
+type handoffFakeResolver struct {
+	mu     sync.Mutex
+	client *handoffFakeFiberClient
+}
+
+func (r *handoffFakeResolver) Resolve(context.Context, string, string) (fiberdintegration.HomeGrant, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return fiberdintegration.HomeGrant{
+		UID:       "grant-handoff-1",
+		Token:     "tok-1",
+		MaxFibers: 4,
+		Client:    r.client,
+	}, nil
+}
+
+func (r *handoffFakeResolver) Forget(string, string, string) {}
+func (r *handoffFakeResolver) Retain(map[string]bool)        {}
+func (r *handoffFakeResolver) Close() error                  { return nil }
+
+func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	if err := os.WriteFile(srcCert, cert1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcKey, key1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reloads atomic.Int32
+	tlsStore.OnReload = func(context.Context) error {
+		reloads.Add(1)
+		return nil
+	}
+
+	dns := NewHandoffDNS(nil)
+	if err := dns.Start("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+
+	srvID, srvPin := newTestGrantServerIdentity(t, 42, "grant-handoff-1")
+	fc := &handoffFakeFiberClient{
+		endpoint:      "10.244.2.19:8485",
+		serverCertPEM: string(srvID.CertPEM),
+		serverPin:     srvPin,
+		callerCert:    &pair1,
+	}
+
+	routesDir := t.TempDir()
+	rev := fiberdintegration.RevisionRoute{
+		Kind:      "revision",
+		Namespace: "default",
+		Revision:  "hello-handoff",
+		Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+		Handoff:   true,
+		Timeout:   "30s",
+		Routed:    true,
+	}
+	raw, _ := json.Marshal(rev)
+	if err := os.WriteFile(filepath.Join(routesDir, "revision.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	router, err := fiberdintegration.NewRouter(&handoffFakeResolver{client: fc}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.CacheReuseEndpoints = true
+	defer router.Close()
+
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID:         "handoff-r1",
+		External:   true,
+		Hostnames:  []string{"hello.default.localhost"},
+		PathPrefix: "/",
+		Splits: []WeightedSplit{{
+			Namespace: "default",
+			Revision:  "hello-handoff",
+			Reuse:     true,
+			Handoff:   true,
+			Percent:   100,
+		}},
+	}})
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(grpcSrv, &ExtProcServer{
+		Router:     router,
+		Table:      table,
+		HandoffDNS: dns,
+		HandoffTLS: tlsStore,
+	})
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	epClient := extprocv3.NewExternalProcessorClient(conn)
+
+	sendOneRequest := func() string {
+		t.Helper()
+		stream, err := epClient.Process(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		routeMeta, _ := structpb.NewStruct(map[string]any{"id": "handoff-r1"})
+		if err := stream.Send(&extprocv3.ProcessingRequest{
+			MetadataContext: &corev3.Metadata{
+				FilterMetadata: map[string]*structpb.Struct{
+					"lampyr.route": routeMeta,
+				},
+			},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extprocv3.HttpHeaders{
+					EndOfStream: true,
+					Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+						{Key: ":method", RawValue: []byte("GET")},
+						{Key: ":path", RawValue: []byte("/hi")},
+						{Key: ":authority", RawValue: []byte("hello.default.localhost")},
+					}},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := stream.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := resp.GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
+		if err := stream.Send(&extprocv3.ProcessingRequest{
+			Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HttpHeaders{
+					EndOfStream: true,
+					Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+						{Key: ":status", RawValue: []byte("200")},
+					}},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Recv(); err != nil {
+			t.Fatal(err)
+		}
+		_ = stream.CloseSend()
+		_, _ = stream.Recv() // wait for server handler return & defer lease.Finish
+		return target
+	}
+
+	target1 := sendOneRequest()
+	wantTarget := "rkey0000000000000000000001.fiberd:8485"
+	if target1 != wantTarget {
+		t.Fatalf("first fiberTarget = %q, want %q", target1, wantTarget)
+	}
+	if got := reloads.Load(); got != 1 {
+		t.Fatalf("reloads after first request = %d, want 1", got)
+	}
+
+	// Verify DNS entry resolves to 10.244.2.19
+	udpClient, err := net.Dial("udp", dns.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpClient.Close()
+	_, _ = udpClient.Write(buildTestDNSQuery(t, 0x5555, "rkey0000000000000000000001.fiberd", dnsTypeA))
+	buf := make([]byte, 512)
+	n, err := udpClient.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotIP := net.IP(buf[n-4 : n]).String(); gotIP != "10.244.2.19" {
+		t.Fatalf("DNS resolved IP = %s, want 10.244.2.19", gotIP)
+	}
+
+	// Warm reuse request reuses fiber-1 with ZERO extra Clone or Attach RPCs and ZERO TLS reloads!
+	target2 := sendOneRequest()
+	if target2 != wantTarget {
+		t.Fatalf("second fiberTarget = %q, want %q", target2, wantTarget)
+	}
+	fc.mu.Lock()
+	clones, attaches := fc.clones, fc.attaches
+	fc.mu.Unlock()
+	if clones != 1 || attaches != 0 {
+		t.Fatalf("warm handoff reuse clones=%d attaches=%d, want 1 and 0", clones, attaches)
+	}
+	if got := reloads.Load(); got != 1 {
+		t.Fatalf("reloads after warm request = %d, want 1", got)
+	}
+
+	// Rotate client leaf on disk (same private key, new serial=2):
+	// tlsStore syncs cert2, while fiber-1 in Router's warm slot still pins cert1.
+	// Next request must evict fiber-1 (forget=1) and clone fiber-2 pinned to cert2!
+	cert2, key2, pair2 := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+	if err := os.WriteFile(srcCert, cert2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcKey, key2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tlsStore.SyncClientCert(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	fc.callerCert = &pair2
+	fc.mu.Unlock()
+
+	target3 := sendOneRequest()
+	wantTarget3 := "rkey0000000000000000000002.fiberd:8485"
+	if target3 != wantTarget3 {
+		t.Fatalf("post-rotation fiberTarget = %q, want %q", target3, wantTarget3)
+	}
+	fc.mu.Lock()
+	clonesAfterRot, forgetsAfterRot := fc.clones, fc.forgets
+	fc.mu.Unlock()
+	if clonesAfterRot != 2 || forgetsAfterRot != 1 {
+		t.Fatalf("post-rotation clones=%d forgets=%d, want 2 and 1", clonesAfterRot, forgetsAfterRot)
+	}
+}
+
+func TestControllerDetectsHandoffFromCapacityGrant(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, _ := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scheme := runtime.NewScheme()
+	_ = servingv1.AddToScheme(scheme)
+	_ = netv1alpha1.AddToScheme(scheme)
+
+	rev := &servingv1.Revision{
+		TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "app-handoff-00001",
+			UID:       "uid-handoff-1",
+			Annotations: map[string]string{
+				"lampyr.dev/fiberd-template":       "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+				"lampyr.dev/execution-mode":        "reuse",
+				"serving.knative.dev/routingState": "active",
+			},
+			Labels: map[string]string{
+				"serving.knative.dev/routingState": "active",
+			},
+		},
+	}
+	rev.Status.InitializeConditions()
+	rev.Status.MarkResourcesAvailableTrue()
+	rev.Status.MarkContainerHealthyTrue()
+	rev.Status.MarkActiveTrue()
+
+	grant := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "fiberd.io/v1alpha1",
+			"kind":       "CapacityGrant",
+			"metadata": map[string]any{
+				"namespace": "default",
+				"name":      "app-handoff-00001",
+			},
+			"spec": map[string]any{
+				"endpointMode": "handoff",
+			},
+		},
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		kingressGVR:      "IngressList",
+		revisionGVR:      "RevisionList",
+		secretGVR:        "SecretList",
+		serviceGVR:       "ServiceList",
+		configMapGVR:     "ConfigMapList",
+		capacityGrantGVR: "CapacityGrantList",
+	}, rev, grant)
+
+	router, err := fiberdintegration.NewRouter(&handoffFakeResolver{client: &handoffFakeFiberClient{endpoint: "10.0.0.1:8485"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+
+	probeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeLis.Close()
+	go func() {
+		_ = (&http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})}).Serve(probeLis)
+	}()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	ctrl := &Controller{
+		API:                dyn,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      true,
+		ConfigPath:         cfgPath,
+		CertsDir:           filepath.Join(certDir, "certs"),
+		HandoffTLS:         tlsStore,
+		HandoffDNSEnabled:  true,
+		GenerationProbeURL: "http://" + probeLis.Addr().String(),
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	revs := router.Revisions()
+	gotRev, ok := revs["default/app-handoff-00001"]
+	if !ok || !gotRev.Handoff {
+		t.Fatalf("reconciled RevisionRoute = %#v, want Handoff=true", gotRev)
+	}
+	rendered, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rendered), "backendTLS:") || !strings.Contains(string(rendered), "insecureHost: true") {
+		t.Fatalf("expected backendTLS in rendered config:\n%s", rendered)
+	}
+}

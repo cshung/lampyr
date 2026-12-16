@@ -132,6 +132,8 @@ type Controller struct {
 	CertsDir           string
 	DefaultCert        string
 	DefaultKey         string
+	HandoffTLS         *HandoffTLSStore
+	HandoffDNSEnabled  bool
 	Options            ConfigOptions
 	ReadinessURL       string
 	GenerationProbeURL string
@@ -391,6 +393,13 @@ func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revis
 	})
 }
 
+// ReloadHandoffTLS reconciles agentgateway's configuration and waits for the
+// updated generation probe when HandoffTLSStore adds a grant server certificate
+// or rotates the client certificate.
+func (c *Controller) ReloadHandoffTLS(ctx context.Context) error {
+	return c.Sync(ctx)
+}
+
 func collectReferencedServices(items []unstructured.Unstructured) map[string]bool {
 	referenced := map[string]bool{}
 	for i := range items {
@@ -528,6 +537,17 @@ func (c *Controller) Sync(ctx context.Context) error {
 
 	now := c.now()
 	opts := c.Options
+	var stagedHandoffCfg HandoffTLSConfig
+	if c.HandoffTLS != nil {
+		hcfg, hErr := c.HandoffTLS.RefreshForSync()
+		if hErr != nil {
+			log.Printf("refresh handoff client TLS: %v", hErr)
+			hcfg = c.HandoffTLS.Config()
+		}
+		hcfg.DNSEnabled = c.HandoffDNSEnabled
+		stagedHandoffCfg = hcfg
+		opts.Handoff = &hcfg
+	}
 	opts.DefaultCert = ""
 	opts.DefaultKey = ""
 	var defaultCertHosts []string
@@ -735,6 +755,9 @@ func (c *Controller) Sync(ctx context.Context) error {
 		c.lastReadyGen = gen
 	}
 	c.hasConfirmedGen = true
+	if c.HandoffTLS != nil {
+		c.HandoffTLS.MarkGenerationConfirmed(stagedHandoffCfg)
+	}
 	c.pendingGens = nil
 	c.liveRules = slices.Clone(rules)
 	c.liveCertDirs = cloneBoolMap(activeCertDirs)
