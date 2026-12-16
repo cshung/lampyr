@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Check the small A-Bot PR selector and trusted tool-setup boundary."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+
+import yaml
+
+from test_a_bot_queue import RUNNER
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def pull(number=143):
+    return {
+        "number": number, "state": "open", "draft": True, "auto_merge": None,
+        "title": "[a-bot] Fix a reproduced bug",
+        "user": {"login": "github-actions[bot]", "type": "Bot"},
+        "labels": [{"name": "a-bot-fix"}, {"name": "automation"}],
+        "head": {
+            "sha": "a" * 40, "ref": f"a-bot/issue-{number}",
+            "repo": {"full_name": "hyperlight-dev/lampyr"},
+        },
+        "base": {"ref": "main"},
+    }
+
+
+class FinisherTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = (ROOT / ".github/workflows/a-bot-pr-finisher.md").read_text()
+        workflow = yaml.safe_load(source.split("---", 2)[1])
+        cls.script = workflow["jobs"]["preflight"]["steps"][0]["with"]["script"]
+
+    def run_selector(self, pulls=None, requested="", run_number=1, api_error=False, error=None):
+        result = subprocess.run(
+            ["node", "-e", RUNNER],
+            input=json.dumps({
+                "script": self.script,
+                "data": {"pulls": [pull()] if pulls is None else pulls,
+                         "error": "pulls.list" if api_error else None},
+                "context": {
+                    "repo": {"owner": "hyperlight-dev", "repo": "lampyr"},
+                    "runNumber": run_number,
+                },
+            }),
+            env={**os.environ, "PR_NUMBER": requested},
+            capture_output=True, text=True,
+        )
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_selects_and_pins_an_a_bot_draft_using_only_the_pr_list(self):
+        result = self.run_selector()
+        self.assertEqual(result["outputs"], {
+            "pr_number": "143", "head_sha": "a" * 40, "head_ref": "a-bot/issue-143",
+        })
+        self.assertEqual([c["endpoint"] for c in result["calls"]], ["pulls.list"])
+
+    def test_automatic_runs_rotate_without_review_scanning_or_checkpoints(self):
+        for run, expected in ((1, "143"), (2, "144"), (3, "143")):
+            with self.subTest(run=run):
+                result = self.run_selector([pull(), pull(144)], run_number=run)
+                self.assertEqual(result["outputs"]["pr_number"], expected)
+        result = self.run_selector([])
+        self.assertEqual(result["outputs"]["pr_number"], "")
+        self.assertTrue(result["notices"])
+
+    def test_manual_selection_still_requires_an_eligible_a_bot_pr(self):
+        result = self.run_selector([pull(), pull(144)], requested="144")
+        self.assertEqual(result["outputs"]["pr_number"], "144")
+        self.run_selector(requested="144", error="not an eligible")
+        for value in ("0", "-1", "143; unsafe", "1.5", "9007199254740992"):
+            with self.subTest(value=value):
+                self.run_selector(requested=value, error="positive, safe PR number")
+
+    def test_unrelated_paused_or_automerging_prs_are_not_selected(self):
+        for field, value in (
+            ("state", "closed"), ("user", {"login": "other-person", "type": "User"}),
+            ("title", "An unrelated PR"), ("labels", [{"name": "a-bot-fix"}]),
+            ("labels", [{"name": n} for n in ("a-bot-fix", "automation", "needs-info")]),
+            ("auto_merge", {"enabled_by": "maintainer"}), ("base", {"ref": "release"}),
+            ("head", {"ref": "a-bot/issue-143", "repo": {"full_name": "fork/lampyr"}}),
+            ("head", {"ref": "another-branch", "repo": {"full_name": "hyperlight-dev/lampyr"}}),
+        ):
+            with self.subTest(field=field):
+                candidate = pull()
+                candidate[field] = value
+                self.assertEqual(self.run_selector([candidate])["outputs"]["pr_number"], "")
+
+    def test_api_errors_are_not_reported_as_an_empty_queue(self):
+        self.run_selector(api_error=True, error="API unavailable")
+
+    def test_publication_cannot_use_an_extra_ci_trigger_token(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
+        )
+        publisher = lock["jobs"]["safe_outputs"]
+        step = next(s for s in publisher["steps"] if s.get("id") == "process_safe_outputs")
+        env = {**lock.get("env", {}), **publisher.get("env", {}), **step.get("env", {})}
+        self.assertFalse(env.get("GH_AW_CI_TRIGGER_TOKEN"),
+                         "Finisher publication must not receive a CI-trigger token")
+
+    def test_compiled_setup_uses_trusted_files_before_attaching_pr_code(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
+        )
+        agent = lock["jobs"]["agent"]
+        steps = agent["steps"]
+        checkout = next(s for s in steps if "actions/checkout@" in s.get("uses", ""))
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        setup = next(s for s in steps if s.get("name") == "Install Python test dependencies")
+        attach = next(s for s in steps if s.get("name") ==
+                      "Attach the selected PR branch at its pinned revision")
+        self.assertLess(steps.index(setup), steps.index(attach))
+        fetch = next(s for s in steps if s.get("name") == "Fetch additional refs")
+        self.assertIn("+refs/heads/${{ needs.preflight.outputs.head_ref }}:",
+                      "\n".join(fetch["env"].values()))
+        self.assertFalse(any(value == "write" for scope, value in agent["permissions"].items()
+                             if scope != "copilot-requests"))
+
+
+if __name__ == "__main__":
+    unittest.main()
