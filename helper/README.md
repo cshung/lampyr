@@ -12,20 +12,24 @@ lampyr-hluk-helper --version              # the four facts snapshots depend on,
                                           # then its template-dir capability
 ```
 
-`--version`, as the only argument, prints two lines (beside other
-arguments it fails, so a template argument cannot end a warm cleanly
-without `READY`):
+`--version`, as the only argument, prints the four facts followed by one
+capability per line (beside other arguments it fails, so a template
+argument cannot end a warm cleanly without `READY`):
 
 ```text
 lampyr-hluk-helper/0.3.0+hluk-<commit> hyperlight_host/<version> kvm GenuineIntel
 template-dir
+handoff
 ```
 
-The first is the four facts (the helper with its hyperlight-unikraft commit,
+The first line is the four facts (the helper with its hyperlight-unikraft commit,
 the hyperlight_host crate, the hypervisor and the CPU vendor), which fiberd
-reads alone and `READY` repeats. The second says the helper restores the
+reads alone and `READY` repeats. `template-dir` says the helper restores the
 template fiberd unpacks: fiberd passes `--template-dir` only to a helper that
-prints it, and `ly build` refuses a helper that does not.
+prints it, and `ly build` refuses a helper that does not. `handoff` says the
+helper accepts a `SOCK_SEQPACKET` channel with `CLONE` and `RESUME` when the
+endpoint is `handoff`, terminates TLS 1.3 on the host verifying the caller's
+pinned `x5t#S256` leaf certificate, and splices plaintext to the guest port.
 
 Flags take one or two dashes, and a value either after `=` or as the next
 argument, so `-template-dir <dir>` and `--template-dir=<dir>` are the same.
@@ -56,8 +60,11 @@ template directory. See the
 | `RESUME` | restores a sandbox from a park under a new fence and answers `CLONED` and its first `W` |
 | `KILL` | ends the sandbox and answers `EXITED` |
 
-The app serves on a port the helper picks. The endpoint fiberd
-names is a unix socket, which the helper bridges to that port.
+The app serves on a port the helper picks. In `direct` mode the endpoint fiberd
+names is a unix socket, which the helper bridges to that port; in `handoff`
+mode fiberd passes a `SOCK_SEQPACKET` channel via `SCM_RIGHTS` carrying the
+incarnation's TLS identity and accepted caller sockets, and the helper
+terminates TLS 1.3 on the host before splicing plaintext to that port.
 
 ## Bindings
 

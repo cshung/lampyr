@@ -24,6 +24,7 @@ mod driver;
 mod facts;
 mod fiber;
 mod fleet;
+mod handoff;
 mod metrics;
 mod nudge;
 mod ports;
@@ -35,9 +36,8 @@ mod warm;
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::ops::RangeInclusive;
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,9 +45,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bindings::Bindings;
 
-use fiber::{Cmd, Ctl, Origin, Spec};
+use fiber::{Cmd, Ctl, Endpoint, Origin, Spec};
 use fleet::Fleet;
-use protocol::Command;
+use handoff::{CtlFds, CtlReader};
+use protocol::{Command, EndpointSpec};
 use restores::Restores;
 use template::Template;
 
@@ -220,7 +221,7 @@ fn main() -> Result<()> {
     // SAFETY: fiberd starts the helper with its end of the control
     // socketpair as fd 3, and nothing else in this process owns it.
     let ctl_file = unsafe { File::from_raw_fd(3) };
-    let mut reader = BufReader::new(ctl_file.try_clone().context("fd 3")?);
+    let mut reader = CtlReader::new(OwnedFd::from(ctl_file.try_clone().context("fd 3")?));
     let ctl = Ctl::new(ctl_file);
 
     let warm = refuse(&args).and_then(|()| {
@@ -278,12 +279,11 @@ fn main() -> Result<()> {
     let mut seq: u64 = 0;
     let mut buf = Vec::new();
     loop {
-        buf.clear();
         // fiberd closed the channel: end every fiber and exit.
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+        let fds = match reader.read_line(&mut buf) {
+            Ok(Some(fds)) => fds,
+            Ok(None) | Err(_) => break,
+        };
         // Forget fibers whose threads have ended on every command, not only
         // a CLONE or RESUME, so a grant that only parks and kills for a
         // while does not keep them.
@@ -291,6 +291,7 @@ fn main() -> Result<()> {
         // A line that is not text is refused, not repaired: a repaired path
         // would name another file.
         let Ok(line) = std::str::from_utf8(&buf) else {
+            drop(fds);
             let lossy = String::from_utf8_lossy(&buf);
             eprintln!(
                 "helper: < (not UTF-8) {}",
@@ -303,6 +304,7 @@ fn main() -> Result<()> {
         };
         let line = line.trim_end_matches(['\n', '\r']);
         if line.is_empty() {
+            drop(fds);
             continue;
         }
         let arrived = Instant::now();
@@ -313,13 +315,14 @@ fn main() -> Result<()> {
         let command = match Command::parse(line) {
             Ok(c) => c,
             Err(e) => {
+                drop(fds);
                 if let Some(fence) = Command::fence_of(line) {
                     ctl.say(format!("ERROR {fence} {e:#}"));
                 }
                 continue;
             }
         };
-        let (fence, endpoint, deadline, generation, origin, probing) = match command {
+        let (fence, endpoint_spec, kind, deadline, generation, origin, probing) = match command {
             Command::Clone {
                 fence,
                 endpoint,
@@ -336,6 +339,7 @@ fn main() -> Result<()> {
                 (
                     fence,
                     endpoint,
+                    "clone",
                     deadline,
                     incarnation.generation,
                     origin,
@@ -351,12 +355,18 @@ fn main() -> Result<()> {
             } => (
                 fence,
                 endpoint,
+                "resume",
                 deadline,
                 incarnation.generation,
                 Origin::Resume { dir },
                 false,
             ),
             Command::Park { fence, dir, sync } => {
+                if !matches!(fds, CtlFds::None) {
+                    drop(fds);
+                    ctl.say(format!("ERROR {fence} unexpected channel descriptor"));
+                    continue;
+                }
                 match fleet.get(&fence) {
                     Some(f) if f.killing() => {
                         ctl.say(format!("ERROR {fence} the fiber is being killed"))
@@ -370,13 +380,38 @@ fn main() -> Result<()> {
             // EXITED itself, one waiting for a restore slot included, which
             // leaves the queue; a second KILL does nothing.
             Command::Kill { fence } => {
+                if !matches!(fds, CtlFds::None) {
+                    drop(fds);
+                    eprintln!("helper: {fence}: ignoring unexpected descriptor on KILL");
+                }
                 if let Some(f) = fleet.get(&fence) {
                     f.send(Cmd::Kill);
                 }
                 continue;
             }
         };
-        if let Err(why) = fleet.admit(&fence, &endpoint) {
+        let endpoint = match (endpoint_spec, fds) {
+            (EndpointSpec::Direct(path), CtlFds::None) => Endpoint::Direct(path),
+            (EndpointSpec::Direct(_), bad) => {
+                drop(bad);
+                ctl.say(format!("ERROR {fence} unexpected channel descriptor"));
+                continue;
+            }
+            (EndpointSpec::Handoff, CtlFds::One(channel)) => Endpoint::Handoff { channel, kind },
+            (EndpointSpec::Handoff, CtlFds::None) => {
+                ctl.say(format!(
+                    "ERROR {fence} handoff requires a channel descriptor"
+                ));
+                continue;
+            }
+            (EndpointSpec::Handoff, CtlFds::TooMany) => {
+                ctl.say(format!(
+                    "ERROR {fence} handoff expects exactly one channel descriptor"
+                ));
+                continue;
+            }
+        };
+        if let Err(why) = fleet.admit(&fence, endpoint.direct_path()) {
             ctl.say(format!("ERROR {fence} {why}"));
             continue;
         }

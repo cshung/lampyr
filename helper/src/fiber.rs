@@ -21,6 +21,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bindings::Bindings;
 use crate::bridge::{Bridge, Splices};
+use crate::handoff::{self, HandoffBridge, HandoffEndpoint};
 use crate::nudge::Nudge;
 use crate::ports::{Claim, Listeners, Ports};
 use crate::restores::{Outcome, Slot as RestoreSlot, Ticket, Waited, Waker};
@@ -114,9 +116,39 @@ pub enum Origin {
     Resume { dir: PathBuf },
 }
 
+/// Where a fiber serves callers.
+pub enum Endpoint {
+    Direct(PathBuf),
+    Handoff {
+        channel: OwnedFd,
+        kind: &'static str,
+    },
+}
+
+impl Endpoint {
+    pub fn direct_path(&self) -> Option<&Path> {
+        match self {
+            Endpoint::Direct(p) => Some(p.as_path()),
+            Endpoint::Handoff { .. } => None,
+        }
+    }
+}
+
+enum ResolvedEndpoint {
+    Direct(PathBuf),
+    Handoff(HandoffEndpoint),
+}
+
+enum BoundEndpoint {
+    #[expect(dead_code, reason = "held for its Drop")]
+    Direct(Bridge),
+    #[expect(dead_code, reason = "held for its Drop")]
+    Handoff(HandoffBridge),
+}
+
 pub struct Spec {
     pub fence: String,
-    pub endpoint: PathBuf,
+    pub endpoint: Endpoint,
     pub deadline: Duration,
     /// When the deadline passes. It counts from the command's arrival, so
     /// a wait for a restore slot is part of it.
@@ -174,7 +206,7 @@ pub struct Fiber {
     shared: Arc<Shared>,
     ctl: Ctl,
     fence: String,
-    endpoint: PathBuf,
+    endpoint: Option<PathBuf>,
     /// Woken by a KILL, so a fiber waiting for a restore slot sees it.
     waker: Waker,
 }
@@ -253,8 +285,8 @@ impl Fiber {
         self.thread.is_finished()
     }
 
-    pub fn endpoint(&self) -> &Path {
-        &self.endpoint
+    pub fn endpoint(&self) -> Option<&Path> {
+        self.endpoint.as_deref()
     }
 }
 
@@ -442,7 +474,7 @@ pub fn start(ctl: Ctl, spec: Spec, ticket: Ticket) -> std::io::Result<Fiber> {
     let shared = Arc::new(Shared::default());
     let theirs = shared.clone();
     let fence = spec.fence.clone();
-    let endpoint = spec.endpoint.clone();
+    let endpoint = spec.endpoint.direct_path().map(Path::to_path_buf);
     let ours = ctl.clone();
     let waker = ticket.waker();
     let thread = thread::Builder::new().spawn(move || run(ctl, spec, ticket, rx, theirs))?;
@@ -734,36 +766,47 @@ impl Said {
     }
 }
 
-fn run(ctl: Ctl, spec: Spec, ticket: Ticket, cmds: Receiver<Msg>, shared: Arc<Shared>) {
+fn run(ctl: Ctl, mut spec: Spec, ticket: Ticket, cmds: Receiver<Msg>, shared: Arc<Shared>) {
     let fence = spec.fence.clone();
     let scratch = spec.scratch.clone();
+    // Take `spec.endpoint` out so a handoff channel can be validated before
+    // restore and dropped cleanly before `PARKED` or `EXITED`.
+    let raw_endpoint = std::mem::replace(&mut spec.endpoint, Endpoint::Direct(PathBuf::new()));
     // fiberd may give up on a fiber before it answers, and KILL it then:
     // such a fiber ends as it is, with an EXITED and never a CLONED, and
     // its endpoint never serves. Each step below is dropped, sandbox
     // included, before the EXITED, so fiberd reads the grant's memory with
     // it freed.
-    let born = birth(&spec, ticket, &cmds, &shared, &ctl).and_then(|live| {
-        let Some(mut live) = live else {
+    let born = resolve_endpoint(raw_endpoint, &fence, spec.generation, spec.until, || {
+        shared.kill.load(Ordering::Acquire)
+    })
+    .and_then(|endpoint| {
+        let Some(endpoint) = endpoint else {
+            killed(&cmds, &ctl, &fence);
             return Ok(None);
         };
-        let bridge = bind(&spec.endpoint, &mut live)?;
+        let Some(mut live) = birth(&spec, ticket, &cmds, &shared, &ctl)? else {
+            return Ok(None);
+        };
+        let bridge = bind(&endpoint, &mut live)?;
         // fiberd is owed a W after CLONED, and one that cannot be read
         // would not be honest, so the fiber fails instead.
         let w = live.dirtied()?;
         live.said.note(w, Instant::now());
-        Ok(Some((live, bridge, w)))
+        Ok(Some((live, endpoint, bridge, w)))
     });
     let mut recyclable_live: Option<Live> = None;
     let last = match born {
-        Ok(Some((live, bridge, w))) => {
+        Ok(Some((live, endpoint, bridge, w))) => {
             if publish(&ctl, &fence, &cmds, &shared.ended, w) {
                 let (end, recycle_live) =
-                    serve(&ctl, &fence, &spec.endpoint, live, bridge, &cmds, &shared);
+                    serve(&ctl, &fence, endpoint, live, bridge, &cmds, &shared);
                 recyclable_live = recycle_live;
                 format!("EXITED {fence} {end}")
             } else {
                 // The endpoint goes before the guest's port is released.
                 drop(bridge);
+                drop(endpoint);
                 recyclable_live = Some(live);
                 format!("EXITED {fence} exit:137")
             }
@@ -1166,18 +1209,35 @@ fn claim_fresh_evicting(
     }
 }
 
+fn resolve_endpoint(
+    endpoint: Endpoint,
+    fence: &str,
+    generation: u64,
+    until: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<ResolvedEndpoint>> {
+    match endpoint {
+        Endpoint::Direct(path) => Ok(Some(ResolvedEndpoint::Direct(path))),
+        Endpoint::Handoff { channel, kind } => {
+            handoff::open_channel(channel, fence, generation, kind, until, cancelled)
+                .map(|opt| opt.map(ResolvedEndpoint::Handoff))
+        }
+    }
+}
+
 /// Step the guest and take commands until the fiber ends; returns how it
 /// ended, as EXITED reports it.
 fn serve(
     ctl: &Ctl,
     fence: &str,
-    endpoint: &Path,
+    endpoint: ResolvedEndpoint,
     mut live: Live,
-    bridge: Bridge,
+    bridge: BoundEndpoint,
     cmds: &Receiver<Msg>,
     shared: &Shared,
 ) -> (String, Option<Live>) {
     let mut bridge = Some(bridge);
+    let mut endpoint = Some(endpoint);
     let mut wait = IDLE_STEP;
     loop {
         // Every command waiting, not one per step, so a PARK is taken
@@ -1188,10 +1248,12 @@ fn serve(
                 Ok(Msg::Kill) => {
                     // The endpoint goes before the guest's port is released.
                     drop(bridge.take());
+                    drop(endpoint.take());
                     return ("exit:137".to_string(), Some(live));
                 }
                 Err(TryRecvError::Disconnected) => {
                     drop(bridge.take());
+                    drop(endpoint.take());
                     live.discard_with_scratch();
                     return ("exit:137".to_string(), None);
                 }
@@ -1205,6 +1267,7 @@ fn serve(
                         ctl.say(format!("ERROR {fence} park: the fiber is being killed"));
                     }
                     drop(bridge.take());
+                    drop(endpoint.take());
                     return ("exit:137".to_string(), Some(live));
                 }
                 // Already answered: the guest kept the fiber from it too long.
@@ -1223,6 +1286,7 @@ fn serve(
                     }
                     match parked_into {
                         Ok(bytes) if answering => {
+                            drop(endpoint.take());
                             ctl.say(format!("PARKED {fence} {bytes}"));
                             if !sync {
                                 return ("exit:0".to_string(), None);
@@ -1240,6 +1304,7 @@ fn serve(
                             // An async park's fiber ends, its sandbox freed
                             // before its EXITED.
                             if !sync {
+                                drop(endpoint.take());
                                 if let Some(error) = error {
                                     ctl.say(error);
                                 }
@@ -1247,13 +1312,15 @@ fn serve(
                             }
                             // A sync park keeps its fiber: it serves again,
                             // before fiberd hears the park failed.
-                            let rebound = bind(endpoint, &mut live);
+                            let rebound =
+                                bind(endpoint.as_ref().expect("active fiber endpoint"), &mut live);
                             if let Some(error) = error {
                                 ctl.say(error);
                             }
                             match rebound {
                                 Ok(b) => bridge = Some(b),
                                 Err(e) => {
+                                    drop(endpoint.take());
                                     eprintln!("helper: {fence}: {e:#}");
                                     return ("exit:1".to_string(), None);
                                 }
@@ -1311,6 +1378,7 @@ fn serve(
         let end = if killed { "exit:137".to_string() } else { end };
         // A PARK that arrives now is answered as the fiber ends (run).
         drop(bridge.take());
+        drop(endpoint.take());
         let candidate = if killed {
             Some(live)
         } else {
@@ -1340,11 +1408,19 @@ fn parked(ctl: &Ctl, fence: &str, cmds: &Receiver<Msg>) -> String {
 /// sockets must be the ones it had, or, if it has made new ones, every
 /// listener on the port must be this process's, and the record must not
 /// change across the connect. Otherwise the connection is dropped.
-fn bind(endpoint: &Path, live: &mut Live) -> Result<Bridge> {
+fn bind(endpoint: &ResolvedEndpoint, live: &mut Live) -> Result<BoundEndpoint> {
     let port = live.port.port;
     let guest = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let check = guest_check(port, live.listeners.take())?;
-    Bridge::bind(endpoint, guest, &live.splices, check).context("bind endpoint")
+    match endpoint {
+        ResolvedEndpoint::Direct(path) => Bridge::bind(path, guest, &live.splices, check)
+            .map(BoundEndpoint::Direct)
+            .context("bind endpoint"),
+        ResolvedEndpoint::Handoff(h) => h
+            .bind(guest, &live.splices, check)
+            .map(BoundEndpoint::Handoff)
+            .context("bind handoff endpoint"),
+    }
 }
 
 /// The bridge's check of the guest's listeners on `port`: the generation of
@@ -1445,7 +1521,7 @@ pub mod testing {
         pub kills: Arc<AtomicUsize>,
     }
 
-    pub fn fiber(fence: &str, endpoint: &Path) -> (Fiber, Stages) {
+    pub fn fiber(fence: &str, endpoint: Option<&Path>) -> (Fiber, Stages) {
         let (commands, rx) = channel();
         let shared = Arc::new(Shared::default());
         let (end, ending) = channel();
@@ -1477,7 +1553,7 @@ pub mod testing {
             shared,
             ctl: Ctl::new(File::from(OwnedFd::from(ctl))),
             fence: fence.to_string(),
-            endpoint: endpoint.to_path_buf(),
+            endpoint: endpoint.map(Path::to_path_buf),
             waker: Waker::nobody(),
         };
         (fiber, Stages { end, finish, kills })
@@ -1797,7 +1873,7 @@ mod tests {
         let ticket = restores.admit(until, false).unwrap();
         let spec = Spec {
             fence: "f".into(),
-            endpoint: work.path().join("ep"),
+            endpoint: Endpoint::Direct(work.path().join("ep")),
             deadline,
             until,
             generation: 2,
@@ -1978,7 +2054,7 @@ mod tests {
                 shared,
                 ctl,
                 fence: "f".to_string(),
-                endpoint: PathBuf::new(),
+                endpoint: Some(PathBuf::new()),
                 waker: Waker::nobody(),
             };
             assert!(fiber.send(Cmd::Kill));

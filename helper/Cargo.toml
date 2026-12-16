@@ -14,9 +14,15 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-# sock_diag, and SO_COOKIE, SO_ACCEPTCONN and fstat on the guest's
-# listening sockets; already in the tree through hyperlight-unikraft.
-rustix = { version = "1", features = ["fs", "net"] }
+base64 = "0.22"
+# sock_diag, SO_COOKIE, SO_ACCEPTCONN and fstat on the guest's listening
+# sockets, plus poll and pipe for handoff endpoints; already in the tree
+# through hyperlight-unikraft.
+rustix = { version = "1", features = ["event", "fs", "net", "pipe"] }
+# Host-terminated TLS 1.3 for fiberd handoff endpoints (TLS 1.3 only, ring
+# provider so no CMake or newer glibc symbols are needed).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2 = "0.11"
 # SO_BINDTODEVICE, which rustix does not read; already in the tree
 # through hyperlight.
 libc = "0.2"

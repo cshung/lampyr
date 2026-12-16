@@ -35,16 +35,16 @@ impl Fleet {
         self.gone.retain(|f| !f.is_finished());
     }
 
-    /// Make room for a new fiber on `fence` and `endpoint`, or say why
-    /// there is none.
-    pub fn admit(&mut self, fence: &str, endpoint: &Path) -> Result<(), String> {
+    /// Make room for a new fiber on `fence` and optional direct `endpoint`,
+    /// or say why there is none.
+    pub fn admit(&mut self, fence: &str, endpoint: Option<&Path>) -> Result<(), String> {
         if self.fibers.get(fence).is_some_and(|f| !f.has_ended()) {
             return Err("fence is already a fiber".to_string());
         }
-        if let Some(other) = self
-            .fibers
-            .iter()
-            .find_map(|(other, f)| (f.endpoint() == endpoint && !f.has_ended()).then_some(other))
+        if let Some(endpoint) = endpoint
+            && let Some(other) = self.fibers.iter().find_map(|(other, f)| {
+                (f.endpoint() == Some(endpoint) && !f.has_ended()).then_some(other)
+            })
         {
             return Err(format!(
                 "endpoint {} is fiber {other}'s, which has not exited",
@@ -95,8 +95,8 @@ mod tests {
     fn a_killed_fiber_keeps_its_fence_and_endpoint_until_it_has_exited() {
         let mut fleet = Fleet::default();
         let ep = Path::new("/run/ep-a");
-        let (fiber, stages) = testing::fiber("g/1/1", ep);
-        fleet.admit("g/1/1", ep).unwrap();
+        let (fiber, stages) = testing::fiber("g/1/1", Some(ep));
+        fleet.admit("g/1/1", Some(ep)).unwrap();
         fleet.insert("g/1/1".into(), fiber);
 
         assert!(fleet.get("g/1/1").unwrap().send(Cmd::Kill));
@@ -107,17 +107,19 @@ mod tests {
             sync: true,
         }));
         fleet.reap();
-        let err = fleet.admit("g/1/1", Path::new("/run/ep-b")).unwrap_err();
+        let err = fleet
+            .admit("g/1/1", Some(Path::new("/run/ep-b")))
+            .unwrap_err();
         assert!(err.contains("already a fiber"), "{err}");
-        let err = fleet.admit("g/1/2", ep).unwrap_err();
+        let err = fleet.admit("g/1/2", Some(ep)).unwrap_err();
         assert!(err.contains("g/1/1's, which has not exited"), "{err}");
 
         // EXITED: both are free, though the thread has not ended yet.
         stages.end.send(()).unwrap();
         wait(|| fleet.get("g/1/1").unwrap().has_ended());
         assert_eq!(stages.kills.load(Ordering::SeqCst), 1);
-        fleet.admit("g/1/2", ep).unwrap();
-        fleet.admit("g/1/1", ep).unwrap();
+        fleet.admit("g/1/2", Some(ep)).unwrap();
+        fleet.admit("g/1/1", Some(ep)).unwrap();
         assert!(fleet.get("g/1/1").is_none());
         assert_eq!(fleet.gone.len(), 1, "the old thread is no longer tracked");
         fleet.reap();
@@ -131,14 +133,14 @@ mod tests {
     #[test]
     fn shutdown_waits_for_killed_and_replaced_fibers() {
         let mut fleet = Fleet::default();
-        let (killed, killed_stages) = testing::fiber("g/1/1", Path::new("/a"));
-        let (replaced, replaced_stages) = testing::fiber("g/1/2", Path::new("/b"));
+        let (killed, killed_stages) = testing::fiber("g/1/1", Some(Path::new("/a")));
+        let (replaced, replaced_stages) = testing::fiber("g/1/2", Some(Path::new("/b")));
         fleet.insert("g/1/1".into(), killed);
         fleet.insert("g/1/2".into(), replaced);
         fleet.get("g/1/1").unwrap().send(Cmd::Kill);
         replaced_stages.end.send(()).unwrap();
         wait(|| fleet.get("g/1/2").unwrap().has_ended());
-        fleet.admit("g/1/2", Path::new("/b")).unwrap();
+        fleet.admit("g/1/2", Some(Path::new("/b"))).unwrap();
 
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

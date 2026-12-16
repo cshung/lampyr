@@ -17,10 +17,15 @@ pub const HYPERLIGHT_UNIKRAFT_COMMIT: &str = env!("HYPERLIGHT_UNIKRAFT_COMMIT");
 /// `--template-dir`. fiberd passes that flag only to a helper that says so.
 pub const TEMPLATE_DIR: &str = "template-dir";
 
+/// The capability line `--version` prints when the helper accepts a
+/// `SOCK_SEQPACKET` channel for `handoff` endpoints and terminates TLS 1.3
+/// on the host outside guest memory.
+pub const HANDOFF: &str = "handoff";
+
 /// What `--version` prints: the facts, then each capability on a line of
 /// its own. fiberd reads the facts from the first line only.
 pub fn version() -> String {
-    format!("{}\n{TEMPLATE_DIR}", line())
+    format!("{}\n{TEMPLATE_DIR}\n{HANDOFF}", line())
 }
 
 pub fn line() -> String {

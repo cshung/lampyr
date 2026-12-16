@@ -26,12 +26,20 @@ pub struct Incarnation {
     pub seed: [u8; SEED_BYTES],
 }
 
+/// Where a fiber serves callers: a host unix socket path (`DIRECT`) or a
+/// `SOCK_SEQPACKET` channel passed via `SCM_RIGHTS` (`HANDOFF`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointSpec {
+    Direct(PathBuf),
+    Handoff,
+}
+
 /// One line from fiberd.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Clone {
         fence: String,
-        endpoint: PathBuf,
+        endpoint: EndpointSpec,
         deadline: Duration,
         payload: Vec<u8>,
         incarnation: Incarnation,
@@ -44,7 +52,7 @@ pub enum Command {
     Resume {
         fence: String,
         dir: PathBuf,
-        endpoint: PathBuf,
+        endpoint: EndpointSpec,
         deadline: Duration,
         incarnation: Incarnation,
     },
@@ -75,7 +83,7 @@ impl Command {
                 want(6)?;
                 Ok(Command::Clone {
                     fence: fence(f[1])?,
-                    endpoint: path(f[2])?,
+                    endpoint: endpoint_spec(f[2])?,
                     deadline: deadline(f[3])?,
                     payload: if f[4] == "-" {
                         Vec::new()
@@ -103,7 +111,7 @@ impl Command {
                 Ok(Command::Resume {
                     fence: fence(f[1])?,
                     dir: path(f[2])?,
-                    endpoint: path(f[3])?,
+                    endpoint: endpoint_spec(f[3])?,
                     deadline: deadline(f[4])?,
                     incarnation: incarnation(f[5], f[6])?,
                 })
@@ -134,6 +142,14 @@ fn path(p: &str) -> Result<PathBuf> {
         bail!("{} is not an absolute path", p.display());
     }
     Ok(p)
+}
+
+fn endpoint_spec(ep: &str) -> Result<EndpointSpec> {
+    if ep == "handoff" {
+        Ok(EndpointSpec::Handoff)
+    } else {
+        Ok(EndpointSpec::Direct(path(ep)?))
+    }
 }
 
 fn deadline(ms: &str) -> Result<Duration> {
@@ -208,11 +224,27 @@ mod tests {
             panic!("{clone:?}")
         };
         assert_eq!(fence, "g/1/2");
-        assert_eq!(endpoint, PathBuf::from("/run/ep"));
+        assert_eq!(endpoint, EndpointSpec::Direct(PathBuf::from("/run/ep")));
         assert_eq!(deadline, Duration::from_millis(500));
         assert_eq!(payload, b"hi");
         assert_eq!(incarnation.generation, 1);
         assert_eq!(incarnation.seed[31], 0x1f);
+
+        assert!(matches!(
+            Command::parse(&format!("CLONE f handoff 500 - 1 {SEED}")).unwrap(),
+            Command::Clone {
+                endpoint: EndpointSpec::Handoff,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Command::parse(&format!("RESUME f /park handoff 2000 7 {SEED}")).unwrap(),
+            Command::Resume {
+                endpoint: EndpointSpec::Handoff,
+                incarnation: Incarnation { generation: 7, .. },
+                ..
+            }
+        ));
 
         assert!(matches!(
             Command::parse(&format!("CLONE f /ep 500 - 3 {SEED}")).unwrap(),

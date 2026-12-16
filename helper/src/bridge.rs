@@ -49,6 +49,12 @@ pub struct Bridge {
 #[derive(Clone, Default)]
 pub struct Splices(Arc<AtomicUsize>);
 
+impl Splices {
+    pub(crate) fn take_slot(&self, cap: usize) -> Option<Slot> {
+        Slot::take(&self.0, cap)
+    }
+}
+
 impl Bridge {
     /// Listen on `path` and splice each connection to `guest`, once
     /// `verify()` says the connection reached the guest's own listener
@@ -137,7 +143,7 @@ impl Bridge {
 }
 
 /// One of a fiber's MAX_SPLICES, held for as long as its connection is.
-struct Slot(Arc<AtomicUsize>);
+pub(crate) struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     fn take(active: &Arc<AtomicUsize>, cap: usize) -> Option<Self> {

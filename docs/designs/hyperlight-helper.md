@@ -39,15 +39,19 @@ as the platform of every park, so a park only resumes under a matching helper.
 A template built by another hyperlight-unikraft commit or on another CPU vendor
 is refused at warm.
 
-`--version` prints the same four facts on its first line and `template-dir` on
-a second. That line is how Fiberd tells a helper that restores the template it
-unpacks: it passes `--template-dir` only to a helper that prints it, and reads
-the facts from the first line alone. `ly build` runs the
-helper's `--version` where the snapshot is made, refuses a helper without the
-line, and records the first line in the artifact's metadata as
-`runtime.fiberdHelper`, which zygotectl seals with. Being metadata, the facts
-are part of the Revision ID, so a build for another helper is another Revision. The helper takes its flags as Fiberd spells them: one or
-two dashes, and a value after `=` or as the next argument.
+`--version` prints the same four facts on its first line, `template-dir` on
+the second, and `handoff` on the third. `template-dir` is how Fiberd tells a
+helper that restores the template it unpacks: it passes `--template-dir` only
+to a helper that prints it, and reads the facts from the first line alone.
+`handoff` tells Fiberd ([Azure/fiberd#133](https://github.com/Azure/fiberd/pull/133))
+that the helper accepts a `SOCK_SEQPACKET` channel via `SCM_RIGHTS` when a
+grant runs in `HANDOFF` mode and terminates TLS 1.3 on the host outside guest
+memory. `ly build` runs the helper's `--version` where the snapshot is made,
+refuses a helper without `template-dir`, and records the first line in the
+artifact's metadata as `runtime.fiberdHelper`, which zygotectl seals with.
+Being metadata, the facts are part of the Revision ID, so a build for another
+helper is another Revision. The helper takes its flags as Fiberd spells them:
+one or two dashes, and a value after `=` or as the next argument.
 
 Each `CLONE` restores a sandbox from the shared snapshot on a thread of its
 own, starts the app with `PORT` set, and answers `CLONED` once the app listens
@@ -59,13 +63,21 @@ serves, or as a `CLONE` or `RESUME` restores it, before it answers.
 
 ## Reaching a Fiber
 
-Fiberd names a unix socket as each Fiber's endpoint, and a hyperlight-unikraft
-guest serves on a host TCP socket, so the helper bridges the socket to the
-app's port. Fiberd's host relays a TCP port to each unix endpoint, because the
-hyperlight backend serves unix only, so fiber-router keeps dialing Fibers over
-TCP. Grant Pods run Fiberd's image, which relays on 30000-32767, and the
-grant Pods' NetworkPolicy (`lampyr-grant-homes`) opens only that range and
-Fiberd's API to fiber-router.
+In `DIRECT` mode, Fiberd names a unix socket as each Fiber's endpoint, and a
+hyperlight-unikraft guest serves on a host TCP socket, so the helper bridges
+the socket to the app's port. Fiberd's host relays a TCP port to each unix
+endpoint, because the hyperlight backend serves unix only, so fiber-router
+keeps dialing Fibers over TCP. Grant Pods run Fiberd's image, which relays on
+30000-32767, and the grant Pods' NetworkPolicy (`lampyr-grant-homes`) opens
+only that range and Fiberd's API to fiber-router.
+
+In `HANDOFF` mode, Fiberd listens on `:8485`, peeks the caller's TLS
+ClientHello SNI (`<routing_key>.fiberd`) without decrypting, and passes the
+accepted TCP socket to the helper over the Fiber's `SOCK_SEQPACKET` channel.
+The helper verifies the caller's pinned `x5t#S256` leaf certificate, terminates
+TLS 1.3 in host memory with the grant's derived Ed25519 certificate, and
+splices plaintext to the guest's loopback port so TLS private keys never enter
+guest RAM or snapshots.
 
 The app's own port comes from the helper's range, 10000-19999 by default,
 outside the kernel's ephemeral ports and Fiberd's endpoint range. A port

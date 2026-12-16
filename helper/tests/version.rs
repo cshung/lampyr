@@ -5,10 +5,10 @@
 
 use std::process::Command;
 
-/// The facts on the first line, then `template-dir` alone, for every
-/// spelling of the flag.
+/// The facts on the first line, then `template-dir` and `handoff`, for
+/// every spelling of the flag.
 #[test]
-fn version_prints_four_facts_then_the_template_dir_capability() {
+fn version_prints_four_facts_then_capabilities() {
     for flag in ["--version", "-version"] {
         let out = Command::new(env!("CARGO_BIN_EXE_lampyr-hluk-helper"))
             .arg(flag)
@@ -17,7 +17,7 @@ fn version_prints_four_facts_then_the_template_dir_capability() {
         assert!(out.status.success(), "{flag}");
         let version = String::from_utf8(out.stdout).unwrap();
         let lines: Vec<&str> = version.split_inclusive('\n').collect();
-        assert_eq!(lines.len(), 2, "{flag}: {version:?}");
+        assert_eq!(lines.len(), 3, "{flag}: {version:?}");
         let facts: Vec<&str> = lines[0].trim_end_matches('\n').split(' ').collect();
         assert_eq!(facts.len(), 4, "{flag}: {version:?}");
         assert!(facts.iter().all(|f| !f.is_empty()), "{flag}: {version:?}");
@@ -30,5 +30,6 @@ fn version_prints_four_facts_then_the_template_dir_capability() {
             "{flag}: {version:?}"
         );
         assert_eq!(lines[1], "template-dir\n", "{flag}: {version:?}");
+        assert_eq!(lines[2], "handoff\n", "{flag}: {version:?}");
     }
 }
