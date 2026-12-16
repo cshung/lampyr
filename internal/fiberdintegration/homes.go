@@ -1155,9 +1155,16 @@ func (e *notSent) GRPCStatus() *status.Status { return status.Convert(e.err) }
 type cloneHandoffCapture struct {
 	serverPubCertPEM string
 	callerCert       *tls.Certificate
+	attachFiberID    string
 }
 
 type serverCertCaptureKey struct{}
+
+func recordCloneAttachFiberID(ctx context.Context, fiberID string) {
+	if dst, ok := ctx.Value(serverCertCaptureKey{}).(*cloneHandoffCapture); ok && dst != nil && fiberID != "" {
+		dst.attachFiberID = fiberID
+	}
+}
 
 // RecordCloneServerPubCertPEM records a handoff grant's PEM-encoded public
 // X.509 server certificate onto a Clone call's context when present.
@@ -1190,7 +1197,12 @@ func makeHomeUnaryInterceptor(presented *atomic.Pointer[tls.Certificate], sawHan
 		}
 		if err == nil {
 			if resp, ok := reply.(*grantv1.CloneResponse); ok {
+				reqClone, _ := request.(*grantv1.CloneRequest)
 				releaseLeaked := func() {
+					if resp.GetKind() == grantv1.CloneKind_ATTACH && reqClone.GetSession() != "" {
+						recordCloneAttachFiberID(ctx, resp.GetFiberId())
+						return
+					}
 					if fid := resp.GetFiberId(); fid != "" && connection != nil {
 						relCtx, cancelRel := context.WithTimeout(context.Background(), 2*time.Second)
 						_ = connection.Invoke(relCtx, grantv1.Fibers_Release_FullMethodName, &grantv1.ReleaseRequest{FiberId: fid}, &emptypb.Empty{})

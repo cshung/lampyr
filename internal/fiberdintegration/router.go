@@ -216,7 +216,7 @@ func cloneWithCert(ctx context.Context, client FiberClient, token, session strin
 	var cap cloneHandoffCapture
 	f, err := client.Clone(withCloneHandoffCapture(ctx, &cap), token, session, deadline, payload)
 	if err != nil {
-		return clonedFiber{}, err
+		return clonedFiber{Fiber: consumer.Fiber{ID: cap.attachFiberID}}, err
 	}
 	return clonedFiber{
 		Fiber:            f,
@@ -1617,6 +1617,12 @@ func (router *Router) cloneReuseSlot(
 	if cloneErr != nil {
 		pool.mu.Lock()
 		hasExistingFiber := selected.fiber.ID != ""
+		if !hasExistingFiber && fiber.ID != "" {
+			selected.fiber.ID = fiber.ID
+			selected.grantUID = grant.UID
+			selected.token = grant.Token
+			selected.expiresAt = grant.ExpiresAt
+		}
 		pruneWatchWatermarksLocked(pool)
 		pool.mu.Unlock()
 		if !cut {

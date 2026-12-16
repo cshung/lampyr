@@ -2314,6 +2314,84 @@ func TestCloneInterceptorRejectsInvalidServerCertAndReleasesOnce(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("attach_skips_eager_release_until_active_seats_drain", func(t *testing.T) {
+		router, _, revision := routerFixture(t, project.ExecutionReuse)
+		router.AcquireTimeout = 150 * time.Millisecond
+		cc := int64(2)
+		target := 2.0
+		key := revision.Namespace + "/" + revision.Revision
+		router.mu.Lock()
+		cfgRoute := router.revisions[key]
+		cfgRoute.ContainerConcurrency = &cc
+		cfgRoute.TargetConcurrency = &target
+		router.revisions[key] = cfgRoute
+		router.mu.Unlock()
+		router.homes = testHomeResolver{client: conn}
+
+		badSvc.mu.Lock()
+		badSvc.releases = nil
+		badSvc.nextResp = &grantv1.CloneResponse{
+			FiberId:         "grant-1/1/200",
+			Endpoint:        "tcp://127.0.0.1:8485",
+			RoutingKey:      "rkshd00000000000000000200",
+			ServerKeySha256: validID.KeySHA256,
+			ServerCert:      validID.Cert,
+			Kind:            grantv1.CloneKind_CREATE,
+			Fence:           &grantv1.Fence{GrantUid: "grant-1", Epoch: 1, Seq: 10},
+		}
+		badSvc.mu.Unlock()
+
+		lease1, fail1 := router.BeginUpgradeAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/active")
+		if fail1 != nil {
+			t.Fatalf("lease1 BeginUpgradeAcquisition failed: %+v", fail1)
+		}
+		defer lease1.Finish(http.StatusOK, LeaseOK)
+
+		// Second concurrent request triggers Clone(ATTACH) on the shared reuse slot;
+		// when server_cert validation fails on ATTACH, the interceptor must NOT
+		// eagerly Release the Fiber while lease1 is still proxying!
+		badSvc.mu.Lock()
+		badSvc.nextResp = &grantv1.CloneResponse{
+			FiberId:         "grant-1/1/200",
+			Endpoint:        "tcp://127.0.0.1:8485",
+			RoutingKey:      "rkshd00000000000000000200",
+			ServerKeySha256: validID.KeySHA256,
+			ServerCert:      []byte("corrupt-attach-der"),
+			Kind:            grantv1.CloneKind_ATTACH,
+			Fence:           &grantv1.Fence{GrantUid: "grant-1", Epoch: 1, Seq: 10},
+		}
+		badSvc.mu.Unlock()
+
+		_, fail2 := router.BeginUpgradeAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/second")
+		if fail2 == nil {
+			t.Fatal("expected lease2 BeginUpgradeAcquisition to fail on invalid ATTACH server_cert")
+		}
+
+		badSvc.mu.Lock()
+		releasesWhileBusy := append([]string(nil), badSvc.releases...)
+		badSvc.mu.Unlock()
+		if len(releasesWhileBusy) != 0 {
+			t.Fatalf("interceptor eagerly released shared Fiber while lease1 still active: %v", releasesWhileBusy)
+		}
+
+		// Once lease1 finishes and active seats hit zero, the dead slot releases the Fiber.
+		lease1.Finish(http.StatusOK, LeaseOK)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			badSvc.mu.Lock()
+			got := append([]string(nil), badSvc.releases...)
+			badSvc.mu.Unlock()
+			if len(got) == 1 && got[0] == "grant-1/1/200" {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		badSvc.mu.Lock()
+		gotFinal := append([]string(nil), badSvc.releases...)
+		badSvc.mu.Unlock()
+		t.Fatalf("Release calls after lease1 drained = %v, want [\"grant-1/1/200\"]", gotFinal)
+	})
 }
 
 
