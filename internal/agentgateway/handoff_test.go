@@ -797,7 +797,9 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 		t.Fatalf("DNS resolved IP = %s, want 10.244.2.19", gotIP)
 	}
 
-	// Warm reuse request reuses fiber-1 with ZERO extra Clone or Attach RPCs and ZERO TLS reloads!
+	// Warm reuse request verifies fiber-1 via Clone(ATTACH) (so asynchronously
+	// parked reuse sessions resume cleanly) without spawning a second Fiber or
+	// triggering TLS reloads!
 	target2 := sendOneRequest()
 	if target2 != wantTarget {
 		t.Fatalf("second fiberTarget = %q, want %q", target2, wantTarget)
@@ -805,8 +807,8 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 	fc.mu.Lock()
 	clones, attaches := fc.clones, fc.attaches
 	fc.mu.Unlock()
-	if clones != 1 || attaches != 0 {
-		t.Fatalf("warm handoff reuse clones=%d attaches=%d, want 1 and 0", clones, attaches)
+	if clones != 1 || attaches != 1 {
+		t.Fatalf("warm handoff reuse clones=%d attaches=%d, want 1 and 1", clones, attaches)
 	}
 	if got := reloads.Load(); got != 1 {
 		t.Fatalf("reloads after warm request = %d, want 1", got)
@@ -1301,4 +1303,214 @@ func TestHandoffPerRevisionPubCertIsolationAndConfirmedCertSequencing(t *testing
 		t.Fatal("route-rev-a backendTLS.root trusted Grant B's certificate (cross-grant impersonation)")
 	}
 }
+
+func TestExtProcHandoffResumesParkedReuseFiberAndDefersBusyRotationEviction(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	cert2, key2, pair2 := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tlsStore.Close() })
+	tlsStore.OnReload = func(context.Context) error { return nil }
+
+	dns := NewHandoffDNS(nil)
+	srvID, srvPin := newTestGrantServerIdentity(t, 55, "grant-reuse-1")
+	fc := &handoffFakeFiberClient{
+		endpoint:         "10.244.4.12:8485",
+		serverPubCertPEM: string(srvID.CertPEM),
+		serverPin:        srvPin,
+		callerCert:       &pair1,
+	}
+
+	routesDir := t.TempDir()
+	ccFour := int64(4)
+	rev := fiberdintegration.RevisionRoute{
+		Kind:                 "revision",
+		Namespace:            "default",
+		Revision:             "reuse-parked",
+		Execution:            project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+		ContainerConcurrency: &ccFour,
+		Handoff:              true,
+		Timeout:              "30s",
+		Routed:               true,
+	}
+	raw, _ := json.Marshal(rev)
+	_ = os.WriteFile(filepath.Join(routesDir, "rev.json"), raw, 0o644)
+
+	maxOneResolver := &maxOneHandoffResolver{client: fc}
+	router, err := fiberdintegration.NewRouter(maxOneResolver, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.AcquireTimeout = 150 * time.Millisecond
+	router.CacheReuseEndpoints = true
+	t.Cleanup(func() { _ = router.Close() })
+
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID:         "reuse-parked-route",
+		External:   true,
+		Hostnames:  []string{"rp.default.localhost"},
+		PathPrefix: "/",
+		Splits: []WeightedSplit{{
+			Namespace: "default",
+			Revision:  "reuse-parked",
+			Reuse:     true,
+			Handoff:   true,
+			Percent:   100,
+		}},
+	}})
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(grpcSrv, &ExtProcServer{
+		Router:     router,
+		Table:      table,
+		HandoffDNS: dns,
+		HandoffTLS: tlsStore,
+	})
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	epClient := extprocv3.NewExternalProcessorClient(conn)
+
+	sendExtProc := func(tlsGen string) *extprocv3.ProcessingResponse {
+		t.Helper()
+		stream, sErr := epClient.Process(context.Background())
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		metaMap := map[string]any{"id": "reuse-parked-route"}
+		if tlsGen != "" {
+			metaMap["tlsGen"] = tlsGen
+		}
+		routeMeta, _ := structpb.NewStruct(metaMap)
+		if sErr := stream.Send(&extprocv3.ProcessingRequest{
+			MetadataContext: &corev3.Metadata{
+				FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
+			},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extprocv3.HttpHeaders{
+					EndOfStream: true,
+					Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+						{Key: ":method", RawValue: []byte("GET")},
+						{Key: ":path", RawValue: []byte("/test")},
+					}},
+				},
+			},
+		}); sErr != nil {
+			t.Fatal(sErr)
+		}
+		resp, rErr := stream.Recv()
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if resp.GetImmediateResponse() == nil {
+			_ = stream.Send(&extprocv3.ProcessingRequest{
+				Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extprocv3.HttpHeaders{
+						EndOfStream: true,
+						Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+							{Key: ":status", RawValue: []byte("200")},
+						}},
+					},
+				},
+			})
+			_, _ = stream.Recv()
+		}
+		_ = stream.CloseSend()
+		_, _ = stream.Recv()
+		return resp
+	}
+
+	// 1. Warm the reuse slot (rkey...1), then simulate fiberd parking it before
+	// WatchSnapshot reports Parked > 0: ExtProc MUST verify/resume via Clone
+	// (returning rkey...2) rather than returning the obsolete cached rkey...1!
+	firstTarget := sendExtProc("").GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
+	if firstTarget != "rkey0000000000000000000001.fiberd:8485" {
+		t.Fatalf("initial target = %q, want rkey...1", firstTarget)
+	}
+	fc.mu.Lock()
+	clear(fc.sessions)
+	clear(fc.fiberSession)
+	fc.mu.Unlock()
+
+	resumedTarget := sendExtProc("").GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
+	if resumedTarget != "rkey0000000000000000000002.fiberd:8485" {
+		t.Fatalf("parked reuse Fiber returned obsolete cached target %q instead of resuming to rkey...2", resumedTarget)
+	}
+
+	// 2. Hold seat 1 on the single MaxFibers=1 slot while client cert rotates to
+	// v2: ExtProc must NOT mark the shared slot dead while seat 1 is active, so
+	// concurrent acquisitions on the local proxy continue sharing spare concurrency!
+	heldLease, fail := router.BeginAcquisition(context.Background(), "default", "reuse-parked", http.MethodGet, "/stream")
+	if fail != nil {
+		t.Fatalf("heldLease failed: %+v", fail)
+	}
+	_ = os.WriteFile(srcCert, cert2, 0o600)
+	_ = os.WriteFile(srcKey, key2, 0o600)
+	if err := tlsStore.SyncClientCert(context.Background()); err != nil {
+		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatal(err)
+	}
+	fc.mu.Lock()
+	fc.callerCert = &pair2
+	fc.mu.Unlock()
+
+	_, activeTLSGen := tlsStore.Config().RouteRootAndID([]WeightedSplit{{Namespace: "default", Revision: "reuse-parked", Handoff: true}})
+	_ = sendExtProc(activeTLSGen)
+
+	// Because heldLease is still active on MaxFibers=1 (ContainerConcurrency=4),
+	// the shared slot must NOT have been marked dead—a concurrent seat acquisition
+	// must still succeed immediately!
+	concurrentSeat, seatFail := router.BeginAcquisition(context.Background(), "default", "reuse-parked", http.MethodGet, "/seat2")
+	if seatFail != nil {
+		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("rotation marked shared MaxFibers=1 slot dead while seat 1 was active: %+v", seatFail)
+	}
+	concurrentSeat.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	// Once seat 1 finishes, the next request evicts the idle v1 slot cleanly and
+	// clones fiber-3 pinned to v2!
+	rotatedTarget := sendExtProc("").GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
+	if rotatedTarget != "rkey0000000000000000000003.fiberd:8485" {
+		t.Fatalf("after stream drained, expected fresh rotated target rkey...3, got %q", rotatedTarget)
+	}
+}
+
+type maxOneHandoffResolver struct {
+	client *handoffFakeFiberClient
+}
+
+func (r *maxOneHandoffResolver) Resolve(context.Context, string, string) (fiberdintegration.HomeGrant, error) {
+	return fiberdintegration.HomeGrant{
+		UID:       "grant-reuse-1",
+		Token:     "tok-reuse-1",
+		MaxFibers: 1,
+		Client:    r.client,
+	}, nil
+}
+func (*maxOneHandoffResolver) Forget(string, string, string) {}
+func (*maxOneHandoffResolver) Retain(map[string]bool)        {}
+func (*maxOneHandoffResolver) Close() error                  { return nil }
 

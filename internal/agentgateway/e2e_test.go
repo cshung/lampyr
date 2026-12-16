@@ -1554,8 +1554,8 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	clonesDelta := home1.clones - clonesBeforeReuse
 	attachesDelta := home1.attaches - attachesBeforeReuse
 	home1.mu.Unlock()
-	if clonesDelta != 0 || attachesDelta != 0 {
-		t.Fatalf("warm reuse HANDOFF clonesDelta=%d attachesDelta=%d, want 0 and 0", clonesDelta, attachesDelta)
+	if clonesDelta != 0 || attachesDelta != 5 {
+		t.Fatalf("warm reuse HANDOFF clonesDelta=%d attachesDelta=%d, want 0 and 5", clonesDelta, attachesDelta)
 	}
 
 	// 3. Cold + warm zero-loopback h2c HANDOFF to a SECOND Home Pod (`home2` with

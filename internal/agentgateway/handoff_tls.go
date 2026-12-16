@@ -225,6 +225,39 @@ func (s *HandoffTLSStore) RetainRevisions(active map[string]bool) {
 	}
 }
 
+// DeferRevisionDirectTLS temporarily removes `revKey`'s direct backendTLS root
+// binding and schedules an async reload so RenderConfig routes `revKey` over
+// the 127.0.0.1 local proxy while a shared pre-rotation reuse slot drains; the
+// next post-drain Clone automatically re-promotes `revKey` via OnHandoffPubCert.
+func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
+	if s == nil || revKey == "" {
+		return
+	}
+	s.mu.Lock()
+	_, had := s.revisionRoots[revKey]
+	if had {
+		delete(s.revisionRoots, revKey)
+		delete(s.revisionEntries, revKey)
+	}
+	onReload := s.OnReload
+	canRun := had && !s.closed && s.bgCtx.Err() == nil && onReload != nil
+	if canRun {
+		s.bgWG.Add(1)
+	}
+	s.mu.Unlock()
+	if !canRun {
+		return
+	}
+	go func() {
+		defer s.bgWG.Done()
+		s.reloadMu.Lock()
+		defer s.reloadMu.Unlock()
+		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
+		defer cancel()
+		_ = onReload(ctx)
+	}()
+}
+
 // RefreshForSync refreshes the materialized client certificate from disk during
 // Controller.Sync without invoking OnReload (avoiding lock recursion) and
 // returns the active HandoffTLSConfig.

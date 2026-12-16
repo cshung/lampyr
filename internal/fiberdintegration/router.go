@@ -203,6 +203,7 @@ const (
 	LeaseOK LeaseOutcome = iota
 	LeaseClientCanceled
 	LeaseUpstreamFailed
+	LeaseEvictIfIdle
 	LeaseDestroySlot
 )
 
@@ -2058,6 +2059,7 @@ selectSlot:
 		}
 		if pool.closed ||
 			outcome == LeaseDestroySlot ||
+			(outcome == LeaseEvictIfIdle && selected.active <= 1 && selected.flight == nil) ||
 			(outcome == LeaseUpstreamFailed && !wasCached) {
 			selected.dead = true
 		}

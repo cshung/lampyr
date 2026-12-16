@@ -263,15 +263,12 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		routeDeadline = time.Now().Add(rule.Timeout)
 	}
 
-	// HANDOFF routes isolate agentgateway's connection pool by per-Fiber
-	// `<routing_key>.fiberd` SNI, so warm reuse slots can skip per-request
-	// Clone(ATTACH) RPCs via BeginAcquisition; direct routes pool by host:port
-	// and use BeginUpgradeAcquisition.
+	// ext_proc cannot invoke Lease.Reverify after returning RequestHeaders, so
+	// BeginUpgradeAcquisition synchronously verifies/resumes reuse sessions via
+	// Clone(ATTACH) while agentgateway keeps TLS 1.3 connections pooled per
+	// `<routing_key>.fiberd` SNI with zero local HTTP proxy hop.
 	acqCtx := fiberdintegration.WithRouteTimeout(traceCtx, rule.Timeout)
 	acquireOnce := func() (*fiberdintegration.Lease, *fiberdintegration.AcquireFailure) {
-		if split.Handoff && split.Reuse {
-			return s.Router.BeginAcquisition(acqCtx, split.Namespace, split.Revision, method, path)
-		}
 		return s.Router.BeginUpgradeAcquisition(acqCtx, split.Namespace, split.Revision, method, path)
 	}
 	lease, failure := acquireOnce()
@@ -287,10 +284,14 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			}
 		}
 		if !s.HandoffTLS.MatchesConfirmedClientLeaf(lease.CallerCert) {
-			lease.EvictForRotation()
-			lease, failure = acquireOnce()
-			if failure != nil {
-				return stream.Send(immediateError(failure.Status, failure.Body, failure.RetryAfter))
+			if lease.EvictForRotation() {
+				lease, failure = acquireOnce()
+				if failure != nil {
+					return stream.Send(immediateError(failure.Status, failure.Body, failure.RetryAfter))
+				}
+			} else {
+				s.HandoffTLS.DeferRevisionDirectTLS(split.Namespace + "/" + split.Revision)
+				return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS rotation draining active stream\n", "1"))
 			}
 		}
 	}
