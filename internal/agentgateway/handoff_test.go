@@ -915,6 +915,7 @@ func TestControllerDetectsHandoffFromCapacityGrant(t *testing.T) {
 		})}).Serve(probeLis)
 	}()
 
+	now := time.Now()
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	ctrl := &Controller{
 		API:                dyn,
@@ -926,6 +927,7 @@ func TestControllerDetectsHandoffFromCapacityGrant(t *testing.T) {
 		HandoffTLS:         tlsStore,
 		HandoffDNSEnabled:  true,
 		GenerationProbeURL: "http://" + probeLis.Addr().String(),
+		Now:                func() time.Time { return now },
 	}
 	if err := ctrl.Sync(context.Background()); err != nil {
 		t.Fatal(err)
@@ -944,11 +946,12 @@ func TestControllerDetectsHandoffFromCapacityGrant(t *testing.T) {
 	}
 
 	// Flipping CapacityGrant spec.endpointMode in place (without changing Revision UID)
-	// must be picked up on the next Sync rather than pinned forever by UID cache.
+	// must be picked up once grantModeCacheTTL expires rather than pinned forever by UID.
 	grant.Object["spec"] = map[string]any{"endpointMode": "direct"}
 	if _, err := dyn.Resource(capacityGrantGVR).Namespace("default").Update(context.Background(), grant, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(grantModeCacheTTL + time.Second)
 	if err := ctrl.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
