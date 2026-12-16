@@ -32,7 +32,6 @@ import fiberd_grants
 CONTROL_PLANE_DEPLOYMENTS = (
     "lampyr-serving-controller",
     "webhook",
-    "net-kourier-controller",
 )
 
 

@@ -20,11 +20,6 @@ MANIFESTS = {
         "https://github.com/knative/serving/releases/download/knative-v1.23.0/serving-core.yaml",
         "Apache-2.0",
     ),
-    "kourier.yaml": (
-        "knative-v1.23.0",
-        "https://github.com/knative/net-kourier/releases/download/knative-v1.23.0/kourier.yaml",
-        "Apache-2.0",
-    ),
     "cert-manager.yaml": (
         "v1.21.3",
         "https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml",
@@ -81,10 +76,6 @@ class BootstrapManifestPackagingTests(unittest.TestCase):
                     bundle.extractfile("k8s/upstream/serving-crds.yaml").read(),
                 )
                 self.assertIn(
-                    b"name: net-kourier-controller",
-                    bundle.extractfile("k8s/upstream/kourier.yaml").read(),
-                )
-                self.assertIn(
                     b"CONTROLLER_COMMIT=",
                     bundle.extractfile("upstream/pins.env").read(),
                 )
@@ -125,8 +116,8 @@ class BootstrapManifestPackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             root = Path(directory)
             prepare_platform(root)
-            (root / "k8s/upstream/kourier.yaml").unlink()
-            with self.assertRaisesRegex((ValueError, FileNotFoundError), "kourier.yaml"):
+            (root / "k8s/upstream/cert-manager.yaml").unlink()
+            with self.assertRaisesRegex((ValueError, FileNotFoundError), "cert-manager.yaml"):
                 packaging["platform_base_files"](root, "1.2.3", "0" * 40)
 
 

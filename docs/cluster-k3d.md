@@ -17,7 +17,7 @@ Use Linux/amd64 with Docker, writable `/dev/kvm`, and the
 Lampyr's Fiberd image supplies the GNU userspace needed by HLUK; the K3s node
 image does not need a separate Hyperlight runtime or glibc installation.
 
-Traefik and ServiceLB are disabled so Lampyr's Kourier ingress owns routing.
+Traefik and ServiceLB are disabled so Lampyr's agentgateway ingress owns routing.
 The Kubernetes API and HTTP/HTTPS ingress bind to dynamically allocated
 loopback ports. The URL printed by `ly deploy` is local to this machine.
 

@@ -111,8 +111,8 @@ def resource_inputs(namespace, revision, baseline, knative=None):
         "lampyrRouter": {
             "namespace": "lampyr-system",
             "selector": "app=fiber-router",
-            "cpu": 'container_cpu_usage_seconds_total{namespace="lampyr-system",container="router"}',
-            "memory": 'container_memory_working_set_bytes{namespace="lampyr-system",container="router"}',
+            "cpu": 'container_cpu_usage_seconds_total{namespace="lampyr-system",container=~"router|agentgateway"}',
+            "memory": 'container_memory_working_set_bytes{namespace="lampyr-system",container=~"router|agentgateway"}',
             "phase": 'kube_pod_status_phase{namespace="lampyr-system",phase="Running"}',
         },
         "lampyrHome": {

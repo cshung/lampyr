@@ -14,6 +14,9 @@
   </p>
 </div>
 
+> [!WARNING]
+> Lampyr is early-stage experimental software and should not be used in production.
+
 Lampyr is an open-source platform for lightweight services that run
 with fast, hardware-isolated VMs. It provides a serverless
 workflow on Kubernetes while letting developers use familiar application

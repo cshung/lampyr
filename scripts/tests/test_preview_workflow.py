@@ -639,8 +639,9 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         apps = named(job, "Run, build and deploy the demo apps")["run"]
         self.assertIn("cd build/workspace", apps)
         self.assertIn('"$repo/build/ly" scaffold service "$app"', apps)
-        cleanup = named(job, "Call the deployed apps through Kourier")["run"]
+        cleanup = named(job, "Call the deployed apps through agentgateway")["run"]
         self.assertIn("cd build/workspace", cleanup)
+        self.assertIn("svc/lampyr-gateway", cleanup)
         self.assertIn('"$repo/build/ly" delete services/demo-app', cleanup)
         self.assertNotIn("--workspace", cleanup)
 

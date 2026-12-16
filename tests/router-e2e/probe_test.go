@@ -102,7 +102,7 @@ func TestTrafficResponses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" || r.URL.Path != "/" || r.URL.Query().Get("id") != "request" ||
-					r.Header.Get("Knative-Serving-Namespace") != "ns" || r.Header.Get("Knative-Serving-Revision") != "rev" {
+					r.Host != "rev.ns.svc.cluster.local" {
 					t.Error("incorrect request routing or identity")
 				}
 				w.WriteHeader(tt.status)

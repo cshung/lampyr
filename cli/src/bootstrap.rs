@@ -18,7 +18,6 @@ const BUNDLED_SOURCES: &str = include_str!("../../k8s/upstream/sources.json");
 const BUNDLED_MANIFESTS: &[&str] = &[
     "serving-crds.yaml",
     "serving-core.yaml",
-    "kourier.yaml",
     "cert-manager.yaml",
 ];
 /// fiberd-k8s-controller labels every grant Pod it creates with this.
@@ -511,6 +510,7 @@ pub fn install(kube: &Kube<'_>, options: &Options<'_>) -> Result<()> {
     for &name in BUNDLED_MANIFESTS {
         bundled_manifest(options.root, name)?;
     }
+    reject_legacy_ingress(kube)?;
     claim(
         kube,
         options.name,
@@ -546,14 +546,18 @@ const RETIRED: &[(&str, &str, Option<&str>, &str)] = &[
     (RBAC, "RoleBinding", Some("default"), "lampyr-grant-home"),
     (RBAC, "Role", Some("default"), "lampyr-grant-home"),
 ];
+
 const RBAC: &str = "rbac.authorization.k8s.io/v1";
 
-/// Removes from `inventory` the retired objects it records, and returns
-/// them. Only those are deleted, so an object of the same name Lampyr
+/// Removes from `inventory` the retired objects listed in `entries`, and
+/// returns them. Only those are deleted, so an object of the same name Lampyr
 /// never made is left alone.
-fn take_retired(inventory: &mut Vec<Value>) -> Vec<Value> {
+fn take_retired_from(
+    inventory: &mut Vec<Value>,
+    entries: &[(&str, &str, Option<&str>, &str)],
+) -> Vec<Value> {
     let mut retired = Vec::new();
-    for (api_version, kind, namespace, name) in RETIRED {
+    for (api_version, kind, namespace, name) in entries {
         let mut metadata = json!({ "name": name });
         if let Some(namespace) = namespace {
             metadata["namespace"] = (*namespace).into();
@@ -564,6 +568,10 @@ fn take_retired(inventory: &mut Vec<Value>) -> Vec<Value> {
         }
     }
     retired
+}
+
+fn take_retired(inventory: &mut Vec<Value>) -> Vec<Value> {
+    take_retired_from(inventory, RETIRED)
 }
 
 fn delete_retired(
@@ -663,6 +671,28 @@ pub fn claim(kube: &Kube<'_>, name: &str, provider: &str, installation_id: &str)
     Ok(())
 }
 
+fn knative_network_settings(redirect_http: bool) -> Value {
+    json!({ "data": {
+        "ingress-class": "lampyr.ingress.networking.knative.dev",
+        "external-domain-tls": "Enabled",
+        "http-protocol": if redirect_http { "Redirected" } else { "Enabled" }
+    } })
+}
+
+fn reject_legacy_ingress(kube: &Kube<'_>) -> Result<()> {
+    let kourier = kube
+        .optional("kourier-system", "service", "kourier")?
+        .is_some();
+    let projected_routes = kube
+        .optional(SYSTEM, "configmap", "lampyr-routes")?
+        .is_some();
+    ensure!(
+        !kourier && !projected_routes,
+        "upgrading an existing Kourier installation is not supported; create a fresh cluster for agentgateway"
+    );
+    Ok(())
+}
+
 fn install_platform(
     kube: &Kube<'_>,
     options: &Options<'_>,
@@ -710,54 +740,25 @@ fn install_platform(
     })?;
     kube.host
         .step("Wiring your network and HTTPS ingress", || {
-            apply_bundled_manifest(kube, options, "kourier.yaml", inventory)?;
-            rollout(
+            kube.apply(&json!({
+                "apiVersion": "v1", "kind": "Namespace",
+                "metadata": { "name": SYSTEM, "labels": { "app.kubernetes.io/managed-by": "lampyr" } }
+            }))?;
+            record_current_service_tls_secrets(
                 kube,
-                "knative-serving",
-                "deployment",
-                "net-kourier-controller",
-                "180s",
+                options.installation_id,
+                None,
+                inventory,
             )?;
-            rollout(
-                kube,
-                "kourier-system",
-                "deployment",
-                "3scale-kourier-gateway",
-                "180s",
-            )?;
-            configure_ingress_service(kube, options)?;
-            if let Some(service) = &options.ingress.service {
-                if options.ingress_ports.is_none() {
-                    wait_ingress_address(
-                        kube,
-                        Some(&service.public_ip_address),
-                        Duration::from_secs(600),
-                    )?;
-                }
-            } else if options.ingress_ports.is_none() {
-                wait_ingress_address(kube, None, Duration::from_secs(600))?;
-            }
-            if let Some(service) = &options.ingress.service {
-                wait_dns(
-                    kube,
-                    options.domain,
-                    service.public_ip_address.parse()?,
-                    options.https_port,
-                    Duration::from_secs(600),
-                )?;
-            }
-            record_current_service_tls_secrets(kube, options.installation_id, None, inventory)?;
             let issuer_ref = configure_ingress_tls(kube, options, inventory)?;
             configure_knative_external_tls(kube, &issuer_ref)?;
             kube.patch(
                 "knative-serving",
                 "configmap",
                 "config-network",
-                &json!({ "data": {
-                    "ingress-class": "kourier.ingress.networking.knative.dev",
-                    "external-domain-tls":"Enabled",
-                    "http-protocol":"Enabled"
-                } }),
+                &knative_network_settings(
+                    options.ingress_ports.is_none() && options.https_port == 443,
+                ),
             )?;
             run(
                 kube,
@@ -796,22 +797,8 @@ fn install_platform(
         )?;
         kvm_capacity(kube, Duration::from_secs(120))
     })?;
-    kube.host.step("Making things fast (fiberd-k8s-controller and protocol consumer)", || {
-        kube.apply(&json!({
-            "apiVersion": "v1", "kind": "Namespace",
-            "metadata": { "name": SYSTEM, "labels": { "app.kubernetes.io/managed-by": "lampyr" } }
-        }))?;
+    kube.host.step("Making things fast (fiberd-k8s-controller and agentgateway)", || {
         install_controller(kube, options, inventory)?;
-        let router = deployment_manifest(
-            &options.root.join("k8s/fiber-router.yaml"),
-            "fiber-router",
-            "router",
-            options.router_image,
-        )?;
-        record_manifest(&router, inventory)?;
-        persist_core_inventory(kube, options.installation_id, inventory.clone())?;
-        kube.apply(&router)?;
-        rollout(kube, SYSTEM, "deployment", "fiber-router", "180s")?;
         let mut serving = deployment_manifest(
             &options.root.join("k8s/serving-controller.yaml"),
             "lampyr-serving-controller",
@@ -827,7 +814,17 @@ fn install_platform(
             env.push(json!({ "name": "FIBERD_REGISTRY_MIRRORS", "value": serde_json::to_string(&options.registry_mirrors)? }));
         }
         record_manifest(&serving, inventory)?;
+        let mut router = deployment_manifest(
+            &options.root.join("k8s/fiber-router.yaml"),
+            "fiber-router",
+            "router",
+            options.router_image,
+        )?;
+        prepare_ingress_service_manifest(&mut router, options.ingress.service.as_ref())?;
+        record_manifest(&router, inventory)?;
         persist_core_inventory(kube, options.installation_id, inventory.clone())?;
+        kube.apply(&router)?;
+        configure_ingress_service(kube, options)?;
         kube.apply(&serving)?;
         rollout(
             kube,
@@ -836,6 +833,24 @@ fn install_platform(
             "lampyr-serving-controller",
             "180s",
         )?;
+        rollout(kube, SYSTEM, "deployment", "fiber-router", "180s")?;
+        if options.ingress_ports.is_none() {
+            let expected = options
+                .ingress
+                .service
+                .as_ref()
+                .map(|service| service.public_ip_address.as_str());
+            wait_ingress_address(kube, expected, Duration::from_secs(600))?;
+            if let Some(service) = &options.ingress.service {
+                wait_dns(
+                    kube,
+                    options.domain,
+                    service.public_ip_address.parse()?,
+                    options.https_port,
+                    Duration::from_secs(600),
+                )?;
+            }
+        }
         Ok(())
     })?;
     let (tls_mode, issuer) = ingress_metadata(options.ingress)?;
@@ -845,8 +860,14 @@ fn install_platform(
         .as_ref()
         .map(|service| Value::String(service.public_ip_address.clone()))
         .unwrap_or(Value::Null);
+    let ingress_mode = if options.ingress_ports.is_some() {
+        "nodePort"
+    } else {
+        "loadBalancer"
+    };
     kube.patch("kube-system", "configmap", "lampyr-install", &json!({ "data": {
         "version": env!("CARGO_PKG_VERSION"), "domain": options.domain, "httpsPort": options.https_port.to_string(),
+        "ingressMode": ingress_mode,
         "fiberdImage": options.fiberd_image, "routerImage": options.router_image,
         "grantImage": options.grant_image, "helperImage": options.helper_image,
         "templateRepository": options.template_repository,
@@ -870,13 +891,35 @@ fn configure_knative_external_tls(kube: &Kube<'_>, issuer_ref: &Value) -> Result
     )
 }
 
+fn prepare_ingress_service_manifest(
+    resources: &mut Value,
+    service: Option<&crate::platform_host::IngressService>,
+) -> Result<()> {
+    let Some(service) = service else {
+        return Ok(());
+    };
+    let gateway = resources["items"]
+        .as_array_mut()
+        .context("manifest items are missing")?
+        .iter_mut()
+        .find(|resource| {
+            resource["kind"] == "Service"
+                && resource["metadata"]["namespace"] == SYSTEM
+                && resource["metadata"]["name"] == "lampyr-gateway"
+        })
+        .context("manifest is missing Service/lampyr-gateway")?;
+    gateway["metadata"]["annotations"] = serde_json::to_value(&service.annotations)?;
+    gateway["spec"]["loadBalancerIP"] = service.public_ip_address.clone().into();
+    Ok(())
+}
+
 fn configure_ingress_service(kube: &Kube<'_>, options: &Options<'_>) -> Result<()> {
     if let Some(ports) = &options.ingress_ports {
         ensure!(ports.is_array(), "ingress ports must be an array");
         kube.patch(
-            "kourier-system",
+            SYSTEM,
             "service",
-            "kourier",
+            "lampyr-gateway",
             &json!({ "spec": { "ports": ports } }),
         )?;
     }
@@ -902,9 +945,9 @@ fn configure_ingress_service(kube: &Kube<'_>, options: &Options<'_>) -> Result<(
         }
     }
     kube.patch(
-        "kourier-system",
+        SYSTEM,
         "service",
-        "kourier",
+        "lampyr-gateway",
         &json!({
             "metadata": { "annotations": annotations },
             "spec": { "loadBalancerIP":
@@ -1156,6 +1199,24 @@ pub fn deployment_manifest(
         .map(Value::deserialize)
         .collect::<std::result::Result<_, _>>()?;
     let mut resources = json!({ "apiVersion": "v1", "kind": "List", "items": items.into_iter().filter(|item| !item.is_null()).collect::<Vec<_>>() });
+    let init_name = format!("init-{container}");
+    if let Some(init_containers) = resources["items"]
+        .as_array_mut()
+        .and_then(|items| {
+            items.iter_mut().find(|resource| {
+                resource["kind"] == "Deployment" && resource["metadata"]["name"] == deployment
+            })
+        })
+        .and_then(|resource| resource.pointer_mut("/spec/template/spec/initContainers"))
+        .and_then(Value::as_array_mut)
+    {
+        for init in init_containers {
+            if init["name"] == init_name {
+                init["image"] = image.into();
+                init["imagePullPolicy"] = "IfNotPresent".into();
+            }
+        }
+    }
     let container = find_container(&mut resources, deployment, container)?;
     container["image"] = image.into();
     container["imagePullPolicy"] = "IfNotPresent".into();
@@ -1192,7 +1253,7 @@ fn wait_ingress_address(
     timeout: Duration,
 ) -> Result<String> {
     kube.wait("public ingress address", timeout, || {
-        let service: Value = kube.get("kourier-system", "service", "kourier")?;
+        let service: Value = kube.get(SYSTEM, "service", "lampyr-gateway")?;
         let addresses = service
             .pointer("/status/loadBalancer/ingress")
             .and_then(Value::as_array);
@@ -2348,8 +2409,6 @@ fn health_with_tls_timeout(kube: &Kube<'_>, tls_timeout: Duration) -> Result<()>
         (SYSTEM, "deployment", "fiber-router"),
         ("knative-serving", "deployment", "lampyr-serving-controller"),
         ("knative-serving", "deployment", "webhook"),
-        ("knative-serving", "deployment", "net-kourier-controller"),
-        ("kourier-system", "deployment", "3scale-kourier-gateway"),
     ] {
         rollout(kube, namespace, kind, name, "10s")?;
     }
@@ -2562,7 +2621,7 @@ pub(crate) fn single_node_pdbs(kube: &Kube<'_>) -> Result<()> {
             .context("Pod disruption budget namespace is missing")?;
         if matches!(
             namespace,
-            "knative-serving" | "knative-eventing" | "kourier-system"
+            "knative-serving" | "knative-eventing" | "lampyr-system"
         ) {
             kube.patch(
                 namespace,
@@ -3589,6 +3648,159 @@ metadata: {name: activator, namespace: knative-serving}
         assert_eq!(
             SERVING_RESOURCES_FOR_CLEANUP.first().copied(),
             Some("domainmappings.serving.knative.dev")
+        );
+    }
+
+    #[test]
+    fn fiber_router_manifest_isolates_internal_https_port_and_uses_route_certificates() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../k8s/fiber-router.yaml");
+        let items = manifest_items(&std::fs::read_to_string(path).unwrap()).unwrap();
+
+        let service_target_port = |svc_name: &str, port: i64| -> Option<i64> {
+            let svc = items
+                .iter()
+                .find(|item| item["kind"] == "Service" && item["metadata"]["name"] == svc_name)?;
+            svc["spec"]["ports"]
+                .as_array()?
+                .iter()
+                .find(|entry| entry["port"].as_i64() == Some(port))?["targetPort"]
+                .as_i64()
+        };
+        assert_eq!(service_target_port("lampyr-gateway", 443), Some(8443));
+        assert_eq!(
+            service_target_port("lampyr-gateway-internal", 443),
+            Some(8444),
+            "internal HTTPS Service must target isolated internal-https listener (8444), not external 8443"
+        );
+
+        let deploy = items
+            .iter()
+            .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "fiber-router")
+            .expect("Deployment/fiber-router");
+        let agw = deploy["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "agentgateway")
+            .expect("agentgateway container");
+        let agw_ports: Vec<i64> = agw["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["containerPort"].as_i64())
+            .collect();
+        assert!(
+            agw_ports.contains(&8444),
+            "agentgateway container must expose port 8444, got {agw_ports:?}"
+        );
+        let containers = deploy["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .unwrap();
+        let router = containers
+            .iter()
+            .find(|c| c["name"] == "router")
+            .expect("router container");
+        let router_args = router["args"].as_array().unwrap();
+        assert!(
+            router_args.iter().all(|arg| {
+                !arg.as_str()
+                    .is_some_and(|arg| arg.starts_with("-gateway-default-"))
+            }),
+            "gateway must use exact Knative route certificates, not a global default certificate"
+        );
+        let volumes = deploy["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            volumes.iter().all(|volume| volume["name"] != "gateway-tls"),
+            "gateway must not mount the retired global TLS Secret"
+        );
+        let role = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "ClusterRole"
+                    && item["metadata"]["name"] == "lampyr-gateway-ingress"
+            })
+            .expect("ClusterRole/lampyr-gateway-ingress");
+        let secret_rule = role["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| {
+                rule["resources"]
+                    .as_array()
+                    .is_some_and(|resources| resources.iter().any(|resource| resource == "secrets"))
+            })
+            .expect("Secret RBAC rule");
+        assert!(
+            secret_rule["verbs"] == json!(["get"]),
+            "gateway data-plane identity may fetch named TLS Secrets but must not list or watch them"
+        );
+
+        let netpol = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "NetworkPolicy" && item["metadata"]["name"] == "fiber-router"
+            })
+            .expect("NetworkPolicy/fiber-router");
+        let rules = netpol["spec"]["ingress"].as_array().unwrap();
+        let public_ports: Vec<i64> = rules[0]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["port"].as_i64())
+            .collect();
+        assert!(
+            !public_ports.contains(&8444),
+            "unauthenticated NetworkPolicy rule must not expose internal HTTPS port 8444"
+        );
+        let pod_ports: Vec<i64> = rules[1]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["port"].as_i64())
+            .collect();
+        assert!(
+            pod_ports.contains(&8444),
+            "cluster-local NetworkPolicy rule must allow internal HTTPS port 8444"
+        );
+    }
+
+    #[test]
+    fn ingress_configures_redirects_and_reserved_service_before_apply() {
+        assert_eq!(
+            knative_network_settings(true),
+            json!({"data":{
+                "ingress-class":"lampyr.ingress.networking.knative.dev",
+                "external-domain-tls":"Enabled",
+                "http-protocol":"Redirected"
+            }})
+        );
+        assert_eq!(
+            knative_network_settings(false)["data"]["http-protocol"],
+            "Enabled",
+            "non-standard local HTTPS ports cannot use scheme-only redirects"
+        );
+
+        let mut resources = json!({"items":[{
+            "apiVersion":"v1",
+            "kind":"Service",
+            "metadata":{"name":"lampyr-gateway","namespace":SYSTEM},
+            "spec":{"type":"LoadBalancer"}
+        }]});
+        let settings = crate::platform_host::IngressService {
+            public_ip_address: "20.4.5.6".into(),
+            annotations: BTreeMap::from([(
+                "service.beta.kubernetes.io/example".into(),
+                "true".into(),
+            )]),
+        };
+        prepare_ingress_service_manifest(&mut resources, Some(&settings)).unwrap();
+        let gateway = &resources["items"][0];
+        assert_eq!(gateway["spec"]["loadBalancerIP"], "20.4.5.6");
+        assert_eq!(
+            gateway["metadata"]["annotations"]["service.beta.kubernetes.io/example"],
+            "true"
         );
     }
 }

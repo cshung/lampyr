@@ -23,11 +23,9 @@ import (
 )
 
 // IngressClass is the Knative ingress.class value handled by Lampyr's
-// agentgateway control plane. KourierIngressClass is also accepted so
-// existing Knative configurations and tests continue to reconcile cleanly.
+// agentgateway control plane.
 const (
-	IngressClass        = "lampyr.ingress.networking.knative.dev"
-	KourierIngressClass = "kourier.ingress.networking.knative.dev"
+	IngressClass = "lampyr.ingress.networking.knative.dev"
 
 	PublicServiceDomain  = "lampyr-gateway.lampyr-system.svc.cluster.local"
 	PrivateServiceDomain = "lampyr-gateway-internal.lampyr-system.svc.cluster.local"

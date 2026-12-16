@@ -529,13 +529,24 @@ fn apply_existing_cluster_defaults(
         .entry("routerImage")
         .or_insert_with(|| json!(default_router_image()));
     settings.entry("domain").or_insert(json!("localhost"));
-    settings.entry("httpsPort").or_insert(json!(30443));
-    settings.entry("ingressPorts").or_insert_with(|| {
-        json!([
-            {"name":"http2","port":80,"protocol":"TCP","targetPort":8080,"nodePort":30080},
-            {"name":"https","port":443,"protocol":"TCP","targetPort":8443,"nodePort":30443},
-        ])
-    });
+    let saved_mode = data.and_then(|data| data["ingressMode"].as_str());
+    let saved_provider = data.and_then(|data| data["provider"].as_str());
+    let is_load_balancer = saved_mode == Some("loadBalancer")
+        || (saved_mode.is_none()
+            && saved_provider.is_some_and(|provider| {
+                !provider.is_empty() && provider != "kind" && provider != "k3d"
+            }));
+    if is_load_balancer {
+        settings.entry("httpsPort").or_insert(json!(443));
+    } else {
+        settings.entry("httpsPort").or_insert(json!(30443));
+        settings.entry("ingressPorts").or_insert_with(|| {
+            json!([
+                {"name":"http2","port":80,"protocol":"TCP","targetPort":8080,"nodePort":30080},
+                {"name":"https","port":443,"protocol":"TCP","targetPort":8443,"nodePort":30443},
+            ])
+        });
+    }
     Ok(())
 }
 
@@ -1491,6 +1502,20 @@ mod tests {
         assert_eq!(settings["routerImage"], "custom/router:v1");
         assert_eq!(settings["domain"], "services.example.com");
         assert_eq!(settings["httpsPort"], 8443);
+
+        let mut lb_settings = serde_json::Map::new();
+        let lb_installed = json!({
+            "provider": "azure",
+            "domain": "apps.example.com",
+            "httpsPort": "443",
+            "ingressMode": "loadBalancer",
+        });
+        apply_existing_cluster_defaults(&mut lb_settings, Some(&lb_installed)).unwrap();
+        assert_eq!(lb_settings["httpsPort"], 443);
+        assert!(
+            !lb_settings.contains_key("ingressPorts"),
+            "LoadBalancer clusters must not default to fixed NodePort ingressPorts on providerless rerun"
+        );
     }
 
     #[test]

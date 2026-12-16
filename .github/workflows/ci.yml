@@ -1513,12 +1513,12 @@ jobs:
             exit 1
           done
 
-      - name: Call the deployed apps through Kourier
+      - name: Call the deployed apps through agentgateway
         timeout-minutes: 10
         run: |
           repo="$PWD"
           cd build/workspace
-          kubectl port-forward -n kourier-system svc/kourier 8080:80 &
+          kubectl port-forward -n lampyr-system svc/lampyr-gateway 8080:80 &
           forward=$!
           trap 'kill "$forward" 2> /dev/null || true' EXIT
           for app in demo-app second-app; do

@@ -174,7 +174,7 @@ Kind assigns the local ingress port dynamically, so use the URL printed by `ly d
 Start a port forward in the background:
 
 ```bash markmason
-kubectl port-forward -n kourier-system svc/kourier 8080:80 > forward.log 2>&1 &
+kubectl port-forward -n lampyr-system svc/lampyr-gateway 8080:80 > forward.log 2>&1 &
 forward_pid=$!
 ```
 

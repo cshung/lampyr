@@ -140,7 +140,6 @@ type Controller struct {
 	hasConfirmedGen    bool
 	lastReadyGen       string
 	readyUIDs          map[string]string
-	kourierGenSeen     map[string]time.Time
 	liveRules          []RouteRule
 	liveCertDirs       map[string]bool
 	liveDefaultTLS     defaultTLSState
@@ -152,7 +151,7 @@ type Controller struct {
 
 func acceptsIngressClass(annotations map[string]string) bool {
 	class := strings.TrimSpace(annotations[networking.IngressClassAnnotationKey])
-	return class == "" || class == IngressClass || class == KourierIngressClass
+	return class == "" || class == IngressClass
 }
 
 type clusterRevisionSnapshot struct {
@@ -457,17 +456,6 @@ func (c *Controller) Sync(ctx context.Context) error {
 			hosts:    slices.Clone(defHosts),
 			dirName:  defDir,
 		}
-	} else {
-		cert, key, fbHosts, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx, now)
-		if transientErr != nil {
-			return transientErr
-		}
-		if ok {
-			opts.DefaultCert = cert
-			opts.DefaultKey = key
-			defaultCertHosts = dedupeTLSNames(fbHosts)
-			activeCertDirs[dirName] = true
-		}
 	}
 	hasDefaultTLS := opts.DefaultCert != "" && opts.DefaultKey != ""
 
@@ -693,83 +681,17 @@ func (c *Controller) Sync(ctx context.Context) error {
 	publicLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: pubDomain}}
 	privateLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: privDomain}}
 
-	if c.kourierGenSeen == nil {
-		c.kourierGenSeen = make(map[string]time.Time)
-	}
-	activeGenKeys := make(map[string]bool)
-
-	kourierActiveChecked := false
-	kourierActive := false
-	statusOwnedByLampyr := func(ing *netv1alpha1.Ingress) bool {
-		return (ing.Status.PublicLoadBalancer != nil && slices.Equal(ing.Status.PublicLoadBalancer.Ingress, publicLB)) ||
-			(ing.Status.PrivateLoadBalancer != nil && slices.Equal(ing.Status.PrivateLoadBalancer.Ingress, privateLB))
-	}
-	skipKourierStatus := func(ing *netv1alpha1.Ingress) bool {
-		if strings.TrimSpace(ing.Annotations[networking.IngressClassAnnotationKey]) != KourierIngressClass {
-			return false
-		}
-		if statusOwnedByLampyr(ing) {
-			return false
-		}
-		if !kourierActiveChecked {
-			kourierActiveChecked = true
-			kourierActive = c.kourierControllerActive(ctx)
-		}
-		if !kourierActive {
-			return false
-		}
-		genKey := fmt.Sprintf("%s/%s/%s/%d", ing.Namespace, ing.Name, ing.UID, ing.Generation)
-		if ing.Status.ObservedGeneration == ing.Generation &&
-			ing.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
-			delete(c.kourierGenSeen, genKey)
-			return true
-		}
-		activeGenKeys[genKey] = true
-		firstSeen, ok := c.kourierGenSeen[genKey]
-		if !ok {
-			firstSeen = now
-			c.kourierGenSeen[genKey] = firstSeen
-		}
-		return now.Sub(firstSeen) < 30*time.Second
-	}
-
 	for _, ing := range toMarkReady {
-		if skipKourierStatus(ing) {
-			continue
-		}
 		if err := c.ensureIngressReady(ctx, ing, publicLB, privateLB); err != nil {
 			log.Printf("update Knative Ingress status %s/%s: %v", ing.Namespace, ing.Name, err)
 		}
 	}
 	for _, p := range toMarkPending {
-		if skipKourierStatus(p.ing) {
-			continue
-		}
 		if err := c.ensureIngressPending(ctx, p.ing, p.reason, p.message, publicLB, privateLB); err != nil {
 			log.Printf("update pending Knative Ingress status %s/%s: %v", p.ing.Namespace, p.ing.Name, err)
 		}
 	}
-	for k := range c.kourierGenSeen {
-		if !activeGenKeys[k] {
-			delete(c.kourierGenSeen, k)
-		}
-	}
 	return nil
-}
-
-func (c *Controller) kourierControllerActive(ctx context.Context) bool {
-	if c.API == nil {
-		return false
-	}
-	_, err := c.API.Resource(serviceGVR).Namespace("knative-serving").Get(ctx, "net-kourier-controller", metav1.GetOptions{})
-	if err == nil {
-		return true
-	}
-	if apierrors.IsNotFound(err) {
-		return false
-	}
-	log.Printf("check legacy net-kourier-controller Service: %v", err)
-	return true
 }
 
 func isValidDNSLabel(label string) bool {
@@ -1633,13 +1555,6 @@ func sniHostIsInternalOnly(ing *netv1alpha1.Ingress, host string) bool {
 	return !hasExternalCatchAll
 }
 
-func (c *Controller) syncFallbackKourierTLS(ctx context.Context, now time.Time) (string, string, []string, string, error, bool) {
-	if c.CertsDir == "" {
-		return "", "", nil, "", nil, false
-	}
-	return c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls", now)
-}
-
 func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name string, now time.Time) (string, string, []string, string, error, bool) {
 	if namespace == "" || name == "" {
 		return "", "", nil, "", nil, false
@@ -1864,11 +1779,6 @@ func (c *Controller) Run(ctx context.Context) {
 		}
 	}
 	go c.watchLoop(ctx, kingressGVR, metav1.ListOptions{}, notify)
-	// Watch only Knative-managed TLS certificate Secrets rather than streaming
-	// unrelated cluster Secrets into the gateway Pod.
-	go c.watchLoop(ctx, secretGVR, metav1.ListOptions{
-		LabelSelector: "networking.internal.knative.dev/certificate-uid",
-	}, notify)
 	if c.SyncRevisions {
 		go c.watchLoop(ctx, revisionGVR, metav1.ListOptions{}, notify)
 	}

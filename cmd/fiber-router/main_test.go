@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +21,11 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"gopkg.in/yaml.v3"
+
+	"github.com/hyperlight-dev/lampyr/internal/agentgateway"
+	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 )
 
 func TestWriteProbeResponse(t *testing.T) {
@@ -49,6 +55,34 @@ func TestWriteProbeResponse(t *testing.T) {
 	}
 	if !strings.HasSuffix(output.String(), "\r\n\r\npending") {
 		t.Fatalf("missing response body: %q", output.String())
+	}
+}
+
+func TestGatewayDefaultCertificateIsExplicit(t *testing.T) {
+	cfg, err := parseFlagsTo(nil, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.gatewayDefaultCert != "" || cfg.gatewayDefaultKey != "" {
+		t.Fatalf(
+			"default gateway certificate = (%q, %q), want explicit opt-in",
+			cfg.gatewayDefaultCert,
+			cfg.gatewayDefaultKey,
+		)
+	}
+	for _, args := range [][]string{
+		{"-gateway-default-cert=/tls/tls.crt"},
+		{"-gateway-default-key=/tls/tls.key"},
+	} {
+		if _, err := parseFlagsTo(args, &bytes.Buffer{}); err == nil {
+			t.Fatalf("accepted incomplete default certificate flags: %v", args)
+		}
+	}
+	if _, err := parseFlagsTo([]string{
+		"-gateway-default-cert=/tls/tls.crt",
+		"-gateway-default-key=/tls/tls.key",
+	}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("rejected complete default certificate flags: %v", err)
 	}
 }
 
@@ -366,5 +400,193 @@ func TestServeEndsRequestsWhenTheListenerFails(t *testing.T) {
 	ended, stopped := slices.Index(got, "request ended"), slices.Index(got, "run stopped")
 	if len(got) != 3 || ended < 0 || stopped < 0 || slices.Index(got, "router closed") != 2 {
 		t.Fatalf("shutdown order %v, want the request ended and the loop stopped before the router closed", got)
+	}
+}
+
+func TestServeEndsHijackedOnlyWebSocketAtDrainDeadline(t *testing.T) {
+	drain := drainTimeout
+	drainTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { drainTimeout = drain })
+
+	events := &order{}
+	var running, releases sync.WaitGroup
+	abort := make(chan struct{})
+	running.Add(1)
+	releases.Add(1)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		running.Done()
+		select {
+		case <-request.Context().Done():
+		case <-abort:
+		}
+		events.add("websocket ended")
+		releases.Done()
+	})}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, listener, server, releasingRouter{fakeRouter{events}, &releases}) }()
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("GET /websocket HTTP/1.1\r\nHost: router\r\n\r\n"))
+
+	running.Wait()
+	cancel()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(800 * time.Millisecond):
+		close(abort)
+		t.Fatal("serve hung past drainTimeout when only a hijacked WebSocket was active")
+	}
+	got := events.list()
+	if slices.Index(got, "websocket ended") < 0 || slices.Index(got, "router closed") != len(got)-1 {
+		t.Fatalf("shutdown order %v, want websocket ended before router closed", got)
+	}
+}
+
+func TestManifestRouterContainerArgsParseWithAcquireTimeoutOverride(t *testing.T) {
+	raw, err := os.ReadFile("../../k8s/fiber-router.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var routerArgs []string
+	for {
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			break
+		}
+		if doc["kind"] != "Deployment" {
+			continue
+		}
+		spec := doc["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+		for _, c := range spec["containers"].([]any) {
+			cm := c.(map[string]any)
+			if cm["name"] == "router" {
+				for _, a := range cm["args"].([]any) {
+					routerArgs = append(routerArgs, a.(string))
+				}
+			}
+		}
+	}
+	if len(routerArgs) == 0 {
+		t.Fatal("router container args not found in k8s/fiber-router.yaml")
+	}
+	cfg, err := parseFlags(append(slices.Clone(routerArgs), "-acquire-timeout=30s"))
+	if err != nil {
+		t.Fatalf("parseFlags with manifest + acquire-timeout args: %v", err)
+	}
+	if cfg.acquireTimeout != 30*time.Second || cfg.gatewayConfig != "/var/run/lampyr-gateway/config.yaml" || cfg.listen != ":18090" {
+		t.Fatalf("unexpected parsed flags: %+v", cfg)
+	}
+}
+
+type noopResolver struct{}
+
+func (noopResolver) Resolve(context.Context, string, string) (fiberdintegration.HomeGrant, error) {
+	return fiberdintegration.HomeGrant{}, fmt.Errorf("unused")
+}
+func (noopResolver) Forget(string, string, string) {}
+func (noopResolver) Retain(map[string]bool)        {}
+func (noopResolver) Close() error                  { return nil }
+
+func TestAgwDrainWaitsForServiceHTTPRequests(t *testing.T) {
+	prev := drainTimeout
+	drainTimeout = time.Second
+	t.Cleanup(func() { drainTimeout = prev })
+
+	svcEntered := make(chan struct{})
+	svcRelease := make(chan struct{})
+	svcUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(svcEntered)
+		select {
+		case <-svcRelease:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("service-drained-ok"))
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(svcUpstream.Close)
+
+	router, err := fiberdintegration.NewRouter(noopResolver{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	table := agentgateway.NewTable()
+	table.Replace([]agentgateway.RouteRule{{
+		ID:         "svc-only",
+		External:   true,
+		PathPrefix: "/",
+		Splits:     []agentgateway.WeightedSplit{{ServiceHost: strings.TrimPrefix(svcUpstream.URL, "http://"), Percent: 100}},
+	}})
+
+	agwReqCtx, cancelAgwRequests := context.WithCancel(context.Background())
+	defer cancelAgwRequests()
+	wsHandler := &agentgateway.WebSocketHandler{Router: router, Table: table, BaseCtx: agwReqCtx}
+	wsLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsServer := &http.Server{
+		Handler:     wsHandler,
+		BaseContext: func(net.Listener) context.Context { return agwReqCtx },
+	}
+	go func() { _ = wsServer.Serve(wsLis) }()
+	t.Cleanup(func() { _ = wsServer.Close() })
+
+	grpcSrv := grpc.NewServer()
+	t.Cleanup(grpcSrv.Stop)
+
+	respCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+wsLis.Addr().String()+"/slow-svc", nil)
+		req.Header.Set("X-Lampyr-Route-Id", "svc-only")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			respCh <- doErr
+			return
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || buf.String() != "service-drained-ok" {
+			respCh <- fmt.Errorf("status=%d body=%q", resp.StatusCode, buf.String())
+			return
+		}
+		respCh <- nil
+	}()
+
+	<-svcEntered
+	drainDone := make(chan struct{})
+	drainFn := newAgwDrain(router, wsHandler, wsServer, grpcSrv, cancelAgwRequests)
+	go func() {
+		drainFn()
+		close(drainDone)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	close(svcRelease)
+	<-drainDone
+
+	if err := <-respCh; err != nil {
+		t.Fatalf("active Service-backed request was truncated during agwDrain: %v", err)
 	}
 }

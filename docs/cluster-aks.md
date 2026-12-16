@@ -112,7 +112,7 @@ node, Kubernetes version, and domain options.
 
 ## Create the AKS cluster
 
-Install Lampyr and wait for AKS, Knative, Kourier, KVM capacity, and the Lampyr
+Install Lampyr and wait for AKS, Knative, agentgateway, KVM capacity, and the Lampyr
 platform to become ready:
 
 ```bash
@@ -243,11 +243,11 @@ digest, creates the Lampyr Service resources, and prints its HTTPS URL.
 
 ## Test it on AKS
 
-Read the public Kourier ingress address:
+Read the public gateway ingress address:
 
 ```bash
 INGRESS_IP=$(
-  kubectl --context aks-lampyr -n kourier-system get service kourier \
+  kubectl --context aks-lampyr -n lampyr-system get service lampyr-gateway \
     --output 'jsonpath={.status.loadBalancer.ingress[0].ip}'
 )
 printf '%s\n' "$INGRESS_IP"

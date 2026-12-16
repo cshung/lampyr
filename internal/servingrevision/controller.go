@@ -10,10 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -33,7 +30,6 @@ import (
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/util/retry"
 	"knative.dev/networking/pkg/apis/networking"
 	"knative.dev/pkg/client/injection/kube/client"
 	"knative.dev/pkg/configmap"
@@ -55,7 +51,6 @@ const (
 	systemNamespace     = "lampyr-system"
 	routerService       = "fiber-router.lampyr-system.svc.cluster.local"
 	routerH2CService    = "fiber-router-h2c.lampyr-system.svc.cluster.local"
-	routerReadyURL      = "http://" + routerService + "/readyz"
 	defaultMaxFibers    = 100
 	templateAnnotation  = "lampyr.dev/fiberd-template"
 	grantSpecAnnotation = "lampyr.dev/grant-spec"
@@ -108,8 +103,6 @@ type Reconciler struct {
 	kube    kubernetes.Interface
 	dynamic dynamic.Interface
 	impl    *controller.Impl
-	http    *http.Client
-	router  string
 }
 
 type autoscalerConfigKey struct{}
@@ -151,8 +144,6 @@ func NewController(ctx context.Context, watcher configmap.Watcher) *controller.I
 	r := &Reconciler{
 		kube:    client.Get(ctx),
 		dynamic: dynamicclient.Get(ctx),
-		http:    http.DefaultClient,
-		router:  routerReadyURL,
 	}
 	impl := revisionreconciler.NewImpl(ctx, r, func(impl *controller.Impl) controller.Options {
 		store := &autoscalerStore{configmap.NewUntypedStore(
@@ -263,18 +254,6 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revi
 		r.enqueueAfter(revision, time.Second)
 		return nil
 	}
-	version, err := r.publishRevision(ctx, revision, spec)
-	if err != nil {
-		revision.Status.MarkResourcesAvailableUnknown("RouterMetadataPending", err.Error())
-		r.enqueueAfter(revision, time.Second)
-		return nil
-	}
-	if err := r.waitForRouter(ctx, revision, version); err != nil {
-		revision.Status.MarkResourcesAvailableUnknown("RouterMetadataPending", err.Error())
-		r.enqueueAfter(revision, time.Second)
-		return nil
-	}
-
 	revision.Status.ContainerStatuses = []servingv1.ContainerStatus{{
 		Name:        spec.container.Name,
 		ImageDigest: spec.containerImage,
@@ -978,180 +957,8 @@ func ensureGrantIdentity(
 	return nil
 }
 
-func revisionMetadataKey(revision *servingv1.Revision) string {
-	return "revision-" + revision.Namespace + "_" + revision.Name + ".json"
-}
-
-func removeLegacyRevisionMetadata(data map[string]string, revision *servingv1.Revision) bool {
-	key := "revision-" + revision.Namespace + "--" + revision.Name + ".json"
-	var identity struct {
-		Kind      string `json:"kind"`
-		Namespace string `json:"namespace"`
-		Revision  string `json:"revision"`
-	}
-	if err := json.Unmarshal([]byte(data[key]), &identity); err != nil ||
-		identity.Kind != "revision" ||
-		identity.Namespace != revision.Namespace ||
-		identity.Revision != revision.Name {
-		return false
-	}
-	delete(data, key)
-	return true
-}
-
-func (r *Reconciler) publishRevision(
-	ctx context.Context,
-	revision *servingv1.Revision,
-	spec revisionSpec,
-) (string, error) {
-	var concurrency *int64
-	var concurrencyTarget *float64
-	if spec.execution.Mode == project.ExecutionReuse && spec.concurrency != 1 {
-		c := spec.concurrency
-		concurrency = &c
-		target := spec.concurrencyTarget
-		if target < autoscaling.TargetMin {
-			var err error
-			target, err = ResolveConcurrencyTarget(
-				revision.Annotations,
-				spec.concurrency,
-				defaultAutoscalerConfig,
-			)
-			if err != nil {
-				return "", err
-			}
-		}
-		concurrencyTarget = &target
-	}
-	document, err := json.Marshal(struct {
-		Kind                 string                  `json:"kind"`
-		Namespace            string                  `json:"namespace"`
-		Revision             string                  `json:"revision"`
-		Execution            project.ExecutionPolicy `json:"execution"`
-		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
-		TargetConcurrency    *float64                `json:"targetConcurrency,omitempty"`
-		Timeout              string                  `json:"timeout"`
-		Routed               bool                    `json:"routed"`
-	}{
-		Kind:                 "revision",
-		Namespace:            revision.Namespace,
-		Revision:             revision.Name,
-		Execution:            spec.execution,
-		ContainerConcurrency: concurrency,
-		TargetConcurrency:    concurrencyTarget,
-		Timeout:              spec.timeout.String(),
-		Routed:               revision.GetRoutingState() == servingv1.RoutingStateActive,
-	})
-	if err != nil {
-		return "", err
-	}
-	versionDocument, err := json.Marshal(struct {
-		Kind                 string                  `json:"kind"`
-		Namespace            string                  `json:"namespace"`
-		Revision             string                  `json:"revision"`
-		Execution            project.ExecutionPolicy `json:"execution"`
-		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
-		Timeout              string                  `json:"timeout"`
-		Routed               bool                    `json:"routed"`
-	}{
-		Kind:                 "revision",
-		Namespace:            revision.Namespace,
-		Revision:             revision.Name,
-		Execution:            spec.execution,
-		ContainerConcurrency: concurrency,
-		Timeout:              spec.timeout.String(),
-		Routed:               revision.GetRoutingState() == servingv1.RoutingStateActive,
-	})
-	if err != nil {
-		return "", err
-	}
-	version := fmt.Sprintf("sha256:%x", sha256.Sum256(versionDocument))
-	configMaps := r.kube.CoreV1().ConfigMaps(systemNamespace)
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		config, err := configMaps.Get(ctx, "lampyr-routes", metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if config.Data == nil {
-			config.Data = make(map[string]string)
-		}
-		key := revisionMetadataKey(revision)
-		// Remove the owned legacy file in the same update, so the router
-		// never projects two files for this Revision during migration.
-		removedLegacy := removeLegacyRevisionMetadata(config.Data, revision)
-		if config.Data[key] == string(document) && !removedLegacy {
-			return nil
-		}
-		config.Data[key] = string(document)
-		_, err = configMaps.Update(ctx, config, metav1.UpdateOptions{})
-		return err
-	})
-	return version, err
-}
-
-func (r *Reconciler) waitForRouter(
-	ctx context.Context,
-	revision *servingv1.Revision,
-	version string,
-) error {
-	query := url.Values{
-		"namespace": {revision.Namespace},
-		"revision":  {revision.Name},
-		"version":   {version},
-	}
-	router := r.router
-	if router == "" {
-		router = routerReadyURL
-	}
-	requestCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(
-		requestCtx,
-		http.MethodGet,
-		router+"?"+query.Encode(),
-		nil,
-	)
-	if err != nil {
-		return err
-	}
-	client := r.http
-	if client == nil {
-		client = http.DefaultClient
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return fmt.Errorf("check router Revision projection: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, response.Body)
-		return fmt.Errorf("router Revision projection is not ready: %s", response.Status)
-	}
-	return nil
-}
-
-func (r *Reconciler) FinalizeKind(ctx context.Context, revision *servingv1.Revision) reconciler.Event {
-	configMaps := r.kube.CoreV1().ConfigMaps(systemNamespace)
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		config, err := configMaps.Get(ctx, "lampyr-routes", metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		key := revisionMetadataKey(revision)
-		_, exists := config.Data[key]
-		removedLegacy := removeLegacyRevisionMetadata(config.Data, revision)
-		if !exists && !removedLegacy {
-			return nil
-		}
-		delete(config.Data, key)
-		_, err = configMaps.Update(ctx, config, metav1.UpdateOptions{})
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("remove Revision router metadata: %w", err)
-	}
+func (r *Reconciler) FinalizeKind(context.Context, *servingv1.Revision) reconciler.Event {
+	// Retain Finalizer implementation so Knative clears revisions.serving.knative.dev
+	// finalizers written by earlier installations without touching ConfigMaps.
 	return nil
 }

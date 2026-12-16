@@ -35,7 +35,6 @@ class DisruptionGateTest(unittest.TestCase):
             (
                 "lampyr-serving-controller",
                 "webhook",
-                "net-kourier-controller",
             ),
         )
         self.assertNotIn("controller", disruption_gate.CONTROL_PLANE_DEPLOYMENTS)

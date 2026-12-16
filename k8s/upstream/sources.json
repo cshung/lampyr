@@ -16,13 +16,6 @@
       "sha256": "be3f16c9c0ac9276cc173ef04871aaeac78537f9edb116310caa02f016e9cbc2"
     },
     {
-      "path": "k8s/upstream/kourier.yaml",
-      "version": "knative-v1.23.0",
-      "url": "https://github.com/knative/net-kourier/releases/download/knative-v1.23.0/kourier.yaml",
-      "license": "Apache-2.0",
-      "sha256": "cded0c3c1d7669b1aa9f7484234b454ff3940a2b54a27d5ec4825c2d4003d01d"
-    },
-    {
       "path": "k8s/upstream/cert-manager.yaml",
       "version": "v1.21.3",
       "url": "https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml",

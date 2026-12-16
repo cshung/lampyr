@@ -90,14 +90,16 @@ ly scale --context "$context" --max-fibers "$burst" "$here/app/services/runner" 
   sleep 5
   ly scale --context "$context" --max-fibers "$burst" "$here/app/services/runner" >/dev/null
 }
-# Set -acquire-timeout among fiber-router's other arguments, if it has any,
-# and change the Deployment only when the value differs. This applies to
-# every Service on the installation.
-args=$(k -n lampyr-system get deploy fiber-router -o jsonpath='{.spec.template.spec.containers[0].args}')
+# Set -acquire-timeout on fiber-router's router container while preserving its
+# gateway flags, and change the Deployment only when the value differs. This
+# applies to every Service on the installation.
+deploy_json=$(k -n lampyr-system get deploy fiber-router -o json)
 patch=$(python3 -c '
 import json, sys
-current = json.loads(sys.argv[1]) if sys.argv[1] else []
-wanted, skip = ["-acquire-timeout=120s"], False
+containers = json.loads(sys.argv[1])["spec"]["template"]["spec"]["containers"]
+idx, router = next((i, c) for i, c in enumerate(containers) if c["name"] == "router")
+current = router.get("args") or []
+wanted, skip = [], False
 for arg in current:
     if skip:
         skip = False
@@ -105,9 +107,10 @@ for arg in current:
         skip = True  # "-acquire-timeout 3s": the value is the next argument
     elif not arg.lstrip("-").startswith("acquire-timeout="):
         wanted.append(arg)
+wanted.append("-acquire-timeout=120s")
 if wanted != current:
-    print(json.dumps([{"op": "add", "path": "/spec/template/spec/containers/0/args", "value": wanted}]))
-' "$args")
+    print(json.dumps([{"op": "add", "path": f"/spec/template/spec/containers/{idx}/args", "value": wanted}]))
+' "$deploy_json")
 if [ -n "$patch" ]; then
   k -n lampyr-system patch deploy fiber-router --type json -p "$patch" >/dev/null
   k -n lampyr-system rollout status deploy fiber-router --timeout=180s >/dev/null

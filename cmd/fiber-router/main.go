@@ -15,13 +15,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/hyperlight-dev/lampyr/internal/agentgateway"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"google.golang.org/grpc"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
@@ -56,6 +61,15 @@ type routerFlags struct {
 	cacheReuseEndpoints bool
 	probe               string
 	probePort           int
+	initConfig          string
+	gatewayConfig       string
+	gatewayCertsDir     string
+	gatewayDefaultCert  string
+	gatewayDefaultKey   string
+	gatewayReadinessURL string
+	gatewayProbeURL     string
+	extProcListen       string
+	wsListen            string
 }
 
 func parseFlags(args []string) (routerFlags, error) {
@@ -66,15 +80,38 @@ func parseFlagsTo(args []string, output io.Writer) (routerFlags, error) {
 	fs := flag.NewFlagSet("fiber-router", flag.ContinueOnError)
 	fs.SetOutput(output)
 	var cfg routerFlags
-	fs.StringVar(&cfg.listen, "listen", ":8080", "HTTP route address")
-	fs.StringVar(&cfg.routes, "routes-dir", "/var/lib/lampyr/routes", "projected route configuration")
+	fs.StringVar(&cfg.listen, "listen", ":8080", "HTTP admin/probe or route address")
+	fs.StringVar(&cfg.routes, "routes-dir", "", "optional local directory of Revision route JSON files")
 	fs.StringVar(&cfg.metrics, "metrics-listen", ":9090", "Prometheus metrics address; empty disables it")
 	fs.DurationVar(&cfg.acquireTimeout, "acquire-timeout", fiberdintegration.DefaultAcquireTimeout, "how long a request waits for its grant's home, and then for the clone")
 	fs.BoolVar(&cfg.cacheReuseEndpoints, "cache-reuse-endpoints", true, "reuse verified Fiber endpoints between requests without per-request Clone RPCs")
 	fs.StringVar(&cfg.probe, "probe", "", "GET a path from the running local router")
 	fs.IntVar(&cfg.probePort, "probe-port", 8080, "local router port for --probe")
+	fs.StringVar(&cfg.initConfig, "init-config", "", "write bootstrap agentgateway configuration to this file and exit")
+	fs.StringVar(&cfg.gatewayConfig, "gateway-config", "", "live agentgateway configuration file path")
+	fs.StringVar(&cfg.gatewayCertsDir, "gateway-certs-dir", "/var/run/lampyr-gateway/certs", "directory for materialized SNI TLS secrets")
+	fs.StringVar(&cfg.gatewayDefaultCert, "gateway-default-cert", "", "optional default HTTPS certificate file")
+	fs.StringVar(&cfg.gatewayDefaultKey, "gateway-default-key", "", "optional default HTTPS private key file")
+	fs.StringVar(&cfg.gatewayReadinessURL, "gateway-readiness-url", "http://127.0.0.1:15021/healthz/ready", "agentgateway readiness URL")
+	fs.StringVar(&cfg.gatewayProbeURL, "gateway-probe-url", "http://127.0.0.1:8090", "agentgateway internal listener URL for config generation probes")
+	fs.StringVar(&cfg.extProcListen, "extproc-listen", "127.0.0.1:18080", "local gRPC ext_proc listen address for agentgateway")
+	fs.StringVar(&cfg.wsListen, "ws-listen", "127.0.0.1:18081", "local WebSocket tunnel listen address for agentgateway")
 	if err := fs.Parse(args); err != nil {
 		return routerFlags{}, err
+	}
+	if (cfg.gatewayDefaultCert == "") != (cfg.gatewayDefaultKey == "") {
+		return routerFlags{}, errors.New(
+			"-gateway-default-cert and -gateway-default-key must be set together",
+		)
+	}
+	routesExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "routes-dir" {
+			routesExplicit = true
+		}
+	})
+	if !routesExplicit && cfg.gatewayConfig == "" {
+		cfg.routes = "/var/lib/lampyr/routes"
 	}
 	return cfg, nil
 }
@@ -90,6 +127,16 @@ func main() {
 	cfg, err := parseFlags(os.Args[1:])
 	if err != nil {
 		os.Exit(flagExitCode(err))
+	}
+	if cfg.initConfig != "" {
+		rendered, err := agentgateway.RenderConfig(agentgateway.ConfigOptions{}, nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if _, err := agentgateway.WriteAtomic(cfg.initConfig, rendered); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	if cfg.probe != "" {
 		if err := writeProbeResponse(cfg.probePort, cfg.probe, os.Stdout); err != nil {
@@ -127,6 +174,83 @@ func main() {
 	}
 	router.AcquireTimeout = cfg.acquireTimeout
 	router.CacheReuseEndpoints = cfg.cacheReuseEndpoints
+
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+
+	var agwDrain func()
+	if cfg.gatewayConfig != "" {
+		router.SetReady(false)
+		table := agentgateway.NewTable()
+		extLis, err := net.Listen("tcp", cfg.extProcListen)
+		if err != nil {
+			router.Close()
+			log.Fatalf("ext_proc listener: %v", err)
+		}
+		wsLis, err := net.Listen("tcp", cfg.wsListen)
+		if err != nil {
+			extLis.Close()
+			router.Close()
+			log.Fatalf("websocket listener: %v", err)
+		}
+		agwReqCtx, cancelAgwRequests := context.WithCancel(context.Background())
+		grpcServer := grpc.NewServer(
+			grpc.NumStreamWorkers(uint32(max(runtime.GOMAXPROCS(0)*4, 32))),
+			grpc.MaxConcurrentStreams(4096),
+			grpc.InitialWindowSize(1<<20),
+			grpc.InitialConnWindowSize(1<<20),
+		)
+		extprocv3.RegisterExternalProcessorServer(grpcServer, &agentgateway.ExtProcServer{
+			Router:  router,
+			Table:   table,
+			BaseCtx: agwReqCtx,
+		})
+		go func() {
+			if err := grpcServer.Serve(extLis); err != nil {
+				log.Printf("ext_proc server: %v", err)
+			}
+		}()
+		wsHandler := &agentgateway.WebSocketHandler{
+			Router:  router,
+			Table:   table,
+			BaseCtx: agwReqCtx,
+		}
+		wsServer := &http.Server{
+			Handler:           wsHandler,
+			ReadHeaderTimeout: 5 * time.Second,
+			Protocols:         protocols,
+			BaseContext:       func(net.Listener) context.Context { return agwReqCtx },
+		}
+		go func() {
+			if err := wsServer.Serve(wsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("websocket server: %v", err)
+			}
+		}()
+		probeAddr := cfg.listen
+		if strings.HasPrefix(probeAddr, ":") {
+			probeAddr = "127.0.0.1" + probeAddr
+		}
+		agwController := &agentgateway.Controller{
+			API:           client,
+			Router:        router,
+			Table:         table,
+			SyncRevisions: cfg.routes == "",
+			ConfigPath:    cfg.gatewayConfig,
+			CertsDir:      cfg.gatewayCertsDir,
+			DefaultCert:   cfg.gatewayDefaultCert,
+			DefaultKey:    cfg.gatewayDefaultKey,
+			Options: agentgateway.ConfigOptions{
+				ExtProcAddr:     cfg.extProcListen,
+				WebSocketAddr:   cfg.wsListen,
+				RouterProbeAddr: probeAddr,
+			},
+			ReadinessURL:       cfg.gatewayReadinessURL,
+			GenerationProbeURL: cfg.gatewayProbeURL,
+		}
+		go agwController.Run(ctx)
+		agwDrain = newAgwDrain(router, wsHandler, wsServer, grpcServer, cancelAgwRequests)
+	}
 	if cfg.metrics != "" {
 		metricsServer := &http.Server{Addr: cfg.metrics, Handler: fiberdintegration.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
@@ -139,12 +263,14 @@ func main() {
 			metricsServer.Close()
 		}()
 	}
-	// Kourier speaks h2c to the fiber-router-h2c Service, for gRPC fibers;
-	// routes through the fiber-router Service stay HTTP/1.1.
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-	handler := traceRouterHandler(router.Handler())
+	var handler http.Handler
+	if cfg.gatewayConfig != "" {
+		// In agentgateway mode, -listen only answers readiness/health probes;
+		// all workload routing goes through agentgateway and ext_proc/ws.
+		handler = router.ProbeHandler()
+	} else {
+		handler = traceRouterHandler(router.Handler())
+	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, Protocols: protocols}
 	listener, err := net.Listen("tcp", cfg.listen)
 	if err != nil {
@@ -152,7 +278,7 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("Lampyr protocol consumer on %s", cfg.listen)
-	if err := serve(ctx, listener, server, router); err != nil {
+	if err := serveWithDrain(ctx, listener, server, router, agwDrain); err != nil {
 		shutdownTracing()
 		log.Println(err)
 		os.Exit(1)
@@ -183,6 +309,37 @@ func traceRouterRequest(request *http.Request) bool {
 // fibers are still released before the kubelet kills the router.
 var drainTimeout = 20 * time.Second
 
+func newAgwDrain(
+	router *fiberdintegration.Router,
+	wsHandler *agentgateway.WebSocketHandler,
+	wsServer *http.Server,
+	grpcServer *grpc.Server,
+	cancelAgwRequests context.CancelFunc,
+) func() {
+	return func() {
+		router.StopRequests()
+		if wsHandler != nil {
+			wsHandler.StopAccepting()
+		}
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+		defer cancelDrain()
+		wsShutdownDone := make(chan struct{})
+		go func() {
+			defer close(wsShutdownDone)
+			_ = wsServer.Shutdown(drainCtx)
+		}()
+		go grpcServer.GracefulStop()
+		router.WaitRequests(drainCtx)
+		if wsHandler != nil {
+			_ = wsHandler.Wait(drainCtx)
+		}
+		<-wsShutdownDone
+		cancelAgwRequests()
+		grpcServer.Stop()
+		_ = wsServer.Close()
+	}
+}
+
 type routerLoop interface {
 	Run(context.Context)
 	Close() error
@@ -196,6 +353,10 @@ type routerLoop interface {
 // alone does not do for streams and hijacked WebSockets, so their fibers are
 // released before Close returns.
 func serve(ctx context.Context, listener net.Listener, server *http.Server, router routerLoop) error {
+	return serveWithDrain(ctx, listener, server, router, nil)
+}
+
+func serveWithDrain(ctx context.Context, listener net.Listener, server *http.Server, router routerLoop, extraDrain func()) error {
 	base, endRequests := context.WithCancel(context.Background())
 	defer endRequests()
 	server.BaseContext = func(net.Listener) context.Context { return base }
@@ -205,6 +366,16 @@ func serve(ctx context.Context, listener net.Listener, server *http.Server, rout
 		defer close(looped)
 		router.Run(loop)
 	}()
+	var timerMu sync.Mutex
+	var drainTimer *time.Timer
+	defer func() {
+		timerMu.Lock()
+		t := drainTimer
+		timerMu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+	}()
 	drained := make(chan struct{})
 	failed := make(chan struct{})
 	go func() {
@@ -212,11 +383,25 @@ func serve(ctx context.Context, listener net.Listener, server *http.Server, rout
 		select {
 		case <-ctx.Done():
 		case <-failed:
+			if extraDrain != nil {
+				extraDrain()
+			}
 			// Nothing is left to drain, and waiting on ctx would outlive
 			// serve.
 			return
 		}
-		time.AfterFunc(drainTimeout, endRequests)
+		var wg sync.WaitGroup
+		if extraDrain != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				extraDrain()
+			}()
+		}
+		t := time.AfterFunc(drainTimeout, endRequests)
+		timerMu.Lock()
+		drainTimer = t
+		timerMu.Unlock()
 		closeCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
 		if err := server.Shutdown(closeCtx); err != nil {
@@ -224,6 +409,7 @@ func serve(ctx context.Context, listener net.Listener, server *http.Server, rout
 			endRequests()
 			server.Close()
 		}
+		wg.Wait()
 	}()
 	err := server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {

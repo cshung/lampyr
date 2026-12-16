@@ -55,7 +55,7 @@ CONTROLLER_MANIFEST = "build/fiberd-k8s-controller.yaml"
 BOOTSTRAP_SOURCES = "k8s/upstream/sources.json"
 BOOTSTRAP_MANIFESTS = {
     f"k8s/upstream/{name}.yaml"
-    for name in ("serving-crds", "serving-core", "kourier", "cert-manager")
+    for name in ("serving-crds", "serving-core", "cert-manager")
 }
 PINNED_IMAGE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 MANIFEST_IMAGE = re.compile(r"^\s+(?:- )?image:\s*[\"']?([^\s\"']+)", re.MULTILINE)

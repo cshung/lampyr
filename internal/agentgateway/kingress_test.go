@@ -1265,7 +1265,7 @@ func TestControllerFollowUpReviewFixes(t *testing.T) {
 	}
 }
 
-func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
+func TestControllerClusterLocalTLSIsolation(t *testing.T) {
 	router, _ := setupTestRouter(t, project.ExecutionReuse, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ok")
 	}))
@@ -1347,48 +1347,6 @@ func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
 		},
 	}
 
-	kourierIng := &netv1alpha1.Ingress{
-		TypeMeta: metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       "kourier-ing",
-			Namespace:  "default",
-			Generation: 2,
-			Annotations: map[string]string{
-				networking.IngressClassAnnotationKey: KourierIngressClass,
-			},
-		},
-		Spec: netv1alpha1.IngressSpec{
-			Rules: []netv1alpha1.IngressRule{{
-				Hosts:      []string{"hello.default.example.com"},
-				Visibility: netv1alpha1.IngressVisibilityExternalIP,
-				HTTP: &netv1alpha1.HTTPIngressRuleValue{
-					Paths: []netv1alpha1.HTTPIngressPath{{
-						Splits: []netv1alpha1.IngressBackendSplit{{
-							IngressBackend: netv1alpha1.IngressBackend{
-								ServiceNamespace: "default",
-								ServiceName:      "hello-00001",
-								ServicePort:      intstr.FromInt(80),
-							},
-							Percent: 100,
-						}},
-					}},
-				},
-			}},
-		},
-	}
-	kourierIng.Status.InitializeConditions()
-	kourierIng.Status.ObservedGeneration = 2
-	kourierIng.Status.MarkNetworkConfigured()
-	kourierIng.Status.MarkLoadBalancerReady(
-		[]netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: "kourier.kourier-system.svc.cluster.local"}},
-		[]netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: "kourier-internal.kourier-system.svc.cluster.local"}},
-	)
-
-	kourierCtrlSvc := &corev1.Service{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
-		ObjectMeta: metav1.ObjectMeta{Name: "net-kourier-controller", Namespace: "knative-serving"},
-	}
-
 	toU := func(obj any) *unstructured.Unstructured {
 		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 		if err != nil {
@@ -1405,7 +1363,7 @@ func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
 			secretGVR:   "SecretList",
 			serviceGVR:  "ServiceList",
 		},
-		toU(privSecret), toU(privIng), toU(kourierIng), toU(kourierCtrlSvc),
+		toU(privSecret), toU(privIng),
 	)
 
 	fakeNow := time.Now()
@@ -1425,7 +1383,6 @@ func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
 	if err := ctrl.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-
 	cfgBytes, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1475,42 +1432,6 @@ func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
 		t.Fatal("public catch-all rule exposed explicit ClusterLocal TLS host")
 	}
 
-	// While net-kourier-controller Service exists, kourier-ing status stays Kourier's (no ping-pong),
-	// including across ordinary spec generation bumps within the 30s grace window.
-	if !strings.Contains(string(cfgBytes), "hello.default.example.com") {
-		t.Fatalf("expected kourier-ing route in agentgateway config during cutover:\n%s", cfgBytes)
-	}
-	kourierIng.Generation = 3
-	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Update(context.Background(), toU(kourierIng), metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ctrl.Sync(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	gotKourier, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "kourier-ing", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var curKourier netv1alpha1.Ingress
-	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotKourier.Object, &curKourier)
-	if curKourier.Status.PublicLoadBalancer == nil || curKourier.Status.PublicLoadBalancer.Ingress[0].DomainInternal != "kourier.kourier-system.svc.cluster.local" {
-		t.Fatalf("Controller overwrote Kourier KIngress status during 30s generation grace: %+v", curKourier.Status)
-	}
-
-	// If Kourier fails to reconcile generation 3 after 31s (e.g. scaled down), Controller takes over status.
-	fakeNow = fakeNow.Add(31 * time.Second)
-	if err := ctrl.Sync(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	gotKourierAfter, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "kourier-ing", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var afterKourier netv1alpha1.Ingress
-	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotKourierAfter.Object, &afterKourier)
-	if afterKourier.Status.PublicLoadBalancer == nil || afterKourier.Status.PublicLoadBalancer.Ingress[0].DomainInternal != PublicServiceDomain {
-		t.Fatalf("expected PublicServiceDomain after stuck Kourier timeout, got %+v", afterKourier.Status)
-	}
 }
 
 func TestWave3KingressProbeHostAliasH2CEmptyHeaderOrderAndExpandedHosts(t *testing.T) {

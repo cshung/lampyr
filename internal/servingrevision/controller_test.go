@@ -12,15 +12,12 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,7 +25,6 @@ import (
 
 	"github.com/Azure/fiberd/pkg/tlsconf"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/project"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -37,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/validation"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
@@ -637,11 +632,8 @@ func TestReconcileWaitsForTheGrantDeploymentRollout(t *testing.T) {
 	if err := reconciler.ReconcileKind(ctx, revision); err != nil {
 		t.Fatal(err)
 	}
-	// Past the grant, the Revision waits on the router, which this test
-	// doesn't run.
-	condition = revision.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable)
-	if condition == nil || condition.Reason != "RouterMetadataPending" {
-		t.Fatalf("ResourcesAvailable = %+v, want the grant ready", condition)
+	if !revision.IsReady() {
+		t.Fatalf("Revision Ready = false after CapacityGrant Deployment rollout: %+v", revision.Status)
 	}
 }
 
@@ -805,197 +797,6 @@ func TestValidateRevisionRequiresFiberdTemplate(t *testing.T) {
 	}
 	if _, err := validateRevision(revision); err == nil {
 		t.Fatal("Revision without a fiberd template was accepted")
-	}
-}
-
-func TestRevisionRouterMetadataKeepsCompoundIdentitiesDistinct(t *testing.T) {
-	ctx := context.Background()
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-	})
-	reconciler := &Reconciler{kube: client}
-	revisions := []*servingv1.Revision{
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "a--b", Name: "c"}},
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "b--c"}},
-	}
-	spec := revisionSpec{execution: project.ExecutionPolicy{Mode: project.ExecutionFresh}, timeout: time.Second}
-	for _, revision := range revisions {
-		if _, err := reconciler.publishRevision(ctx, revision, spec); err != nil {
-			t.Fatal(err)
-		}
-		key := revisionMetadataKey(revision)
-		if errors := validation.IsConfigMapKey(key); len(errors) != 0 {
-			t.Errorf("route filename %q is not a valid ConfigMap key: %v", key, errors)
-		}
-	}
-	config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(config.Data) != 2 {
-		t.Fatalf("published %d route files, want 2 independent Revisions: %v", len(config.Data), config.Data)
-	}
-	if err := reconciler.FinalizeKind(ctx, revisions[0]); err != nil {
-		t.Fatal(err)
-	}
-	config, err = client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := config.Data[revisionMetadataKey(revisions[1])]; !exists {
-		t.Fatal("finalizing one Revision removed the other Revision's metadata")
-	}
-}
-
-func TestRevisionRouterMetadataMigratesLegacyFilename(t *testing.T) {
-	const legacyKey = "revision-a--b--c.json"
-	for _, operation := range []string{"publish", "republish", "finalize"} {
-		for _, legacy := range []struct {
-			name, document string
-			owned          bool
-		}{
-			{"matching", `{"kind":"revision","namespace":"a--b","revision":"c"}`, true},
-			{"colliding", `{"kind":"revision","namespace":"a","revision":"b--c"}`, false},
-			{"invalid", `not-json`, false},
-		} {
-			t.Run(operation+"/"+legacy.name, func(t *testing.T) {
-				ctx := context.Background()
-				client := fake.NewSimpleClientset(&corev1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-					Data:       map[string]string{legacyKey: legacy.document},
-				})
-				reconciler := &Reconciler{kube: client}
-				revision := &servingv1.Revision{ObjectMeta: metav1.ObjectMeta{Namespace: "a--b", Name: "c"}}
-				spec := revisionSpec{execution: project.ExecutionPolicy{Mode: project.ExecutionFresh}, timeout: time.Second}
-				if operation == "republish" {
-					if _, err := reconciler.publishRevision(ctx, revision, spec); err != nil {
-						t.Fatal(err)
-					}
-					config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-					if err != nil {
-						t.Fatal(err)
-					}
-					config.Data[legacyKey] = legacy.document
-					if _, err := client.CoreV1().ConfigMaps(systemNamespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if operation != "finalize" {
-					if _, err := reconciler.publishRevision(ctx, revision, spec); err != nil {
-						t.Fatal(err)
-					}
-				} else if err := reconciler.FinalizeKind(ctx, revision); err != nil {
-					t.Fatal(err)
-				}
-				config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				document, exists := config.Data[legacyKey]
-				if legacy.owned && exists {
-					t.Error("owned legacy filename survived migration")
-				}
-				if !legacy.owned && (!exists || document != legacy.document) {
-					t.Error("legacy metadata without a matching identity was changed")
-				}
-			})
-		}
-	}
-}
-
-func TestRevisionRouterMetadataLifecycle(t *testing.T) {
-	ctx := context.Background()
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-	})
-	reconciler := &Reconciler{kube: client}
-	revision := &servingv1.Revision{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "demo-00001",
-			Namespace: "default",
-			Labels: map[string]string{
-				"serving.knative.dev/routingState": "active",
-			},
-		},
-	}
-	spec := revisionSpec{
-		execution: project.ExecutionPolicy{
-			Mode:        project.ExecutionReuse,
-			IdleTimeout: "30s",
-		},
-		timeout: 15 * time.Second,
-	}
-	version, err := reconciler.publishRevision(ctx, revision, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(
-		ctx,
-		"lampyr-routes",
-		metav1.GetOptions{},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var document struct {
-		Kind      string                  `json:"kind"`
-		Namespace string                  `json:"namespace"`
-		Revision  string                  `json:"revision"`
-		Execution project.ExecutionPolicy `json:"execution"`
-		Timeout   string                  `json:"timeout"`
-		Routed    bool                    `json:"routed"`
-	}
-	key := revisionMetadataKey(revision)
-	if err := json.Unmarshal([]byte(config.Data[key]), &document); err != nil {
-		t.Fatal(err)
-	}
-	if document.Kind != "revision" ||
-		document.Namespace != revision.Namespace ||
-		document.Revision != revision.Name ||
-		document.Execution != spec.execution ||
-		document.Timeout != spec.timeout.String() ||
-		!document.Routed {
-		t.Fatalf("router metadata = %#v", document)
-	}
-	routes := t.TempDir()
-	legacyFile := filepath.Join(routes, "revision-default--demo-00001.json")
-	if err := os.WriteFile(legacyFile, []byte(config.Data[key]), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	consumer, err := fiberdintegration.NewRouter(&fiberdintegration.CallerGrants{}, routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer consumer.Close()
-	router := httptest.NewServer(consumer)
-	defer router.Close()
-	reconciler.http = router.Client()
-	reconciler.router = router.URL + "/readyz"
-	if err := reconciler.waitForRouter(ctx, revision, version); err != nil {
-		t.Fatalf("legacy projection is not ready: %v", err)
-	}
-	if err := os.Rename(legacyFile, filepath.Join(routes, key)); err != nil {
-		t.Fatal(err)
-	}
-	if err := consumer.Reload(); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconciler.waitForRouter(ctx, revision, version); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconciler.FinalizeKind(ctx, revision); err != nil {
-		t.Fatal(err)
-	}
-	config, err = client.CoreV1().ConfigMaps(systemNamespace).Get(
-		ctx,
-		"lampyr-routes",
-		metav1.GetOptions{},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := config.Data[key]; exists {
-		t.Fatal("router metadata survived Revision finalization")
 	}
 }
 
@@ -1284,14 +1085,6 @@ func TestEveryRequeuePathToleratesANilController(t *testing.T) {
 		Data:       map[string]string{"grantImage": "fiberd", "helperImage": "helper"},
 	}
 	certificate := routerCertificate(t, newKey(t))
-	replicas := int32(1)
-	rolledOut := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "fiberd-demo-00001", Namespace: "default", Generation: 1},
-		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
-		Status: appsv1.DeploymentStatus{
-			ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1,
-		},
-	}
 	// The grant as the Reconciler would write it, with `status`, or with a
 	// stale spec for a nil one.
 	grant := func(status map[string]any) *unstructured.Unstructured {
@@ -1345,12 +1138,6 @@ func TestEveryRequeuePathToleratesANilController(t *testing.T) {
 			name: "grant pending", kube: []runtime.Object{install, certificate},
 			grants: []runtime.Object{grant(conditions("False", "Admitting"))}, reason: "CapacityGrantPending",
 		},
-		// Past the grant, the Revision waits on the router, which this test
-		// doesn't run.
-		{
-			name: "router pending", kube: []runtime.Object{install, certificate, rolledOut},
-			grants: []runtime.Object{grant(conditions("True", "Available"))}, reason: "RouterMetadataPending",
-		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			reconciler := &Reconciler{
@@ -1369,7 +1156,7 @@ func TestEveryRequeuePathToleratesANilController(t *testing.T) {
 	}
 }
 
-func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
+func TestReuseContainerConcurrencyValidation(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	makeRev := func(mode string, cc int64) *servingv1.Revision {
 		return &servingv1.Revision{
@@ -1480,75 +1267,5 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 	concurrencyMetric.Annotations[autoscaling.MetricAnnotationKey] = autoscaling.Concurrency
 	if _, err := validateRevision(concurrencyMetric); err != nil {
 		t.Fatalf("validateRevision with concurrency metric: %v", err)
-	}
-
-	ctx := context.Background()
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-	})
-	reconciler := &Reconciler{kube: client}
-	rev := makeRev(project.ExecutionReuse, 0)
-	rev.Labels = map[string]string{"serving.knative.dev/routingState": "active"}
-	spec, err := validateRevision(rev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	version, err := reconciler.publishRevision(ctx, rev, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cm, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var route fiberdintegration.RevisionRoute
-	if err := json.Unmarshal([]byte(cm.Data[revisionMetadataKey(rev)]), &route); err != nil {
-		t.Fatal(err)
-	}
-	if route.ContainerConcurrency == nil || *route.ContainerConcurrency != 0 {
-		t.Fatalf("published ContainerConcurrency = %v, want 0", route.ContainerConcurrency)
-	}
-	if route.TargetConcurrency == nil || *route.TargetConcurrency != 70 {
-		t.Fatalf("published TargetConcurrency = %v, want 70", route.TargetConcurrency)
-	}
-	if got := route.SlotConcurrency(spec.execution); got != 0 {
-		t.Fatalf("SlotConcurrency = %d, want unlimited (0)", got)
-	}
-	if got := route.SlotTarget(spec.execution); got != 70 {
-		t.Fatalf("SlotTarget = %v, want 70", got)
-	}
-	if route.Version() != version {
-		t.Fatalf("route.Version() = %s, want compatibility version %s", route.Version(), version)
-	}
-
-	// Legacy reuse Revisions with containerConcurrency=1 must omit the field so
-	// rolling upgrades keep the exact Version() digest against an older router.
-	rev1 := makeRev(project.ExecutionReuse, 1)
-	rev1.Labels = map[string]string{"serving.knative.dev/routingState": "active"}
-	spec1, err := validateRevision(rev1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ver1, err := reconciler.publishRevision(ctx, rev1, spec1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cm1, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw1 := cm1.Data[revisionMetadataKey(rev1)]
-	if strings.Contains(raw1, "containerConcurrency") {
-		t.Fatalf("containerConcurrency=1 should be omitted for rolling-upgrade compatibility, got %s", raw1)
-	}
-	if strings.Contains(raw1, "targetConcurrency") {
-		t.Fatalf("containerConcurrency=1 target should be omitted for rolling-upgrade compatibility, got %s", raw1)
-	}
-	var route1 fiberdintegration.RevisionRoute
-	if err := json.Unmarshal([]byte(raw1), &route1); err != nil {
-		t.Fatal(err)
-	}
-	if route1.Version() != ver1 {
-		t.Fatalf("route1.Version() = %s, want %s", route1.Version(), ver1)
 	}
 }
