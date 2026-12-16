@@ -366,14 +366,12 @@ func serveWithDrain(ctx context.Context, listener net.Listener, server *http.Ser
 		defer close(looped)
 		router.Run(loop)
 	}()
-	var timerMu sync.Mutex
+	// drainTimer is written only by the drain goroutine, and the deferred
+	// Stop runs after <-drained.
 	var drainTimer *time.Timer
 	defer func() {
-		timerMu.Lock()
-		t := drainTimer
-		timerMu.Unlock()
-		if t != nil {
-			t.Stop()
+		if drainTimer != nil {
+			drainTimer.Stop()
 		}
 	}()
 	drained := make(chan struct{})
@@ -398,10 +396,7 @@ func serveWithDrain(ctx context.Context, listener net.Listener, server *http.Ser
 				extraDrain()
 			}()
 		}
-		t := time.AfterFunc(drainTimeout, endRequests)
-		timerMu.Lock()
-		drainTimer = t
-		timerMu.Unlock()
+		drainTimer = time.AfterFunc(drainTimeout, endRequests)
 		closeCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
 		if err := server.Shutdown(closeCtx); err != nil {
