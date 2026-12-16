@@ -20,70 +20,91 @@ build/ly scale --max-fibers 8 services/hello-edge
 kubeconfig `current-context`.
 
 `ly scale` sets the Revision's `autoscaling.knative.dev/max-scale`, from which
-Lampyr rewrites the Revision's CapacityGrant. It then waits, up to 4 minutes,
-until fiberd-k8s-controller reports the grant Ready with the new limit and has
-finished replacing its Pod. It fails at once, and restores the previous limit,
-if the controller refuses the grant or the rollout gives up.
+Lampyr rewrites the Revision's CapacityGrant. It then waits up to 4 minutes for
+fiberd-k8s-controller to report the grant Ready with the new limit and finish
+replacing its Pod. If the controller refuses the grant, `ly scale` fails at
+once. If the rollout gives up first, it fails after the wait. Either way it
+restores the previous limit.
 
-## How far one Revision scales
+## Sizing
 
-All of a Revision's Fibers run in one home Pod on one node. Up to 100 Fibers,
-the home's memory ceiling is 1.5 GiB and its Pod's memory limit 2 GiB. Above
-that the ceiling is 16 MiB per Fiber, at most 64 GiB, and the limit is the
-ceiling plus 512 MiB. fiberd-k8s-controller makes the Pod's memory limit its
-request too, so the scheduler places the home only on a node with that memory
-free.
+All of a Revision's Fibers run in one home Pod on one node, so one Revision's
+limit is bounded by what a single node can hold. The default is 100 Fibers.
 
-The home's Pod also reserves a flat 2 GiB of ephemeral storage for its zygote
-snapshot, fiberd's working space, and logs. It does not grow with the Fiber
-limit: a home's on-disk footprint is dominated by its one snapshot (about
-260-295 MiB for a Node.js template) and barely changes per Fiber. The
-controller makes that limit its request too, so every home reserves 2 GiB of
-its node's allocatable ephemeral storage, used or not, and a node fits at most
-its allocatable ephemeral storage divided by 2 GiB: a node with about 100 GB
-allocatable fits about forty-six homes, where a flat 10 GiB fit about nine. A
-home that fits no node stays Pending with `Insufficient ephemeral-storage`;
-give nodes larger disks, or add nodes.
+| Fibers | Memory ceiling | Pod memory limit and request | Ephemeral storage | CPU request |
+|---|---|---|---|---|
+| Up to 100 | 1.5 GiB | 2 GiB | 2 GiB | 10m |
+| Above 100 | 16 MiB per Fiber, at most 64 GiB | Ceiling plus 512 MiB | 2 GiB | 1 millicore per Fiber, at most 2 CPUs |
 
-The home's CPU is only a request, never a limit, so a home is not throttled and
-may use every CPU its node has free while it restores Fibers. Up to 100 Fibers
-it requests 10m; above that a millicore per Fiber, at most two CPUs, so the
-scheduler keeps room for it. If no node fits the resized home for 30 seconds,
-`ly scale` fails with the scheduler's message and restores the previous
-limit. On a cluster that autoscales, adding a node can take longer than that;
-once the node is up, run `ly scale` again.
+- The memory ceiling is what fiberd allows all of the home's Fibers together.
+  fiberd-k8s-controller makes the Pod's memory limit its request, so the
+  scheduler places the home only on a node with that much memory free.
+- Ephemeral storage holds the zygote snapshot, fiberd's working space, and
+  logs. It does not grow with the Fiber limit. A Node.js template's snapshot is
+  about 260-295 MiB. Each home reserves 2 GiB of its node's allocatable
+  ephemeral storage, used or not, so a node with about 100 GB allocatable fits
+  about forty-six homes.
+- The CPU figure is a request, not a limit. A home is not throttled, so it can
+  use any free CPU on its node while it restores Fibers.
 
-A `ly scale` that changes the Fiber limit replaces the home Pod. Requests in
-flight on the old home are dropped, and requests that arrive before the new
-home is ready get 503; clients should retry. A request that still finds the
-old home asks for the new one and clones there instead.
+## Scheduling and rollout
+
+A home that fits no node stays Pending with `Insufficient ephemeral-storage`.
+Give nodes larger disks or add nodes.
+
+If no node fits the resized home for 30 seconds, `ly scale` fails with the
+scheduler's message and restores the previous limit. On a cluster that
+autoscales, adding a node can take longer than 30 seconds. Once the node is up,
+run `ly scale` again.
+
+A `ly scale` that changes the Fiber limit replaces the home Pod:
+
+- Requests in flight on the old home are dropped.
+- Requests that arrive before the new home is ready get 503. Clients should
+  retry.
+- A request that still finds the old home asks for the new one and clones
+  there instead.
+
+Set the limit with `--max-fibers`, not by editing the CapacityGrant. Lampyr
+replaces the grant's whole spec the next time it changes it.
+
+## Requests and restores
 
 Fresh HTTP and gRPC requests reach the home directly from Lampyr's agentgateway
-ingress after its control sidecar acquires a Fiber endpoint; reuse requests,
+ingress after its control sidecar acquires a Fiber endpoint. Reuse requests,
 WebSocket upgrades, and mixed-protocol routes pass through the sidecar's local
 proxy.
 
-A home restores at most two Fibers per CPU at once, at most 16, and refuses a
-clone whose deadline can't cover the restores ahead of it: grant Pods run stock
-fiberd, which does not bound restores, so Lampyr's helper does. Lampyr no
-longer keeps home arguments such as `-max-restores`. Set the home's size
-through `--max-fibers`, not by editing the CapacityGrant: Lampyr replaces the
-grant's whole spec the next time it changes it.
+A home restores at most two Fibers per CPU, and never more than 16 at once. It
+refuses a clone whose deadline cannot cover the restores ahead of it. Grant Pods
+run stock fiberd, which does not bound restores, so Lampyr's helper enforces
+this limit.
 
-A request waits up to 3 seconds for fiber-router to find its home and then up
-to 3 more for the home's clone, so about 6 seconds in all, before fiber-router
-answers 503. A grant already at `--max-fibers` is answered with 503 and
-`Retry-After` at once, rather than sent to another home. A home's clone rate
-limit, which allows up to 200 clones a second after a burst of 200 and covers
-starts and attaches, is not answered that way: the request waits about its
-`Retry-After`, jittered, and tries again within the clone's deadline, and gets
-503 with `Retry-After` only if that deadline would pass first. A home whose
-helper is restoring too many Fibers to start one more in time is waited out the
-same way, 250ms to 1s at a time. On a small or busy node, a large burst of cold
-requests can miss those deadlines, because restores compete for CPU.
-fiber-router's `-acquire-timeout` flag raises both. Select the `router`
-container by name so `agentgateway`'s flags stay untouched and the router keeps
-its gateway configuration arguments:
+Request timing:
+
+- fiber-router waits up to 3 seconds for a request's home, then up to 3 more
+  for the home's clone. A request therefore waits about 6 seconds before
+  fiber-router answers 503.
+- A grant already at `--max-fibers` answers 503 with `Retry-After` at once. The
+  request is not sent to another home.
+- A clone rate-limited by the home (up to 200 clones a second) is not answered
+  that way. The request waits for the refusal's `Retry-After`, with jitter, and
+  tries again. It gets 503 with `Retry-After` only if the clone's deadline would
+  pass first.
+- A home whose helper is restoring too many Fibers to start another is retried
+  the same way, 250 ms to 1 s at a time.
+
+On a small or busy node, a large burst of cold requests can miss those
+deadlines, because restores compete for CPU.
+
+## Optional: raise the router's acquire timeout
+
+fiber-router's `-acquire-timeout` flag (default 3s) sets both the home wait and
+the clone wait above. Raising it gives cold bursts more time before they get
+503.
+
+The patch below edits only the `router` container's arguments. It keeps the
+router's existing flags and leaves the `agentgateway` container unchanged:
 
 ```bash
 kubectl -n lampyr-system get deployment fiber-router -o json | jq '
@@ -99,5 +120,5 @@ kubectl -n lampyr-system get deployment fiber-router -o json | jq '
   kubectl -n lampyr-system patch deployment fiber-router --type json --patch-file /dev/stdin
 ```
 
-`ly cluster install` resets the router Deployment, so patch it again after a
-reinstall.
+`ly cluster install` resets the router Deployment, so run the patch again after
+a reinstall.
