@@ -2093,4 +2093,223 @@ func TestPerRevisionBundleRetainsLiveFibersAndDemotesOnActiveOverflow(t *testing
 	}
 }
 
+func TestDeferRevisionDirectTLSCoalescesReloadsAndRetriesAfterError(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	store.OnReload = func(context.Context) error { return nil }
+
+	srvID, _ := newTestGrantServerIdentity(t, 141, "grant-coalesce")
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/coalesce-rev", string(srvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Burst of 20 DeferRevisionDirectTLS calls while reload is slow must
+	// coalesce into a single OnReload invocation instead of 20 serialized syncs.
+	var reloadCalls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	store.OnReload = func(context.Context) error {
+		reloadCalls.Add(1)
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return nil
+	}
+
+	store.DeferRevisionDirectTLS("default/coalesce-rev")
+	<-entered
+	for range 19 {
+		store.DeferRevisionDirectTLS("default/coalesce-rev")
+	}
+	close(release)
+
+	hasConfirmedRoot := func() bool {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		return store.confirmedRevisionRoots["default/coalesce-rev"] != ""
+	}
+	isDemoteInflight := func() bool {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		return store.inflight["demote|default/coalesce-rev"]
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for hasConfirmedRoot() || isDemoteInflight() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for coalesced demotion confirmation")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := reloadCalls.Load(); got != 1 {
+		t.Fatalf("20 concurrent DeferRevisionDirectTLS calls ran OnReload %d times, want 1", got)
+	}
+
+	// 2. If OnReload fails, a subsequent DeferRevisionDirectTLS call must still
+	// retry and complete demotion once OnReload recovers.
+	store.OnReload = func(context.Context) error { return nil }
+	store.ObserveClonedHandoffFiber("default/coalesce-rev", string(srvID.CertPEM), &pair1)
+	repromDeadline := time.Now().Add(time.Second)
+	for !store.IsRevisionTrustedConfirmed("default/coalesce-rev", string(srvID.CertPEM)) {
+		if time.Now().After(repromDeadline) {
+			t.Fatal("timed out re-promoting before error retry check")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	var failNext atomic.Bool
+	failNext.Store(true)
+	var retryCalls atomic.Int32
+	failedDone := make(chan struct{})
+	store.OnReload = func(context.Context) error {
+		retryCalls.Add(1)
+		if failNext.CompareAndSwap(true, false) {
+			defer close(failedDone)
+			return errors.New("simulated reload failure")
+		}
+		return nil
+	}
+	store.DeferRevisionDirectTLS("default/coalesce-rev")
+	<-failedDone
+	waitClear := time.Now().Add(time.Second)
+	for isDemoteInflight() {
+		if time.Now().After(waitClear) {
+			t.Fatal("failed demotion worker did not clear inflight marker")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !hasConfirmedRoot() {
+		t.Fatal("failed OnReload prematurely cleared confirmedRevisionRoots")
+	}
+
+	// Retry after transient failure must run OnReload again and confirm demotion!
+	store.DeferRevisionDirectTLS("default/coalesce-rev")
+	retryDeadline := time.Now().Add(time.Second)
+	for retryCalls.Load() < 2 || hasConfirmedRoot() {
+		if time.Now().After(retryDeadline) {
+			t.Fatalf("DeferRevisionDirectTLS did not retry and confirm demotion after failure (retryCalls=%d, hasConfirmed=%v)", retryCalls.Load(), hasConfirmedRoot())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRetiringMaxOneSlotWakesQueuedWaiterWhenSeatFreesAndEvictsOnFinalDrain(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	_, _, pair2 := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+	srvID, srvPin := newTestGrantServerIdentity(t, 142, "grant-retire-waiter")
+
+	fc := &handoffFakeFiberClient{
+		endpoint:         "10.244.10.1:8485",
+		serverPubCertPEM: string(srvID.CertPEM),
+		serverPin:        srvPin,
+		callerCert:       &pair1,
+	}
+	routesDir := t.TempDir()
+	cc := int64(2)
+	target := 2.0
+	rev := fiberdintegration.RevisionRoute{
+		Kind:                 "revision",
+		Namespace:            "default",
+		Revision:             "retire-waiter",
+		Execution:            project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "5m"},
+		ContainerConcurrency: &cc,
+		TargetConcurrency:    &target,
+		Handoff:              true,
+		Timeout:              "30s",
+		Routed:               true,
+	}
+	raw, _ := json.Marshal(rev)
+	_ = os.WriteFile(filepath.Join(routesDir, "rev.json"), raw, 0o644)
+	router, err := fiberdintegration.NewRouter(&maxOneHandoffResolver{client: fc}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	router.AcquireTimeout = 250 * time.Millisecond
+	router.CacheReuseEndpoints = true
+
+	// Seat 1 (long-lived stream) + triggerLease mark the MaxFibers=1 slot retiring.
+	seat1, f1 := router.BeginAcquisition(context.Background(), "default", "retire-waiter", http.MethodGet, "/s1")
+	if f1 != nil {
+		t.Fatalf("seat1: %+v", f1)
+	}
+	defer seat1.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	initialRK := seat1.RoutingKey
+
+	trigger, fTrig := router.BeginUpgradeAcquisition(context.Background(), "default", "retire-waiter", http.MethodGet, "/trig")
+	if fTrig != nil {
+		t.Fatalf("trigger: %+v", fTrig)
+	}
+	if trigger.EvictForRotation() {
+		t.Fatal("EvictForRotation unexpectedly evicted busy slot")
+	}
+
+	// Occupy seat 2 on the retiring slot so concurrency=2 is full, then queue a 3rd waiter.
+	seat2, f2 := router.BeginAcquisition(context.Background(), "default", "retire-waiter", http.MethodGet, "/s2")
+	if f2 != nil {
+		t.Fatalf("seat2: %+v", f2)
+	}
+
+	waiterRes := make(chan struct {
+		lease *fiberdintegration.Lease
+		fail  *fiberdintegration.AcquireFailure
+	}, 1)
+	go func() {
+		l, af := router.BeginAcquisition(context.Background(), "default", "retire-waiter", http.MethodGet, "/waiter")
+		waiterRes <- struct {
+			lease *fiberdintegration.Lease
+			fail  *fiberdintegration.AcquireFailure
+		}{l, af}
+	}()
+	// Give waiter goroutine a moment to enqueue in pool.waiters while both seats are occupied.
+	time.Sleep(25 * time.Millisecond)
+
+	// Finish seat 2 while seat 1 stays active: queued waiter MUST inherit the freed seat
+	// instead of sleeping until AcquireTimeout!
+	seat2.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	gotWaiter := <-waiterRes
+	if gotWaiter.fail != nil {
+		t.Fatalf("queued waiter timed out instead of inheriting freed seat on retiring slot: %+v", gotWaiter.fail)
+	}
+	gotWaiter.lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	// Now finish the final active stream (seat 1); the retiring slot MUST evict so the
+	// next request clones a fresh v2 Fiber!
+	fc.mu.Lock()
+	fc.callerCert = &pair2
+	fc.mu.Unlock()
+	seat1.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+	freshLease, fFresh := router.BeginAcquisition(context.Background(), "default", "retire-waiter", http.MethodGet, "/fresh")
+	if fFresh != nil {
+		t.Fatalf("freshLease: %+v", fFresh)
+	}
+	defer freshLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	if freshLease.RoutingKey == initialRK {
+		t.Fatalf("slot was not evicted on final seat drain: still got %q", freshLease.RoutingKey)
+	}
+}
+
+
 

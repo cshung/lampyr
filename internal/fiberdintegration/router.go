@@ -1679,7 +1679,7 @@ func (router *Router) returnHandedSlot(pool *routerPool, handed *routerSlot) {
 	if handed.retireWhenIdle && handed.active <= 1 && handed.flight == nil {
 		handed.dead = true
 	}
-	if !pool.closed && !handed.dead && !handed.retireWhenIdle {
+	if !pool.closed && !handed.dead {
 		if next := pool.popWaiterLocked(handed, false); next != nil {
 			next.ch <- handed
 			handoffDone = true
@@ -1838,7 +1838,7 @@ func (router *Router) completeFlight(
 	if err == nil && !selected.dead && !pool.closed && fiber.Endpoint != "" {
 		selected.proxying += fl.waiting
 		fl.promoted = true
-		for !selected.retireWhenIdle && slotHasCapacity(selected.active, slotCap) {
+		for (!selected.retireWhenIdle || len(pool.slots) >= pool.limit) && slotHasCapacity(selected.active, slotCap) {
 			wasIdle := selected.active == 0
 			w := pool.popWaiterLocked(selected, !wasIdle)
 			if w == nil {
@@ -2217,7 +2217,7 @@ selectSlot:
 		} else if outcome == LeaseEvictIfIdle {
 			selected.retireWhenIdle = true
 		}
-		if !selected.dead && !selected.retireWhenIdle && slotCanHandoff(selected.active, slotCap) {
+		if !selected.dead && slotCanHandoff(selected.active, slotCap) {
 			if waiter := pool.popWaiterLocked(selected, false); waiter != nil {
 				waiter.ch <- selected
 				pool.mu.Unlock()

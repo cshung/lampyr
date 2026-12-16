@@ -112,6 +112,7 @@ type HandoffTLSStore struct {
 	reloadMu               sync.Mutex
 	closed                 bool
 	clientSyncFlight       bool
+	confirmedSeq           uint64
 	certPath               string
 	keyPath                string
 	confirmedCert          string
@@ -132,6 +133,7 @@ type HandoffTLSStore struct {
 	confirmedRevisionRoots map[string]string          // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
 	deferredRotations      map[string][]byte          // "ns/rev" -> confirmedLeafDER awaiting replacement Clone
 	deferredPendingCert    map[string]string          // "ns/rev" -> latest confirmed-leaf serverPubCertPEM observed during drain
+	pendingDemotes         map[string]bool            // "ns/rev" -> unconfirmed root removed by DeferRevisionDirectTLS
 	overflowRevisions      map[string]bool            // "ns/rev" -> demoted to local proxy while >maxPerRevisionHandoffRoots live Homes exist
 	overflowPendingCert    map[string]string          // "ns/rev" -> latest serverPubCertPEM to restore once live Homes drop below cap
 	rootBundles            map[string]map[string]bool // grant-<tag>.pem -> included public cert hashes
@@ -162,6 +164,7 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		confirmedRevisionRoots: make(map[string]string),
 		deferredRotations:      make(map[string][]byte),
 		deferredPendingCert:    make(map[string]string),
+		pendingDemotes:         make(map[string]bool),
 		overflowRevisions:      make(map[string]bool),
 		overflowPendingCert:    make(map[string]string),
 		rootBundles:            make(map[string]map[string]bool),
@@ -277,6 +280,12 @@ func (s *HandoffTLSStore) RetainRevisions(active map[string]bool) {
 		if !active[revKey] {
 			delete(s.deferredRotations, revKey)
 			delete(s.deferredPendingCert, revKey)
+			delete(s.pendingDemotes, revKey)
+		}
+	}
+	for revKey := range s.pendingDemotes {
+		if !active[revKey] {
+			delete(s.pendingDemotes, revKey)
 		}
 	}
 	for revKey := range s.overflowRevisions {
@@ -295,19 +304,22 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 	if s == nil || revKey == "" {
 		return
 	}
+	flightKey := "demote|" + revKey
 	s.mu.Lock()
 	_, had := s.revisionRoots[revKey]
 	if had {
 		delete(s.revisionRoots, revKey)
 		delete(s.revisionEntries, revKey)
+		s.pendingDemotes[revKey] = true
 	}
-	needReload := had || s.confirmedRevisionRoots[revKey] != ""
+	needReload := had || s.confirmedRevisionRoots[revKey] != "" || s.pendingDemotes[revKey]
 	confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
 	s.deferredRotations[revKey] = confirmedLeaf
 	retireFn := s.RetireUnrotatedSlots
 	onReload := s.OnReload
-	canRun := needReload && !s.closed && s.bgCtx.Err() == nil && onReload != nil
+	canRun := needReload && !s.closed && s.bgCtx.Err() == nil && onReload != nil && !s.inflight[flightKey]
 	if canRun {
+		s.inflight[flightKey] = true
 		s.bgWG.Add(1)
 	}
 	s.mu.Unlock()
@@ -323,11 +335,29 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 		defer s.bgWG.Done()
 		s.reloadMu.Lock()
 		defer s.reloadMu.Unlock()
-		cfg := s.Config()
+
+		s.mu.Lock()
+		stillNeedsDemote := s.revisionRoots[revKey] == "" &&
+			(s.confirmedRevisionRoots[revKey] != "" || s.pendingDemotes[revKey])
+		if !stillNeedsDemote {
+			delete(s.inflight, flightKey)
+			s.mu.Unlock()
+			return
+		}
+		seqBefore := s.confirmedSeq
+		cfg := s.configLocked()
+		s.mu.Unlock()
+
+		defer func() {
+			s.mu.Lock()
+			delete(s.inflight, flightKey)
+			s.mu.Unlock()
+		}()
+
 		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
 		defer cancel()
 		if err := onReload(ctx); err == nil {
-			s.MarkGenerationConfirmed(cfg)
+			s.confirmIfUnchanged(seqBefore, cfg)
 		}
 	}()
 }
@@ -464,6 +494,15 @@ func (s *HandoffTLSStore) RefreshForSync() (HandoffTLSConfig, error) {
 	return s.configLocked(), err
 }
 
+func (s *HandoffTLSStore) confirmIfUnchanged(seqBefore uint64, fallbackCfg HandoffTLSConfig) {
+	s.mu.RLock()
+	alreadyConfirmed := s.confirmedSeq != seqBefore
+	s.mu.RUnlock()
+	if !alreadyConfirmed {
+		s.MarkGenerationConfirmed(fallbackCfg)
+	}
+}
+
 // MarkGenerationConfirmed records `cfg` as active in agentgateway and atomically
 // prunes retired content-addressed files from `dir` under `s.mu` so concurrent
 // EnsureRevisionTrusted/RefreshForSync writes are never removed.
@@ -473,6 +512,7 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.confirmedSeq++
 	if cfg.CertFile != "" && cfg.CertFile == s.certPath {
 		if s.confirmedCert != "" && s.confirmedCert != cfg.CertFile {
 			s.prevConfirmedCert = s.confirmedCert
@@ -496,6 +536,11 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 			}
 		}
 		s.confirmedRevisionRoots = nextConfirmed
+		for revKey := range s.pendingDemotes {
+			if nextConfirmed[revKey] == "" && s.revisionRoots[revKey] == "" {
+				delete(s.pendingDemotes, revKey)
+			}
+		}
 	}
 	keep := map[string]bool{
 		filepath.Base(s.certPath):      true,
@@ -634,6 +679,7 @@ func (s *HandoffTLSStore) SyncClientCert(ctx context.Context) error {
 	s.mu.Lock()
 	changed, err := s.refreshClientPairLocked()
 	needsConfirm := changed || s.confirmedCert != s.certPath || !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER)
+	seqBefore := s.confirmedSeq
 	cfg := s.configLocked()
 	onReload := s.OnReload
 	s.mu.Unlock()
@@ -645,7 +691,7 @@ func (s *HandoffTLSStore) SyncClientCert(ctx context.Context) error {
 			return err
 		}
 	}
-	s.MarkGenerationConfirmed(cfg)
+	s.confirmIfUnchanged(seqBefore, cfg)
 	return nil
 }
 
@@ -1002,10 +1048,12 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 		} else {
 			if revKey != "" {
 				s.revisionRoots[revKey] = grantPath
+				delete(s.pendingDemotes, revKey)
 			}
 			needReload = true
 		}
 	}
+	seqBefore := s.confirmedSeq
 	cfg := s.configLocked()
 	onReload := s.OnReload
 	s.mu.Unlock()
@@ -1021,7 +1069,7 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 
 	if overflowed {
 		if needReload {
-			s.MarkGenerationConfirmed(cfg)
+			s.confirmIfUnchanged(seqBefore, cfg)
 		}
 		s.NotifyRevisionSlotDrained(revKey)
 		return nil
@@ -1036,7 +1084,7 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 		s.confirmedHashes[entry.hash] = true
 	}
 	s.mu.Unlock()
-	s.MarkGenerationConfirmed(cfg)
+	s.confirmIfUnchanged(seqBefore, cfg)
 	return nil
 }
 
