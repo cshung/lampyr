@@ -20,11 +20,20 @@ silently delete or replace it.
 
 ## Install
 
-With `ly` installed from a release (see the
-[README](https://github.com/hyperlight-dev/lampyr#install-the-cli)), the platform already carries the
-provider, runtime images and fiberd-k8s-controller inputs:
+Choose one of two ways to get `ly` and the platform inputs:
 
-From a repository checkout, prepare the CLI and runtime inputs instead:
+- **Release:** install `ly` from a release (see the
+  [README](https://github.com/hyperlight-dev/lampyr#install-the-cli)). The
+  release platform already carries the provider, runtime images, and
+  fiberd-k8s-controller inputs, so skip to
+  [Install the platform](#install-the-platform).
+- **Checkout:** build everything from the repository, as described in
+  [Prepare a checkout](#prepare-a-checkout).
+
+### Prepare a checkout
+
+A checkout has no fiberd-k8s-controller or grant images to install, so build
+them first. Run these from the repository root:
 
 ```bash
 repo_root="$PWD"
@@ -36,6 +45,36 @@ LAMPYR_CLUSTER_INPUTS=$PWD/build/cluster-inputs just use-cluster-inputs 5002
 export PATH="$repo_root/build:$PATH"
 ```
 
+- `just upstream::cluster-inputs` builds the fiberd inputs from the commits in
+  `upstream/pins.env`. It uses a Buildx builder that exports OCI layouts, such
+  as a `docker-container` builder.
+- `just use-cluster-inputs 5002` serves those images from a registry on
+  `127.0.0.1:5002`, the port the Kind provider shares by default. It also
+  makes them this checkout's defaults and puts the fiberd template tools in
+  `build/` for `ly build` and `ly deploy`. Use the `registryPort` an install
+  gives in place of `5002`.
+- `just cli::runtime-images` builds the serving controller and router images
+  before installation. The guest loads them into Kind; installation never
+  builds or publishes runtime images. To use a prepared image the Kind nodes
+  can already reach, set `fiberdImage: IMAGE` or `routerImage: IMAGE` in a
+  `--provider-config` file.
+
+`just use-cluster-inputs` works for Kind only, because only the Kind provider
+shares that registry; see the [k3d guide](cluster-k3d.md). Because the
+defaults persist, every later install from this checkout that gives no
+controller inputs still takes them, of any provider or `registryPort`. To undo
+`use-cluster-inputs`, delete `build/controller-inputs.json` and
+`build/fiberd-k8s-controller.yaml`, then remove the registry with
+`docker rm -f lampyr-cluster-inputs-5002`.
+
+As an alternative to `use-cluster-inputs`, give the published
+`controllerManifest`, `grantImage`, and `helperImage` that
+`just preview-mirror-images` writes to `build/preview-kind.yaml` in a
+`--provider-config` file (see [Preview images](contributing.md#preview-images)),
+and build the fiberd template tools with `just template-tools`.
+
+### Install the platform
+
 With either installation, create a Workspace and run the remaining commands
 from inside it:
 
@@ -45,36 +84,9 @@ cd kind-demo
 ly cluster install --provider kind --allow-docker
 ```
 
-A release's platform installs fiberd-k8s-controller and the images its grant
-Pods run by default, but a checkout has none to install.
-`just upstream::cluster-inputs` builds them from the commits
-`upstream/pins.env` pins, with a Buildx builder that exports OCI layouts, such
-as a `docker-container` one. `just use-cluster-inputs 5002` serves the images
-from a registry on `127.0.0.1:5002`, the port the provider shares its local
-registry on by default, makes them this checkout's defaults, and puts the
-fiberd template tools in `build/` for `ly build` and `ly deploy`. Use the
-`registryPort` an install gives in place of `5002`. This works for Kind only,
-whose provider shares that registry, and the defaults stay: every later
-install from this checkout that gives no controller inputs takes them, k3d's
-or another port's too. To undo it, delete `build/controller-inputs.json` and
-`build/fiberd-k8s-controller.yaml`, and remove the registry with
-`docker rm -f lampyr-cluster-inputs-5002`. Alternatively, give the
-published `controllerManifest`, `grantImage` and `helperImage` that
-`just preview-mirror-images` writes to `build/preview-kind.yaml` in a
-`--provider-config` file (see [Preview images](contributing.md#preview-images)),
-and build the fiberd template tools with `just template-tools`.
-
-The external Kind provider creates or reconciles `lampyr`. Use `--name` to
-choose another installation. `ly` installs shared Knative and Lampyr
-infrastructure, waits for KVM capacity, and verifies the platform rollout.
-
-`just cli::runtime-images` builds the serving controller and router images before
-installation. The guest loads those prebuilt images into Kind; installation
-never builds or publishes runtime images. Supply
-`fiberdImage: IMAGE` in a `--provider-config` file to use a prepared image available to
-the Kind nodes instead.
-Use `routerImage: IMAGE` to supply
-that image explicitly.
+The Kind provider creates or reconciles `lampyr`. Use `--name` to choose
+another installation. `ly` installs shared Knative and Lampyr infrastructure,
+waits for KVM capacity, and verifies the platform rollout.
 
 The provider reuses a running `registry:2` or `registry:3` container bound to
 `127.0.0.1:5002` when one exists without another installation's ownership label.
