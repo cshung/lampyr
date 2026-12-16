@@ -199,37 +199,43 @@ you executed it.
 
 ### 5. Improve the Document
 
+Make two passes: organize the document, then edit each sentence. Adding headings
+or moving dense paragraphs is not enough.
+
 - **Lead with purpose.** Explain what this helps the reader do and why it matters.
   Remove development history, repeated introductions, and implementation details
   the reader does not need.
-- **Give one clear path.** For a how-to, show necessary prerequisites, commands in
-  order, and how to recognize success. Preserve required setup, cleanup, and
-  warnings.
-- **Keep examples useful.** Prefer real repository commands and small, complete
-  examples. Do not hide essential steps to make an example shorter.
+- **Give a complete path.** Show necessary prerequisites, commands in order, and
+  how to recognize success. Prefer real repository commands and small, complete
+  examples. Do not hide required steps to make an example shorter.
+- **Separate optional detail.** Keep alternatives and implementation details out
+  of the main procedure. Reuse existing sections rather than adding headings
+  everywhere. Do not move essential warnings away from the actions they affect.
+- **Make procedures scannable.** Use numbered steps and put procedural commands,
+  including cleanup, in code blocks instead of paragraphs. Use tables for
+  comparisons and small Mermaid diagrams when they explain a flow better than prose.
+  Do not convert lists into prose merely to reduce bullets.
+- **Edit sentences.** Use direct language. Split sentences that combine
+  instructions, qualifications, and alternatives without dropping conditions
+  or changing the order of operations.
+- **Cut narration and duplication.** Do not explain every command's obvious
+  purpose. Link to an existing authoritative explanation instead of repeating
+  it, but do not replace required procedural steps with a trail of links.
 - **Explain tests, not their machinery.** Test documentation should say what is
   tested, how to run it, and how to interpret the result, not inventory every
   fixture and assertion.
-- **Choose the clearest form.** Use numbered steps for procedures, tables for
-  comparisons, and a small Mermaid diagram when it explains a flow better than
-  paragraphs. Do not convert lists into prose merely to reduce bullets.
-- **Remove duplication, not substance.** Link to an existing authoritative
-  explanation instead of repeating it. Preserve precise terminology and
-  important constraints.
-- **Correct verified errors.** Do not invent behavior or present unchecked
-  commands as tested. Adding a necessary explanation can be an improvement.
 
-### 6. Preserve Essential Content
+### 6. Check the Result as a Reader
 
-**Preserve**:
-- Technical precision and specific details the reader needs
-- Useful links to authoritative resources
-- Useful, complete code examples
-- Critical warnings or notes
-- Frontmatter metadata
+Read the result as someone following the instructions. Is each action clear?
+Keep what helps the reader choose, act, verify, or recover. Preserve necessary
+setup, commands, conditions, persistent side effects, warnings, and recovery
+steps, along with frontmatter metadata and precise terminology. Do not retain
+every fact, explanation, or link merely because it is accurate.
 
-Correct verified errors and replace examples or links proven stale. These rules
-do not require preserving mistakes.
+Recheck rewritten commands and claims against the implementation. Correct
+verified errors and replace examples or links proven stale. Do not invent
+behavior or present unchecked commands as tested.
 
 ### 7. Create a Branch for Your Changes
 
