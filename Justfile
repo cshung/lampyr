@@ -283,6 +283,7 @@ check-action-versions:
 test-unit: router_e2e::test-unit
     python3 "{{repo-root}}/scripts/tests/test_a_bot_queue.py"
     python3 "{{repo-root}}/scripts/tests/test_ci_changes.py"
+    python3 "{{repo-root}}/scripts/tests/test_knative_portability.py"
     python3 "{{repo-root}}/scripts/tests/test_serving_controller_manifest.py"
     python3 "{{repo-root}}/scripts/tests/test_scale_test.py"
     go test ./cmd/... ./internal/...

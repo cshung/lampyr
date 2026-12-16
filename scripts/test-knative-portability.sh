@@ -1,6 +1,69 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+knative_webhook_is_starting() {
+    local message=$1
+    [[ "$message" == *"failed calling webhook"* ]] && (
+        [[ "$message" == *"connection refused"* ]] ||
+        [[ "$message" == *"no endpoints available"* ]] ||
+        [[ "$message" == *"context deadline exceeded"* ]]
+    )
+}
+
+retry_knative_webhook() {
+    local deadline=$((SECONDS + ${LAMPYR_WEBHOOK_RETRY_TIMEOUT:-60}))
+    local delay=${LAMPYR_WEBHOOK_RETRY_DELAY:-1}
+    local attempt=0
+    local last_status=1
+    local last_err=""
+    while true; do
+        local remaining=$((deadline - SECONDS))
+        if (( attempt > 0 && remaining <= 0 )); then
+            printf '%s\n' "$last_err" >&2
+            return "$last_status"
+        fi
+        if (( remaining <= 0 )); then
+            remaining=1
+        fi
+        attempt=$((attempt + 1))
+        local status=0
+        local err=""
+        exec 3>&1
+        err=$(timeout "${remaining}s" "$@" 2>&1 1>&3 3>&-) || status=$?
+        exec 3>&-
+        if (( status == 0 )); then
+            if [[ -n "$err" ]]; then
+                printf '%s\n' "$err" >&2
+            fi
+            return 0
+        fi
+        last_status=$status
+        last_err=$err
+        remaining=$((deadline - SECONDS))
+        if (( status != 124 )) && ! knative_webhook_is_starting "$err"; then
+            printf '%s\n' "$err" >&2
+            return "$status"
+        fi
+        if (( remaining <= 0 )); then
+            if [[ -n "$err" ]]; then
+                printf '%s\n' "$err" >&2
+            else
+                printf 'knative webhook command timed out after %ss\n' "${LAMPYR_WEBHOOK_RETRY_TIMEOUT:-60}" >&2
+            fi
+            return "$status"
+        fi
+        local sleep_for=$delay
+        if (( sleep_for > remaining )); then
+            sleep_for=$remaining
+        fi
+        sleep "$sleep_for"
+    done
+}
+
+if [[ "${LAMPYR_PORTABILITY_SOURCE_ONLY:-0}" == 1 ]]; then
+    return 0
+fi
+
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$repo_root/scripts/fiberd-controller-inputs.sh"
 fixture="$repo_root/scripts/fixtures/knative-portability"
@@ -367,7 +430,7 @@ if ! kubectl --context "$vanilla_context" -n knative-serving wait \
 fi
 kubectl --context "$vanilla_context" apply -f \
     https://github.com/knative/net-kourier/releases/download/knative-v1.23.0/kourier.yaml
-kubectl --context "$vanilla_context" -n knative-serving patch \
+retry_knative_webhook kubectl --context "$vanilla_context" -n knative-serving patch \
     configmap config-network \
     --type merge \
     -p '{"data":{"ingress-class":"kourier.ingress.networking.knative.dev"}}'
@@ -375,7 +438,7 @@ kubectl --context "$vanilla_context" -n knative-serving rollout status \
     deployment/net-kourier-controller --timeout=180s
 kubectl --context "$vanilla_context" -n kourier-system rollout status \
     deployment/3scale-kourier-gateway --timeout=180s
-kubectl --context "$vanilla_context" apply -f "$service_manifest"
+retry_knative_webhook kubectl --context "$vanilla_context" apply -f "$service_manifest"
 kubectl --context "$vanilla_context" -n default wait \
     --for=condition=Ready kservice/portability-proof --timeout=300s
 

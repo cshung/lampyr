@@ -161,19 +161,49 @@ def paused_agent(context, home):
         run(*task, "resume", identifier)
 
 
-def open_websocket(url):
+def connect_until(address, port, remaining):
+    if address == "127.0.0.1":
+        return socket.create_connection((address, port), timeout=remaining())
+    last_error = None
+    for family, socktype, proto, _, sockaddr in socket.getaddrinfo(
+        address, port, type=socket.SOCK_STREAM
+    ):
+        candidate = socket.socket(family, socktype, proto)
+        try:
+            candidate.settimeout(remaining())
+            candidate.connect(sockaddr)
+            return candidate
+        except OSError as error:
+            candidate.close()
+            last_error = error
+    if last_error is not None:
+        raise last_error
+    raise OSError(f"getaddrinfo returned no addresses for {address}:{port}")
+
+
+def open_websocket(url, timeout=15):
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("WebSocket upgrade timed out")
+        return left
+
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     address = "127.0.0.1" if host.endswith(".localhost") else host
-    connection = socket.create_connection((address, port), timeout=15)
+    connection = connect_until(address, port, remaining)
     try:
         if parsed.scheme == "https":
             context = ssl.create_default_context()
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
+            connection.settimeout(remaining())
             connection = context.wrap_socket(connection, server_hostname=host)
         key = base64.b64encode(os.urandom(16)).decode()
+        connection.settimeout(remaining())
         connection.sendall(
             (
                 f"GET /ws HTTP/1.1\r\nHost: {parsed.netloc}\r\n"
@@ -183,16 +213,41 @@ def open_websocket(url):
         )
         response = b""
         while b"\r\n\r\n" not in response:
+            connection.settimeout(remaining())
             chunk = connection.recv(4096)
             if not chunk:
                 raise RuntimeError("WebSocket connection closed before the upgrade")
             response += chunk
+            if len(response) > 65536:
+                raise RuntimeError("WebSocket upgrade response headers exceeded 64 KiB")
+        if response.startswith(b"HTTP/1.1 503 "):
+            raise urllib.error.HTTPError(
+                url, 503, f"WebSocket upgrade failed: {response!r}", None, None,
+            )
         if not response.startswith(b"HTTP/1.1 101 "):
             raise RuntimeError(f"WebSocket upgrade failed: {response!r}")
+        connection.settimeout(15)
         return connection
     except Exception:
         connection.close()
         raise
+
+
+def wait_websocket(url, timeout=120):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and last_error is not None:
+            raise last_error
+        try:
+            return open_websocket(url, timeout=min(15, max(0.001, remaining)))
+        except urllib.error.HTTPError as error:
+            last_error = error
+            remaining = deadline - time.monotonic()
+            if error.code != 503 or remaining <= 0:
+                raise
+            time.sleep(min(1, remaining))
 
 
 def active_revision(service):
@@ -237,12 +292,12 @@ def main():
         "json",
     ))
     revision = active_revision(service)
-    grant_resource = fiberd_grants.grant(args.context, revision)
-    home = fiberd_grants.home_pod(args.context, grant_resource)
 
     # Keep a real request active through the supported consumer during restart.
-    connection = open_websocket(args.url)
+    connection = wait_websocket(args.url)
     try:
+        grant_resource = fiberd_grants.grant(args.context, revision)
+        home = fiberd_grants.home_pod(args.context, grant_resource)
         deadline = time.monotonic() + 10
         fibers_before_restart = active_fibers(args.context, revision)
         while fibers_before_restart == 0 and time.monotonic() < deadline:

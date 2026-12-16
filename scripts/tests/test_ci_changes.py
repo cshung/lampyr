@@ -32,6 +32,8 @@ class CodeChangesTests(unittest.TestCase):
         self.repo.mkdir()
         self.output = Path(self.temp.name) / "output"
         self.git("init", "--quiet")
+        self.git("config", "gc.auto", "0")
+        self.git("config", "maintenance.auto", "false")
         self.git("config", "user.name", "CI test")
         self.git("config", "user.email", "ci@example.invalid")
         self.write("tracked.txt")

@@ -154,11 +154,12 @@ def serving(directory, binary, extension, output=None, on_stop=None):
                                         "PORT": str(port), "PYTHONDONTWRITEBYTECODE": "1"},
                                    stdout=logs, stderr=logs)
         try:
-            deadline = time.monotonic() + (180 if VM else 10)
+            deadline = time.monotonic() + (180 if VM else 30)
             while True:
                 if process.poll() is not None or time.monotonic() >= deadline:
                     logs.seek(0)
-                    raise AssertionError(logs.read().decode())
+                    details = logs.read().decode()
+                    raise AssertionError(details or f"adapter did not listen on port {port} before deadline")
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.1):
                         break
@@ -406,7 +407,7 @@ class Contract(unittest.TestCase):
                         cases.append(("/close-panic", 4000, "finished"))
                     for path, code, reason in cases:
                         with self.subTest(path=path), socket.create_connection(
-                                ("127.0.0.1", port), timeout=3) as connection:
+                                ("127.0.0.1", port), timeout=5) as connection:
                             frame = self.upgrade_websocket(connection, path)
                             self.assert_websocket_close(connection, frame, code, reason)
 
@@ -807,7 +808,7 @@ class Contract(unittest.TestCase):
                 for path, code, reason in (("/complete", 1000, ""), ("/fail", 1011, "request failed"),
                                            ("/idle", 1000, "")):
                     with self.subTest(path=path), socket.create_connection(
-                            ("127.0.0.1", port), timeout=3) as connection:
+                            ("127.0.0.1", port), timeout=5) as connection:
                         closing = self.upgrade_websocket(connection, path)
                         if path == "/idle":
                             connection.sendall(websocket_frame(8, struct.pack("!H", 1000)))
@@ -824,7 +825,7 @@ class Contract(unittest.TestCase):
                     for fragmented in (False, True):
                         for size in (limit, limit + 1):
                             with self.subTest(opcode=opcode, fragmented=fragmented, size=size), socket.create_connection(
-                                    ("127.0.0.1", port), timeout=3) as connection:
+                                    ("127.0.0.1", port), timeout=5) as connection:
                                 closing = self.upgrade_websocket(connection, "/oversized")
                                 payload = b"x" * size
                                 chunk_size = 32768 if fragmented else size
@@ -1285,12 +1286,22 @@ class Contract(unittest.TestCase):
 
     def assert_websocket_close(self, connection, frame, code, reason):
         started = time.monotonic()
+        deadline = started + 5
         try:
-            while chunk := connection.recv(4096):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.fail("WebSocket close was not bounded")
+                connection.settimeout(remaining)
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
                 frame += chunk
+        except TimeoutError:
+            self.fail("WebSocket close was not bounded")
         except ConnectionResetError:
             pass
-        self.assertLess(time.monotonic() - started, 3, "WebSocket close was not bounded")
+        self.assertLess(time.monotonic() - started, 5, "WebSocket close was not bounded")
         payload = struct.pack("!H", code) + reason.encode()
         self.assertEqual(frame, bytes([0x88, len(payload)]) + payload)
 

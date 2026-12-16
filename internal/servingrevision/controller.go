@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Azure/fiberd/pkg/tlsconf"
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
@@ -54,6 +56,16 @@ const (
 	defaultMaxFibers    = 100
 	templateAnnotation  = "lampyr.dev/fiberd-template"
 	grantSpecAnnotation = "lampyr.dev/grant-spec"
+	// fiberdPodConditionZygoteReady is the readiness-gate condition fiberd
+	// patches onto a grant Pod once its first template is warm.
+	fiberdPodConditionZygoteReady = corev1.PodConditionType("fiberd.io/zygote-ready")
+	// unverifiedGrantLogMinAge avoids reading logs while a fresh Pod is still
+	// within fiberd's 5s initial JWKS fetch window.
+	unverifiedGrantLogMinAge        = 4 * time.Second
+	unverifiedGrantLogBytes         = int64(64 << 10)
+	unverifiedGrantInspectTimeout   = 5 * time.Second
+	unverifiedGrantRecoveryCooldown = 15 * time.Second
+	maxUnverifiedGrantRecoveries    = 3
 	// sealKeySecret holds the fleet seal key that opens the sealed
 	// templates ly deploy pushes; ly creates it beside the grant Pods.
 	sealKeySecret = "lampyr-fiberd-seal-key"
@@ -99,10 +111,20 @@ var capacityGrantResource = schema.GroupVersionResource{
 	Group: "fiberd.io", Version: "v1alpha1", Resource: "capacitygrants",
 }
 
+type grantRecoveryState struct {
+	count  int
+	lastAt time.Time
+}
+
 type Reconciler struct {
 	kube    kubernetes.Interface
 	dynamic dynamic.Interface
 	impl    *controller.Impl
+	now     func() time.Time
+	podLogs func(ctx context.Context, namespace, name string) (string, error)
+
+	recoveryMu      sync.Mutex
+	grantRecoveries map[types.UID]grantRecoveryState
 }
 
 type autoscalerConfigKey struct{}
@@ -240,14 +262,22 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revi
 		revision.Status.MarkResourcesAvailableUnknown("CapacityGrantReadFailed", err.Error())
 		return fmt.Errorf("read CapacityGrant Deployment: %w", err)
 	}
-	ready, failed, message := capacityGrantReadiness(current, deployment)
+	ready, failed, progressExceeded, message := capacityGrantReadiness(current, deployment)
 	if failed {
+		if progressExceeded {
+			if err := r.recoverUnverifiedGrantPods(ctx, current, deployment); err != nil {
+				logging.FromContext(ctx).Warnw("Failed to inspect unready CapacityGrant Pods", "error", err)
+			}
+		}
 		revision.Status.MarkResourcesAvailableFalse("CapacityGrantFailed", message)
 		revision.Status.MarkActiveFalse("CapacityGrantFailed", message)
 		r.enqueueAfter(revision, readyResync)
 		return nil
 	}
 	if !ready {
+		if err := r.recoverUnverifiedGrantPods(ctx, current, deployment); err != nil {
+			logging.FromContext(ctx).Warnw("Failed to inspect unready CapacityGrant Pods", "error", err)
+		}
 		revision.Status.MarkResourcesAvailableUnknown("CapacityGrantPending", message)
 		revision.Status.MarkContainerHealthyUnknown("ArtifactPending", message)
 		revision.Status.MarkActiveUnknown("CapacityPending", message)
@@ -258,6 +288,7 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revi
 		Name:        spec.container.Name,
 		ImageDigest: spec.containerImage,
 	}}
+	r.clearGrantRecovery(current.GetUID())
 	revision.Status.MarkResourcesAvailableTrue()
 	revision.Status.MarkContainerHealthyTrue()
 	revision.Status.MarkActiveTrue()
@@ -288,10 +319,10 @@ func (r *Reconciler) enqueueAfter(revision *servingv1.Revision, delay time.Durat
 // patches that status only after the apply, and deployment is read after
 // grant, so deployment already holds the new template: its own rollout,
 // read as kubectl rollout status does, says whether the new Pod serves.
-func capacityGrantReadiness(grant *unstructured.Unstructured, deployment *appsv1.Deployment) (ready, failed bool, message string) {
+func capacityGrantReadiness(grant *unstructured.Unstructured, deployment *appsv1.Deployment) (ready, failed, progressExceeded bool, message string) {
 	observed, _, _ := unstructured.NestedInt64(grant.Object, "status", "observedGeneration")
 	if observed != grant.GetGeneration() {
-		return false, false, "CapacityGrant status is not current"
+		return false, false, false, "CapacityGrant status is not current"
 	}
 	conditions, _, _ := unstructured.NestedSlice(grant.Object, "status", "conditions")
 	found := map[string]map[string]any{}
@@ -311,7 +342,8 @@ func capacityGrantReadiness(grant *unstructured.Unstructured, deployment *appsv1
 	}
 	progressing := found["Progressing"]
 	if progressing["status"] == "False" {
-		return false, true, "CapacityGrant rollout failed: " + describe(progressing)
+		exceeded := progressing["reason"] == "ProgressDeadlineExceeded"
+		return false, true, exceeded, "CapacityGrant rollout failed: " + describe(progressing)
 	}
 	if found["Ready"]["status"] != "True" {
 		// These reasons block the controller from applying the spec, and no
@@ -323,20 +355,20 @@ func capacityGrantReadiness(grant *unstructured.Unstructured, deployment *appsv1
 		// block clears.
 		switch found["Ready"]["reason"] {
 		case "InvalidSpec", "Forbidden", "DeploymentConflict", "ServiceConflict":
-			return false, true, "CapacityGrant is blocked: " + describe(found["Ready"])
+			return false, true, false, "CapacityGrant is blocked: " + describe(found["Ready"])
 		}
-		return false, false, "CapacityGrant is not ready: " + describe(found["Ready"])
+		return false, false, false, "CapacityGrant is not ready: " + describe(found["Ready"])
 	}
 	if progressing["reason"] != "NewReplicaSetAvailable" {
-		return false, false, "CapacityGrant is rolling out: " + describe(progressing)
+		return false, false, false, "CapacityGrant is rolling out: " + describe(progressing)
 	}
 	if deployment == nil {
-		return false, false, "CapacityGrant Deployment does not exist yet"
+		return false, false, false, "CapacityGrant Deployment does not exist yet"
 	}
 	if !deploymentRolledOut(deployment) {
-		return false, false, "CapacityGrant Deployment is rolling out its current template"
+		return false, false, false, "CapacityGrant Deployment is rolling out its current template"
 	}
-	return true, false, ""
+	return true, false, false, ""
 }
 
 // deploymentRolledOut reports whether deployment runs its current template
@@ -351,6 +383,286 @@ func deploymentRolledOut(deployment *appsv1.Deployment) bool {
 		status.UpdatedReplicas == replicas &&
 		status.Replicas == replicas &&
 		status.AvailableReplicas >= replicas
+}
+
+// recoverUnverifiedGrantPods restarts a grant Pod wedged by fiberd v0.4.0's
+// startup JWKS race, where a transient 5s discovery/JWKS timeout drops the
+// one-shot initial GrantAdded event before any template warms and leaves the
+// Pod's readiness gate unset until its 30m lease renewal.
+func (r *Reconciler) recoverUnverifiedGrantPods(
+	ctx context.Context,
+	grant *unstructured.Unstructured,
+	deployment *appsv1.Deployment,
+) error {
+	if r.kube == nil || grant == nil || deployment == nil || deployment.Spec.Selector == nil {
+		return nil
+	}
+	if !metav1.IsControlledBy(deployment, grant) {
+		return nil
+	}
+	now := time.Now()
+	if r.now != nil {
+		now = r.now()
+	}
+	if !r.canAttemptGrantRecovery(grant.GetUID(), now) {
+		return nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
+	if err != nil || selector.Empty() {
+		return err
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, unverifiedGrantInspectTimeout)
+	defer cancel()
+	pods, err := r.kube.CoreV1().Pods(grant.GetNamespace()).List(inspectCtx, metav1.ListOptions{
+		LabelSelector: selector.String(),
+	})
+	if err != nil {
+		return err
+	}
+	grantUID := string(grant.GetUID())
+	replicaSets := map[string]*appsv1.ReplicaSet{}
+	var firstErr error
+	for i := range pods.Items {
+		if !r.canAttemptGrantRecovery(grant.GetUID(), now) {
+			break
+		}
+		pod := &pods.Items[i]
+		state, ok := unverifiedRunningFiberd(pod, grantUID)
+		if !ok {
+			continue
+		}
+		if !state.startedAt.IsZero() && now.Sub(state.startedAt) < unverifiedGrantLogMinAge {
+			continue
+		}
+		owned, err := r.podControlledByDeployment(inspectCtx, pod, deployment, replicaSets)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !owned {
+			continue
+		}
+		readLogs := r.podLogs
+		if readLogs == nil {
+			readLogs = r.readFiberdPodLogs
+		}
+		logs, err := readLogs(inspectCtx, pod.Namespace, pod.Name)
+		if err != nil {
+			if !apierrors.IsNotFound(err) && !apierrors.IsBadRequest(err) && firstErr == nil {
+				firstErr = fmt.Errorf("read fiberd logs for Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			}
+			continue
+		}
+		if !isWedgedBeforeInitialJWKSLoad(logs, unverifiedGrantLogBytes) {
+			continue
+		}
+		refreshed, err := r.kube.CoreV1().Pods(pod.Namespace).Get(inspectCtx, pod.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("re-read Pod %s/%s before recovery: %w", pod.Namespace, pod.Name, err)
+			}
+			continue
+		}
+		refreshedState, stillUnverified := unverifiedRunningFiberd(refreshed, grantUID)
+		if !stillUnverified || refreshed.UID != pod.UID ||
+			refreshedState.containerID != state.containerID ||
+			refreshedState.restartCount != state.restartCount {
+			continue
+		}
+		refreshedDeployment, err := r.kube.AppsV1().Deployments(grant.GetNamespace()).Get(inspectCtx, deployment.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("re-read Deployment %s/%s before recovery: %w", grant.GetNamespace(), deployment.Name, err)
+			}
+			continue
+		}
+		if refreshedDeployment.UID != deployment.UID || !metav1.IsControlledBy(refreshedDeployment, grant) {
+			continue
+		}
+		owned, err = r.podControlledByDeployment(inspectCtx, refreshed, refreshedDeployment, nil)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !owned {
+			continue
+		}
+		uid := refreshed.UID
+		resourceVersion := refreshed.ResourceVersion
+		logging.FromContext(ctx).Infow(
+			"Restarting grant Pod wedged before initial JWKS load",
+			"pod", refreshed.Name,
+			"grant", grant.GetName(),
+		)
+		if err := r.kube.CoreV1().Pods(refreshed.Namespace).Delete(inspectCtx, refreshed.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{
+				UID:             &uid,
+				ResourceVersion: &resourceVersion,
+			},
+		}); err != nil {
+			if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		r.recordGrantRecovery(grant.GetUID(), now)
+	}
+	return firstErr
+}
+
+func (r *Reconciler) podControlledByDeployment(
+	ctx context.Context,
+	pod *corev1.Pod,
+	deployment *appsv1.Deployment,
+	cache map[string]*appsv1.ReplicaSet,
+) (bool, error) {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || ref.Kind != "ReplicaSet" || (ref.APIVersion != "apps/v1" && !strings.HasPrefix(ref.APIVersion, "apps/")) {
+		return false, nil
+	}
+	var rs *appsv1.ReplicaSet
+	if cache != nil {
+		rs = cache[ref.Name]
+	}
+	if rs == nil {
+		fetched, err := r.kube.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("read ReplicaSet %s/%s: %w", pod.Namespace, ref.Name, err)
+		}
+		rs = fetched
+		if cache != nil {
+			cache[ref.Name] = rs
+		}
+	}
+	return rs.UID == ref.UID && metav1.IsControlledBy(rs, deployment), nil
+}
+
+func (r *Reconciler) canAttemptGrantRecovery(grantUID types.UID, now time.Time) bool {
+	if grantUID == "" {
+		return true
+	}
+	r.recoveryMu.Lock()
+	defer r.recoveryMu.Unlock()
+	state, exists := r.grantRecoveries[grantUID]
+	if !exists {
+		return true
+	}
+	return state.count < maxUnverifiedGrantRecoveries &&
+		now.Sub(state.lastAt) >= unverifiedGrantRecoveryCooldown
+}
+
+func (r *Reconciler) recordGrantRecovery(grantUID types.UID, now time.Time) {
+	if grantUID == "" {
+		return
+	}
+	r.recoveryMu.Lock()
+	defer r.recoveryMu.Unlock()
+	if r.grantRecoveries == nil {
+		r.grantRecoveries = map[types.UID]grantRecoveryState{}
+	}
+	if len(r.grantRecoveries) >= 1024 {
+		for uid, state := range r.grantRecoveries {
+			if now.Sub(state.lastAt) > time.Hour {
+				delete(r.grantRecoveries, uid)
+			}
+		}
+	}
+	state := r.grantRecoveries[grantUID]
+	state.count++
+	state.lastAt = now
+	r.grantRecoveries[grantUID] = state
+}
+
+func (r *Reconciler) clearGrantRecovery(grantUID types.UID) {
+	if grantUID == "" {
+		return
+	}
+	r.recoveryMu.Lock()
+	defer r.recoveryMu.Unlock()
+	delete(r.grantRecoveries, grantUID)
+}
+
+func (r *Reconciler) readFiberdPodLogs(ctx context.Context, namespace, name string) (string, error) {
+	limitBytes := unverifiedGrantLogBytes
+	raw, err := r.kube.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{
+		Container:  "fiberd",
+		LimitBytes: &limitBytes,
+	}).DoRaw(ctx)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+type fiberdContainerInstance struct {
+	containerID  string
+	restartCount int32
+	startedAt    time.Time
+}
+
+// unverifiedRunningFiberd matches only brand-new grant Pods whose readiness
+// gate has never been set. Pods that previously warmed a template keep
+// PodConditionZygoteReady across in-place fiberd restarts (where Clone
+// self-admits OwnGrant) and intentional grant revocations.
+func unverifiedRunningFiberd(pod *corev1.Pod, grantUID string) (fiberdContainerInstance, bool) {
+	if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+		return fiberdContainerInstance{}, false
+	}
+	if pod.Labels["app.kubernetes.io/managed-by"] != "fiberd-k8s-controller" {
+		return fiberdContainerInstance{}, false
+	}
+	if grantUID != "" && pod.Labels["fiberd.io/grant-uid"] != grantUID {
+		return fiberdContainerInstance{}, false
+	}
+	if hasPodCondition(pod.Status.Conditions, fiberdPodConditionZygoteReady) {
+		return fiberdContainerInstance{}, false
+	}
+	for i := range pod.Status.ContainerStatuses {
+		status := &pod.Status.ContainerStatuses[i]
+		if status.Name == "fiberd" && status.State.Running != nil {
+			return fiberdContainerInstance{
+				containerID:  status.ContainerID,
+				restartCount: status.RestartCount,
+				startedAt:    status.State.Running.StartedAt.Time,
+			}, true
+		}
+	}
+	return fiberdContainerInstance{}, false
+}
+
+func hasPodCondition(conditions []corev1.PodCondition, target corev1.PodConditionType) bool {
+	for i := range conditions {
+		if conditions[i].Type == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isWedgedBeforeInitialJWKSLoad(logs string, limitBytes int64) bool {
+	if limitBytes > 0 && int64(len(logs)) >= limitBytes {
+		return false
+	}
+	if !strings.HasSuffix(logs, "\n") {
+		return false
+	}
+	return strings.Contains(logs, "a delivered grant did not verify:") &&
+		strings.Contains(logs, "grant: key set never loaded") &&
+		!strings.Contains(logs, "pulling template") &&
+		!strings.Contains(logs, "template ready")
 }
 
 type revisionSpec struct {

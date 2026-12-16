@@ -77,27 +77,34 @@ func TestPayloadIdentity(t *testing.T) {
 func TestTrafficResponses(t *testing.T) {
 	const valid = `{"workload":"A","id":"request","instance":"fiber"}`
 	for _, tt := range []struct {
-		name, phase, body string
-		status            int
-		allow, fail       bool
+		name, phase, body         string
+		status                    int
+		allow, allowUnready, fail bool
 	}{
-		{"warm-success", "warm", valid, 200, false, false},
-		{"fault-success", "fault", valid, 200, true, false},
-		{"wrong-workload", "fault", `{"workload":"B","id":"request","instance":"fiber"}`, 200, true, true},
-		{"wrong-id", "fault", `{"workload":"A","id":"other","instance":"fiber"}`, 200, true, true},
-		{"missing-instance", "fault", `{"workload":"A","id":"request"}`, 200, true, true},
-		{"invalid-json", "fault", `{`, 200, true, true},
-		{"unexpected-status", "fault", valid, 500, true, true},
-		{"no-fiber", "fault", "no Fiber is available for this Revision\n", 503, true, false},
-		{"inexact-no-fiber", "fault", "no Fiber is available for this Revision", 503, true, true},
-		{"other-503", "blocked", "unavailable\n", 503, true, true},
-		{"blocked-502", "blocked", "bad gateway", 502, true, false},
-		{"recovery-502", "recovery", "", 502, true, false},
-		{"warm-502", "warm", "", 502, true, true},
-		{"warm-503", "warm", "no Fiber is available for this Revision\n", 503, true, true},
-		{"strict-502", "fault", "", 502, false, true},
-		{"strict-503", "fault", "no Fiber is available for this Revision\n", 503, false, true},
-		{"redirect", "fault", "", 302, true, true},
+		{"warm-success", "warm", valid, 200, false, false, false},
+		{"fault-success", "fault", valid, 200, true, false, false},
+		{"wrong-workload", "fault", `{"workload":"B","id":"request","instance":"fiber"}`, 200, true, false, true},
+		{"wrong-id", "fault", `{"workload":"A","id":"other","instance":"fiber"}`, 200, true, false, true},
+		{"missing-instance", "fault", `{"workload":"A","id":"request"}`, 200, true, false, true},
+		{"invalid-json", "fault", `{`, 200, true, false, true},
+		{"unexpected-status", "fault", valid, 500, true, false, true},
+		{"no-fiber", "fault", "no Fiber is available for this Revision\n", 503, true, false, false},
+		{"inexact-no-fiber", "fault", "no Fiber is available for this Revision", 503, true, false, true},
+		{"revision-not-ready", "fault", "Knative Revision is not ready\n", 503, true, true, false},
+		{"recovering-revision", "recovery", "Knative Revision is not ready\n", 503, true, true, false},
+		{"unpermitted-revision-not-ready", "fault", "Knative Revision is not ready\n", 503, true, false, true},
+		{"blocked-revision-not-ready", "blocked", "Knative Revision is not ready\n", 503, true, true, true},
+		{"inexact-not-ready", "fault", "Knative Revision is not ready", 503, true, true, true},
+		{"warm-not-ready", "warm", "Knative Revision is not ready\n", 503, true, true, true},
+		{"strict-not-ready", "fault", "Knative Revision is not ready\n", 503, false, true, true},
+		{"other-503", "blocked", "unavailable\n", 503, true, false, true},
+		{"blocked-502", "blocked", "bad gateway", 502, true, false, false},
+		{"recovery-502", "recovery", "", 502, true, false, false},
+		{"warm-502", "warm", "", 502, true, false, true},
+		{"warm-503", "warm", "no Fiber is available for this Revision\n", 503, true, false, true},
+		{"strict-502", "fault", "", 502, false, false, true},
+		{"strict-503", "fault", "no Fiber is available for this Revision\n", 503, false, false, true},
+		{"redirect", "fault", "", 302, true, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -109,12 +116,15 @@ func TestTrafficResponses(t *testing.T) {
 				_, _ = io.WriteString(w, tt.body)
 			}))
 			defer server.Close()
-			sample, err := sampleTraffic(server.Client(), server.URL, "ns", "rev", "A", tt.phase, "request", tt.allow)
+			sample, err := sampleTraffic(server.Client(), server.URL, "ns", "rev", "A", tt.phase, "request", tt.allow, tt.allowUnready)
 			if (err != nil) != tt.fail {
 				t.Fatalf("sample = %+v, error = %v", sample, err)
 			}
 			if sample.Phase != tt.phase || sample.ID != "request" || sample.Status != tt.status {
 				t.Fatalf("missing sample context: %+v", sample)
+			}
+			if !tt.fail && tt.status == 503 && sample.Error != strings.TrimSuffix(tt.body, "\n") {
+				t.Fatalf("unavailability reason changed: %+v", sample)
 			}
 			if tt.fail || tt.status != 200 {
 				if sample.Error == "" {
@@ -148,7 +158,7 @@ func TestTrafficNetworkErrors(t *testing.T) {
 							}
 							return &http.Response{StatusCode: status, Body: trafficErrorBody{networkErr}}, nil
 						})}
-						sample, err := sampleTraffic(client, "http://router", "ns", "rev", "A", phase, "request", allow)
+						sample, err := sampleTraffic(client, "http://router", "ns", "rev", "A", phase, "request", allow, false)
 						permittedError := networkErr == context.DeadlineExceeded || networkErr == io.EOF ||
 							networkErr == io.ErrUnexpectedEOF || networkErr == syscall.ECONNRESET
 						wantOK := allow && phase != "warm" && permittedError && (status == 0 || status == 200 || status == 502)
@@ -190,24 +200,24 @@ func writeTrafficFile(t *testing.T, path, value string) {
 func TestTrafficFiles(t *testing.T) {
 	dir := trafficTestDir(t)
 	phase, stop := filepath.Join(dir, "phase"), filepath.Join(dir, "stop")
-	if err := traffic("", "ns", "rev", "A", phase, stop, false); err == nil {
+	if err := traffic("", "ns", "rev", "A", phase, stop, false, false); err == nil {
 		t.Fatal("accepted missing router")
 	}
-	if err := traffic("http://router", "ns", "rev", "A", phase, stop, false); err == nil || !strings.Contains(err.Error(), "phase file") {
+	if err := traffic("http://router", "ns", "rev", "A", phase, stop, false, false); err == nil || !strings.Contains(err.Error(), "phase file") {
 		t.Fatalf("missing phase file: %v", err)
 	}
 	writeTrafficFile(t, phase, "unknown")
-	if err := traffic("http://router", "ns", "rev", "A", phase, stop, false); err == nil || !strings.Contains(err.Error(), "invalid traffic phase") {
+	if err := traffic("http://router", "ns", "rev", "A", phase, stop, false, false); err == nil || !strings.Contains(err.Error(), "invalid traffic phase") {
 		t.Fatalf("invalid phase: %v", err)
 	}
-	if err := traffic("http://router", "ns", "rev", "A", phase, phase+"/stop", false); err == nil || !strings.Contains(err.Error(), "stop file") {
+	if err := traffic("http://router", "ns", "rev", "A", phase, phase+"/stop", false, false); err == nil || !strings.Contains(err.Error(), "stop file") {
 		t.Fatalf("stop file stat error: %v", err)
 	}
-	if err := traffic("http://router", "ns", "rev", "A", dir, stop, false); err == nil || !strings.Contains(err.Error(), "phase file") {
+	if err := traffic("http://router", "ns", "rev", "A", dir, stop, false, false); err == nil || !strings.Contains(err.Error(), "phase file") {
 		t.Fatalf("unreadable phase file: %v", err)
 	}
 	writeTrafficFile(t, stop, "")
-	if err := traffic("http://router", "ns", "rev", "A", phase, stop, false); err != nil {
+	if err := traffic("http://router", "ns", "rev", "A", phase, stop, false, false); err != nil {
 		t.Fatalf("existing stop file: %v", err)
 	}
 }
@@ -238,7 +248,7 @@ func TestTrafficLoop(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	if err := traffic(server.URL, "ns", "rev", "A", phase, stop, true); err != nil {
+	if err := traffic(server.URL, "ns", "rev", "A", phase, stop, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(ids) != 3 {
@@ -255,7 +265,7 @@ func TestTrafficTimeout(t *testing.T) {
 	}))
 	defer server.Close()
 	start := time.Now()
-	err := traffic(server.URL, "ns", "rev", "A", phase, stop, true)
+	err := traffic(server.URL, "ns", "rev", "A", phase, stop, true, false)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("warm timeout = %v", err)
 	}
