@@ -1011,6 +1011,53 @@ func (w *watchedFakeHome) WatchSnapshot(string) (consumer.Status, bool) {
 	return w.status, w.live
 }
 
+func BenchmarkReuseHTTPProxy(b *testing.B) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"message":"hello from Node.js","path":"/benchmark"}`)
+	}))
+	b.Cleanup(upstream.Close)
+	home := &watchedFakeHome{
+		fakeFiberClient: &fakeFiberClient{endpoint: upstream.Listener.Addr().String()},
+		status:          consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1, Seq: 1}, Running: 1},
+		live:            true,
+	}
+	router, err := fiberdintegration.NewRouter(watchedHomeResolver{client: home}, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { router.Close() })
+	router.CacheReuseEndpoints = true
+	router.SetRevisions(map[string]fiberdintegration.RevisionRoute{
+		"default/reuse": {
+			Kind: "revision", Namespace: "default", Revision: "reuse", Routed: true, Timeout: "30s",
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "5m"},
+		},
+	})
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID: "reuse", PathPrefix: "/",
+		Splits: []WeightedSplit{{Namespace: "default", Revision: "reuse", Reuse: true, Percent: 100}},
+	}})
+	handler := &WebSocketHandler{Router: router, Table: table, BaseCtx: b.Context()}
+	req := httptest.NewRequest(http.MethodGet, "/benchmark", nil)
+	req.Header.Set("X-Lampyr-Route-Id", "reuse")
+	proxy := func() {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req.Clone(b.Context()))
+		if w.Code != http.StatusOK || w.Body.Len() == 0 {
+			b.Fatalf("proxy returned %d: %s", w.Code, w.Body)
+		}
+	}
+	proxy()
+	b.ReportAllocs()
+	for b.Loop() {
+		proxy()
+	}
+	if home.clones != 1 {
+		b.Fatalf("expected a single warm Fiber, got %d clones", home.clones)
+	}
+}
+
 func TestWebSocketHandlerReusePoolMissReverifiesAndPreservesBody(t *testing.T) {
 	var upstreamRequests atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

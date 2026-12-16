@@ -308,7 +308,8 @@ class Suite:
         self.node_command("sh", "-ec", 'printf %s "$1" > "$2.tmp"; mv "$2.tmp" "$2"',
                           "phase", phase, path)
 
-    def start_traffic(self, cleanup, label, revision, marker, router, phase, affected):
+    def start_traffic(self, cleanup, label, revision, marker, router, phase, affected,
+                      allow_revision_unready=False):
         path = self.output / f"{label}-{revision}-traffic.jsonl"
         logfile = path.open("w")
         stderr_path = self.output / f"{label}-{revision}.stderr"
@@ -323,6 +324,8 @@ class Suite:
                 "-marker", marker, "-phase-file", phase, "-stop-file", stopfile]
         if affected:
             args += ["-allow-unavailable"]
+            if allow_revision_unready:
+                args += ["-allow-revision-unready"]
         process = subprocess.Popen(
             ["docker", "exec", self.node, "sh", "-c",
              'echo $$ > "$1"; shift; exec "$@"', "traffic", pidfile, *args],
@@ -396,8 +399,10 @@ class Suite:
             self.save(label + "-pods.json", {"source": home, "router": router})
             phase = self.remote + "/" + label + ".phase"
             self.traffic_phase(phase, "warm")
+            allow_revision_unready = case in ("pod-replace", "control-outage-revoke")
             workers = [
-                self.start_traffic(cleanup, label, revision, marker, router, phase, revision == source)
+                self.start_traffic(cleanup, label, revision, marker, router, phase,
+                                   revision == source, allow_revision_unready)
                 for revision, marker in [(source, self.args.source_marker), *self.args.replacement]
             ]
             for _ in range(150):
@@ -444,10 +449,10 @@ class Suite:
                 if not blocked or any(row.get("status") == 200 for row in blocked):
                     raise RuntimeError(f"{label}: cached routing did not stop under control loss: {blocked}")
                 if revoked:
+                    self.traffic_phase(phase, "recovery")
                     self.save(label + "-revoke.jsonl", self.node_command(
                         self.remote + "/probe", "-mode", "revoke",
                         "-root", f"/proc/{self.pid(home, 'fiberd')}/root"))
-                    self.traffic_phase(phase, "recovery")
                 unblock()
                 self.save(label + "-control-after.jsonl",
                           self.node_command(*probe, "-mode", "control", "-address", address))

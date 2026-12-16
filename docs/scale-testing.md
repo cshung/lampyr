@@ -58,7 +58,8 @@ pull the container image. Install its metrics collectors:
 bash scripts/install-scale-metrics.sh KNATIVE_CONTEXT
 ```
 
-Then run this command instead of `just scale-test`:
+Then run this command instead of `just scale-test`. It includes the same
+`lampyr-reuse` target that `just scale-test` measures by default:
 
 ```bash
 just install-oha
@@ -67,11 +68,13 @@ python3 scripts/scale-test.py \
   --service SERVICE \
   --lampyr-url "https://LAMPYR_URL" \
   --baseline-image REGISTRY/IMAGE@sha256:DIGEST \
-  --knative-context KNATIVE_CONTEXT
+  --knative-context KNATIVE_CONTEXT \
+  --include-reuse
 ```
 
 For local Knative ingress, add `--knative-ingress-url http://127.0.0.1:PORT`
-if the Service URL is not reachable. Do not include a path or query.
+to the same command if the Knative Service URL is not reachable. Do not include
+a path or query.
 
 ## Read the results
 

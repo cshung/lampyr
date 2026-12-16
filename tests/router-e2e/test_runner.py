@@ -139,6 +139,29 @@ class RunnerTest(unittest.TestCase):
                     cleanup(called.append, "first")
         self.assertEqual(called, ["first", "failure", "last"])
 
+    def test_start_traffic_allows_revision_unready_only_when_affected_and_requested(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            suite = runner.Suite.__new__(runner.Suite)
+            suite.args = SimpleNamespace(namespace="default")
+            suite.output = Path(directory)
+            suite.node = "kind-node"
+            suite.remote = "/var/lib/probe"
+            suite.stop_fixture = Mock()
+            router = {"status": {"podIP": "10.0.0.9"}}
+            for affected, allow_unready, want_flag in (
+                (True, True, True),
+                (True, False, False),
+                (False, True, False),
+            ):
+                with patch.object(runner.subprocess, "Popen", return_value=Mock()) as popen:
+                    with runner.cleanup_scope() as cleanup:
+                        suite.start_traffic(cleanup, "case", "rev-1", "A", router,
+                                            "/var/lib/probe/phase", affected, allow_unready)
+                cmd = popen.call_args.args[0]
+                self.assertEqual("-allow-unavailable" in cmd, affected)
+                self.assertEqual("-allow-revision-unready" in cmd, want_flag)
+
     def test_cleanup_runs_on_case_failure(self):
         called = []
         with self.assertRaisesRegex(RuntimeError, "case failed"):

@@ -183,8 +183,6 @@ cleanup() {
       --all-containers=true --tail=100 --prefix=true 2>&1 || true
     kubectl --context "$context" -n knative-serving logs deployment/lampyr-serving-controller \
       --tail=100 2>&1 || true
-    kubectl --context "$context" -n knative-serving logs deployment/net-kourier-controller \
-      --tail=100 2>&1 || true
     kubectl --context "$context" -n lampyr-system logs deployment/fiber-router \
       --tail=100 2>&1 || true
     docker exec "$node" journalctl -u containerd \

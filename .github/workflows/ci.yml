@@ -291,7 +291,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       - name: Install provider packaging tools
-        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends cpio
+        run: just install-apt cpio
 
       - name: Build macOS ARM64 provider rootfs
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -401,8 +401,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
       - name: Install rootfs tools and enable KVM
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio
+          just install-apt cpio
           sudo chmod 0666 /dev/kvm
       - name: Test the Azure guest without cloud credentials
         run: just azure::test
@@ -456,8 +455,7 @@ jobs:
           cache-to: type=gha,mode=min,scope=ci-provider-kind-rootfs,ignore-error=true,timeout=2m
       - name: Install rootfs tools and enable KVM
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio
+          just install-apt cpio
           sudo chmod 0666 /dev/kvm
       - name: Exercise Kind guest ownership and lifecycle
         env:
@@ -558,8 +556,7 @@ jobs:
           path: build/cluster-inputs
       - name: Install test tools and enable KVM
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           sudo chmod 0666 /dev/kvm
       - name: Deploy and test every runtime example on k3d
         env:
@@ -606,8 +603,7 @@ jobs:
           cache-to: type=gha,mode=min,scope=ci-provider-k3d-rootfs,ignore-error=true,timeout=2m
       - name: Install rootfs tools and enable KVM
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio
+          just install-apt cpio
           sudo chmod 0666 /dev/kvm
       - name: Exercise k3d guest ownership and lifecycle
         env:
@@ -658,7 +654,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       - name: Install preview test dependency
-        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends python3-yaml
+        run: just install-apt python3-yaml
 
       - name: Vet
         run: just lint-go
@@ -948,8 +944,7 @@ jobs:
 
       - name: Install Kind and rootfs tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           just install-kind
 
       - name: Enable KVM
@@ -1089,8 +1084,7 @@ jobs:
 
       - name: Install Kind and rootfs tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           just install-kind
 
       - name: Enable KVM
@@ -1160,8 +1154,7 @@ jobs:
 
       - name: Install Kind and rootfs tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           just install-kind
 
       - name: Enable KVM
@@ -1264,8 +1257,7 @@ jobs:
 
       - name: Install Kind and rootfs tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           just install-kind
 
       - name: Enable KVM
@@ -1336,11 +1328,10 @@ jobs:
           version: v1.35.0
 
       - name: Install the documented prerequisites
-        timeout-minutes: 10
+        timeout-minutes: 15
         shell: bash
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           just install-kind
 
       # A developer reaches /dev/kvm through the kvm group, so join it rather
@@ -1643,8 +1634,7 @@ jobs:
           cache-to: type=gha,mode=min,scope=ci-router,ignore-error=true,timeout=2m
       - name: Install Kind and rootfs tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           just install-kind
           sudo chmod 0666 /dev/kvm
       - name: Test the walkthrough

@@ -30,8 +30,7 @@ jobs:
 
       - name: Install Kind and rootfs tools
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends cpio jq
+          just install-apt cpio jq
           just install-kind
 
       - name: Enable KVM

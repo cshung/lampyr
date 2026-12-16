@@ -42,6 +42,24 @@ class ServingControllerProbeTests(unittest.TestCase):
         for probe in ("livenessProbe", "readinessProbe"):
             self.assertIn(ours[probe]["httpGet"]["port"], declared)
 
+    def test_grant_role_allows_recovering_unverified_grant_pods(self):
+        documents = [
+            doc for doc in yaml.safe_load_all((ROOT / "k8s/serving-controller.yaml").read_text())
+            if doc
+        ]
+        role = next(
+            doc for doc in documents
+            if doc["kind"] == "Role" and doc["metadata"]["name"] == "lampyr-serving-controller-grants"
+        )
+        self.assertEqual(role["metadata"]["namespace"], "default")
+        verbs_by_resource = {
+            (tuple(rule.get("apiGroups", [])), tuple(rule.get("resources", []))): set(rule.get("verbs", []))
+            for rule in role["rules"]
+        }
+        self.assertEqual(verbs_by_resource[(("apps",), ("deployments", "replicasets"))], {"get"})
+        self.assertEqual(verbs_by_resource[(("",), ("pods",))], {"get", "list", "delete"})
+        self.assertEqual(verbs_by_resource[(("",), ("pods/log",))], {"get"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1213,6 +1213,68 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
             named(jobs["new-developer-workflow"], "Run, build and deploy the demo apps")["run"],
         )
 
+    def test_external_ci_downloads_and_apt_installs_retry_transient_failures(self):
+        for workflow_path in (
+            WORKFLOW,
+            CI_WORKFLOW,
+            ROOT / ".github/workflows/copilot-setup-steps.yml",
+        ):
+            workflow = load(workflow_path)
+            for job_name, job in workflow["jobs"].items():
+                for step in job.get("steps", []):
+                    run = step.get("run", "")
+                    with self.subTest(workflow=workflow_path.name, job=job_name):
+                        self.assertNotIn(
+                            "apt-get",
+                            run,
+                            "workflows must install packages through just install-apt",
+                        )
+
+        tracked_dockerfiles = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "*Dockerfile*", "**/*Dockerfile*"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.splitlines()
+        apt_dockerfiles = []
+        for rel in sorted(set(tracked_dockerfiles)):
+            dockerfile = ROOT / rel
+            logical = dockerfile.read_text(encoding="utf-8").replace("\\\n", " ")
+            apt_runs = [
+                line for line in logical.splitlines()
+                if line.lstrip().upper().startswith("RUN ") and "apt-get" in line
+            ]
+            if not apt_runs:
+                continue
+            apt_dockerfiles.append(rel)
+            for run_line in apt_runs:
+                with self.subTest(dockerfile=rel, line=run_line.strip()):
+                    self.assertIn("Acquire::Retries=", run_line)
+                    self.assertIn("APT::Update::Error-Mode=any", run_line)
+                    self.assertIn("for attempt in", run_line)
+        self.assertEqual(apt_dockerfiles, ["fiberd/ci.Dockerfile", "providers/azure/Dockerfile"])
+
+        for justfile_rel in (
+            "Justfile",
+            "providers/Justfile",
+            "providers/runtime/Justfile",
+            "upstream/Justfile",
+        ):
+            contents = (ROOT / justfile_rel).read_text(encoding="utf-8")
+            logical = contents.replace("\\\n", " ")
+            curl_lines = [line for line in logical.splitlines() if "curl " in line]
+            self.assertTrue(curl_lines, f"expected curl command in {justfile_rel}")
+            for line in curl_lines:
+                with self.subTest(justfile=justfile_rel, line=line.strip()):
+                    self.assertIn("--retry ", line)
+                    self.assertIn("--retry-max-time ", line)
+                    self.assertIn("--retry-all-errors", line)
+                    self.assertIn("--connect-timeout ", line)
+                    self.assertIn("--max-time ", line)
+                    self.assertIn("--speed-limit ", line)
+                    self.assertIn("--speed-time ", line)
+
 
 class DisruptionGateTests(unittest.TestCase):
     @classmethod

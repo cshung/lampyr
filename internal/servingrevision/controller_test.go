@@ -28,10 +28,13 @@ import (
 	"github.com/hyperlight-dev/lampyr/internal/project"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -370,7 +373,7 @@ func TestCapacityGrantReadinessNeedsCurrentRolledOutSpec(t *testing.T) {
 		{"Deployment conflict", grant(2, 2, "False:DeploymentConflict", "Unknown", "DeploymentConflict"), false, true},
 		{"Service conflict", grant(2, 2, "False:ServiceConflict", "Unknown", "ServiceConflict"), false, true},
 	} {
-		ready, failed, message := capacityGrantReadiness(test.grant, rolledOut())
+		ready, failed, _, message := capacityGrantReadiness(test.grant, rolledOut())
 		if ready != test.ready || failed != test.failed || (!ready && message == "") {
 			t.Errorf("%s: ready=%v failed=%v message=%q", test.name, ready, failed, message)
 		}
@@ -397,7 +400,7 @@ func TestCapacityGrantReadinessNeedsCurrentRolledOutSpec(t *testing.T) {
 		{"old Pod stopped, new one not available", recreating},
 		{"old Pod still running beside the new one", surging},
 	} {
-		ready, failed, message := capacityGrantReadiness(stale, test.deployment)
+		ready, failed, _, message := capacityGrantReadiness(stale, test.deployment)
 		if ready || failed || !strings.Contains(message, "Deployment") {
 			t.Errorf("%s: ready=%v failed=%v message=%q", test.name, ready, failed, message)
 		}
@@ -1267,5 +1270,388 @@ func TestReuseContainerConcurrencyValidation(t *testing.T) {
 	concurrencyMetric.Annotations[autoscaling.MetricAnnotationKey] = autoscaling.Concurrency
 	if _, err := validateRevision(concurrencyMetric); err != nil {
 		t.Fatalf("validateRevision with concurrency metric: %v", err)
+	}
+}
+
+func TestReconcileRecoversGrantPodsWedgedBeforeInitialJWKSLoad(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 6, 50, 0, 0, time.UTC)
+	concurrency := int64(1)
+	revision := &servingv1.Revision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "demo-00001",
+			Namespace: "default",
+			UID:       "revision-uid",
+			Labels: map[string]string{
+				"serving.knative.dev/service":       "demo",
+				"serving.knative.dev/configuration": "demo",
+			},
+			Annotations: map[string]string{
+				templateAnnotation: "registry.example/app@sha256:" + digest,
+			},
+		},
+		Spec: servingv1.RevisionSpec{
+			ContainerConcurrency: &concurrency,
+			PodSpec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:  "user-container",
+				Image: "registry.example/app@sha256:" + digest,
+			}}},
+		},
+	}
+	install := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-install", Namespace: "kube-system"},
+		Data:       map[string]string{"grantImage": "fiberd", "helperImage": "helper"},
+	}
+	cert := routerCertificate(t, newKey(t))
+	spec, err := validateRevision(revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseReconciler := &Reconciler{kube: fake.NewSimpleClientset(install, cert)}
+	home, err := baseReconciler.homeConfiguration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := desiredCapacityGrant(revision, spec, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.SetUID("grant-uid-1")
+	grant.SetGeneration(1)
+	grant.Object["status"] = map[string]any{
+		"observedGeneration": int64(1),
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False", "reason": "Unavailable", "message": "The Deployment has no available Pod."},
+			map[string]any{"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"},
+		},
+	}
+	isController := true
+	replicas := int32(1)
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fiberd-demo-00001", Namespace: "default", UID: "deploy-uid-1", Generation: 1,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "fiberd.io/v1alpha1",
+				Kind:       "CapacityGrant",
+				Name:       "demo-00001",
+				UID:        "grant-uid-1",
+				Controller: &isController,
+			}},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{
+				"fiberd.io/grant":     "demo-00001",
+				"fiberd.io/grant-uid": "grant-uid-1",
+			}},
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 0,
+		},
+	}
+	replicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fiberd-demo-00001-rs", Namespace: "default", UID: "rs-uid-1",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Name:       deployment.Name,
+				UID:        deployment.UID,
+				Controller: &isController,
+			}},
+		},
+	}
+
+	makePod := func(name string, startedAgo time.Duration, conditions ...corev1.PodCondition) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            name,
+				Namespace:       "default",
+				UID:             types.UID("uid-" + name),
+				ResourceVersion: "rv-" + name,
+				Labels: map[string]string{
+					"app.kubernetes.io/managed-by": "fiberd-k8s-controller",
+					"fiberd.io/grant":              "demo-00001",
+					"fiberd.io/grant-uid":          "grant-uid-1",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       replicaSet.Name,
+					UID:        replicaSet.UID,
+					Controller: &isController,
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: conditions,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:         "fiberd",
+					ContainerID:  "containerd://cid-1",
+					RestartCount: 0,
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{
+							StartedAt: metav1.NewTime(now.Add(-startedAgo)),
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	rateLimitedLog := "I1216 06:49:37.345221 14 home.go:89] \"home kubernetes: a delivered grant did not verify: fiberd: cannot verify offline; key material unavailable: grant: key set never loaded: issuer not reached yet, next attempt is rate-limited\"\n"
+	discoveryTimeoutLog := "I1216 06:49:37.345221 14 home.go:89] \"home kubernetes: a delivered grant did not verify: fiberd: cannot verify offline; key material unavailable: grant: key set never loaded: grant: discovery https://fiberd-k8s-controller.fiberd-system.svc:8443/.well-known/openid-configuration: context deadline exceeded\"\n"
+
+	for _, test := range []struct {
+		name        string
+		pod         *corev1.Pod
+		logs        string
+		duringRead  func(*fake.Clientset, *corev1.Pod)
+		wantDeleted bool
+		wantLogRead bool
+	}{
+		{
+			name:        "wedged after background JWKS refresh failed",
+			pod:         makePod("wedged-rate-limited", 10*time.Second),
+			logs:        rateLimitedLog,
+			wantDeleted: true,
+			wantLogRead: true,
+		},
+		{
+			name:        "wedged after direct discovery timeout",
+			pod:         makePod("wedged-discovery", 10*time.Second),
+			logs:        discoveryTimeoutLog,
+			wantDeleted: true,
+			wantLogRead: true,
+		},
+		{
+			name:        "freshly started pod is not inspected yet",
+			pod:         makePod("just-started", 2*time.Second),
+			logs:        rateLimitedLog,
+			wantDeleted: false,
+			wantLogRead: false,
+		},
+		{
+			name:        "pod pulling template is preserved",
+			pod:         makePod("pulling", 20*time.Second),
+			logs:        rateLimitedLog + "I1216 06:49:38.000000 14 host_linux.go:1168] \"host: pulling template sha256:abc\"\n",
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name:        "truncated log stream is treated as inconclusive",
+			pod:         makePod("truncated", 20*time.Second),
+			logs:        rateLimitedLog + strings.Repeat("x", int(unverifiedGrantLogBytes)),
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name:        "unterminated log line is treated as inconclusive",
+			pod:         makePod("partial-line", 20*time.Second),
+			logs:        strings.TrimSuffix(rateLimitedLog, "\n"),
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "pod becoming zygote-ready during log read is preserved",
+			pod:  makePod("recovered-mid-read", 20*time.Second),
+			logs: rateLimitedLog,
+			duringRead: func(kube *fake.Clientset, pod *corev1.Pod) {
+				updated := pod.DeepCopy()
+				updated.ResourceVersion = "rv-2"
+				updated.Status.Conditions = append(updated.Status.Conditions, corev1.PodCondition{
+					Type:   fiberdPodConditionZygoteReady,
+					Status: corev1.ConditionTrue,
+				})
+				if _, err := kube.CoreV1().Pods("default").UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "container restarting during log read is preserved",
+			pod:  makePod("restarted-mid-read", 20*time.Second),
+			logs: rateLimitedLog,
+			duringRead: func(kube *fake.Clientset, pod *corev1.Pod) {
+				updated := pod.DeepCopy()
+				updated.ResourceVersion = "rv-2"
+				updated.Status.ContainerStatuses[0].RestartCount = 1
+				updated.Status.ContainerStatuses[0].ContainerID = "containerd://cid-2"
+				if _, err := kube.CoreV1().Pods("default").UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "ReplicaSet ownership lost during log read prevents deletion",
+			pod:  makePod("orphaned-mid-read", 20*time.Second),
+			logs: rateLimitedLog,
+			duringRead: func(kube *fake.Clientset, _ *corev1.Pod) {
+				orphaned := replicaSet.DeepCopy()
+				orphaned.OwnerReferences = nil
+				if _, err := kube.AppsV1().ReplicaSets("default").Update(ctx, orphaned, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "pod with matching labels but unowned ReplicaSet is preserved",
+			pod: func() *corev1.Pod {
+				p := makePod("unowned-pod", 20*time.Second)
+				p.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "foreign-rs",
+					UID:        "foreign-rs-uid",
+					Controller: &isController,
+				}}
+				return p
+			}(),
+			logs:        rateLimitedLog,
+			wantDeleted: false,
+			wantLogRead: false,
+		},
+		{
+			name: "pod with revoked grant condition is preserved",
+			pod: makePod("revoked", 20*time.Second, corev1.PodCondition{
+				Type:   "fiberd.io/zygote-ready",
+				Status: corev1.ConditionFalse,
+				Reason: "NoWarmTemplate",
+			}),
+			logs:        rateLimitedLog,
+			wantDeleted: false,
+			wantLogRead: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(install, cert, deployment.DeepCopy(), replicaSet.DeepCopy(), test.pod.DeepCopy())
+			var deletePreconditions *metav1.Preconditions
+			kube.PrependReactor("delete", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				deleteAction := action.(clienttesting.DeleteActionImpl)
+				deletePreconditions = deleteAction.DeleteOptions.Preconditions
+				return false, nil, nil
+			})
+			logReads := 0
+			reconciler := &Reconciler{
+				kube:    kube,
+				dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), grant.DeepCopy()),
+				now:     func() time.Time { return now },
+				podLogs: func(_ context.Context, namespace, name string) (string, error) {
+					logReads++
+					if namespace != "default" || name != test.pod.Name {
+						t.Fatalf("unexpected log read for %s/%s", namespace, name)
+					}
+					if test.duringRead != nil {
+						test.duringRead(kube, test.pod)
+					}
+					return test.logs, nil
+				},
+			}
+			if err := reconciler.ReconcileKind(ctx, revision.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+			if (logReads > 0) != test.wantLogRead {
+				t.Fatalf("logReads = %d, want read = %t", logReads, test.wantLogRead)
+			}
+			_, err := kube.CoreV1().Pods("default").Get(ctx, test.pod.Name, metav1.GetOptions{})
+			deleted := err != nil
+			if deleted != test.wantDeleted {
+				t.Fatalf("pod deleted = %t (err=%v), want %t", deleted, err, test.wantDeleted)
+			}
+			if test.wantDeleted {
+				if deletePreconditions == nil || deletePreconditions.UID == nil || *deletePreconditions.UID != test.pod.UID ||
+					deletePreconditions.ResourceVersion == nil || *deletePreconditions.ResourceVersion != test.pod.ResourceVersion {
+					t.Fatalf("delete preconditions = %+v, want UID %s and RV %s", deletePreconditions, test.pod.UID, test.pod.ResourceVersion)
+				}
+			}
+		})
+	}
+
+	// Missing pods/log RBAC surfaces an explicit error from recoverUnverifiedGrantPods.
+	forbiddenPod := makePod("forbidden-logs", 10*time.Second)
+	forbiddenReconciler := &Reconciler{
+		kube: fake.NewSimpleClientset(deployment.DeepCopy(), replicaSet.DeepCopy(), forbiddenPod),
+		now:  func() time.Time { return now },
+		podLogs: func(logCtx context.Context, _, _ string) (string, error) {
+			if _, hasDeadline := logCtx.Deadline(); !hasDeadline {
+				t.Fatal("log read context has no deadline")
+			}
+			return "", apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, forbiddenPod.Name, errors.New("logs forbidden"))
+		},
+	}
+	if err := forbiddenReconciler.recoverUnverifiedGrantPods(ctx, grant, deployment); !apierrors.IsForbidden(err) {
+		t.Fatalf("recoverUnverifiedGrantPods Forbidden err = %v, want Forbidden", err)
+	}
+
+	// Recovery backs off between attempts and caps automatic Pod deletions per CapacityGrant.
+	currentNow := now
+	cooldownReconciler := &Reconciler{
+		now:     func() time.Time { return currentNow },
+		podLogs: func(context.Context, string, string) (string, error) { return rateLimitedLog, nil },
+	}
+	for attempt := 1; attempt <= maxUnverifiedGrantRecoveries+1; attempt++ {
+		pod := makePod(fmt.Sprintf("churn-%d", attempt), 10*time.Second)
+		cooldownKube := fake.NewSimpleClientset(deployment.DeepCopy(), replicaSet.DeepCopy(), pod)
+		cooldownReconciler.kube = cooldownKube
+		if attempt > 1 {
+			// Immediately retrying before cooldown expires does not delete the replacement Pod.
+			if err := cooldownReconciler.recoverUnverifiedGrantPods(ctx, grant, deployment); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cooldownKube.CoreV1().Pods("default").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+				t.Fatalf("attempt %d deleted Pod before cooldown elapsed", attempt)
+			}
+			currentNow = currentNow.Add(unverifiedGrantRecoveryCooldown)
+		}
+		if err := cooldownReconciler.recoverUnverifiedGrantPods(ctx, grant, deployment); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cooldownKube.CoreV1().Pods("default").Get(ctx, pod.Name, metav1.GetOptions{})
+		wantDeleted := attempt <= maxUnverifiedGrantRecoveries
+		if (err != nil) != wantDeleted {
+			t.Fatalf("attempt %d deleted = %t (err=%v), want %t", attempt, err != nil, err, wantDeleted)
+		}
+	}
+
+	// ProgressDeadlineExceeded still recovers a Pod wedged before initial JWKS load.
+	exceededGrant := grant.DeepCopy()
+	exceededGrant.Object["status"] = map[string]any{
+		"observedGeneration": int64(1),
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False", "reason": "Unavailable"},
+			map[string]any{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"},
+		},
+	}
+	exceededPod := makePod("exceeded-wedged", 20*time.Second)
+	exceededKube := fake.NewSimpleClientset(install, cert, deployment.DeepCopy(), replicaSet.DeepCopy(), exceededPod)
+	exceededReconciler := &Reconciler{
+		kube:    exceededKube,
+		dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), exceededGrant),
+		now:     func() time.Time { return now },
+		podLogs: func(context.Context, string, string) (string, error) { return rateLimitedLog, nil },
+	}
+	if err := exceededReconciler.ReconcileKind(ctx, revision.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exceededKube.CoreV1().Pods("default").Get(ctx, exceededPod.Name, metav1.GetOptions{}); err == nil {
+		t.Fatal("ProgressDeadlineExceeded did not recover wedged grant Pod")
+	}
+
+	// Default log reader (podLogs == nil) safely queries the Kubernetes client without panicking.
+	defaultPod := makePod("default-reader", 10*time.Second)
+	defaultKube := fake.NewSimpleClientset(install, cert, deployment.DeepCopy(), replicaSet.DeepCopy(), defaultPod)
+	defaultReconciler := &Reconciler{
+		kube:    defaultKube,
+		dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), grant.DeepCopy()),
+		now:     func() time.Time { return now },
+	}
+	if err := defaultReconciler.ReconcileKind(ctx, revision.DeepCopy()); err != nil {
+		t.Fatal(err)
 	}
 }
