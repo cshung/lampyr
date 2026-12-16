@@ -288,8 +288,27 @@ type slotWaiter struct {
 	client FiberClient
 }
 
+type homeIdentity struct {
+	grants *CallerGrants
+	home   homeAddress
+}
+
+func homeIdentityKey(client FiberClient) any {
+	if conn, ok := client.(*homeConnection); ok && conn != nil && conn.grants != nil && conn.home != (homeAddress{}) {
+		return homeIdentity{grants: conn.grants, home: conn.home}
+	}
+	return client
+}
+
+func sameHome(a, b FiberClient) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return homeIdentityKey(a) == homeIdentityKey(b)
+}
+
 type watchSeqKey struct {
-	client   FiberClient
+	client   any
 	grantUID string
 	epoch    uint64
 }
@@ -343,7 +362,7 @@ func (pool *routerPool) syncBusyLocked() int {
 func (pool *routerPool) popWaiterLocked(slot *routerSlot, addingSeat bool) *slotWaiter {
 	requireSameHome := addingSeat || slot.active > 1 || slot.flight != nil
 	for i, w := range pool.waiters {
-		if !requireSameHome || (slot.client != nil && w.client == slot.client) {
+		if !requireSameHome || (slot.client != nil && sameHome(w.client, slot.client)) {
 			pool.waiters = append(pool.waiters[:i], pool.waiters[i+1:]...)
 			return w
 		}
@@ -1092,7 +1111,7 @@ func pruneWatchWatermarksLocked(pool *routerPool) {
 	for key := range pool.minWatchSeq {
 		needed := false
 		for _, slot := range pool.slots {
-			if slot.client == key.client && slot.grantUID == key.grantUID && slot.watchEpoch == key.epoch {
+			if homeIdentityKey(slot.client) == key.client && slot.grantUID == key.grantUID && slot.watchEpoch == key.epoch {
 				needed = true
 				break
 			}
@@ -1222,7 +1241,7 @@ func (router *Router) release(rel slotRelease) {
 		(tok == "" || (!rel.expiresAt.IsZero() && !time.Now().Before(rel.expiresAt))) &&
 		rel.namespace != "" && rel.revision != "" {
 		if fresh, err := router.resolveHeld(ctx, rel.namespace, rel.revision); err == nil {
-			if fresh.Client == rel.client && fresh.Token != "" {
+			if sameHome(fresh.Client, rel.client) && fresh.Token != "" {
 				tok = fresh.Token
 			}
 			drop(fresh.Client)
@@ -1579,7 +1598,7 @@ func (router *Router) cloneReuseSlot(
 	if pool.minWatchSeq == nil {
 		pool.minWatchSeq = make(map[watchSeqKey]uint64)
 	}
-	seqKey := watchSeqKey{client: grant.Client, grantUID: grant.UID, epoch: fiber.Fence.Epoch}
+	seqKey := watchSeqKey{client: homeIdentityKey(grant.Client), grantUID: grant.UID, epoch: fiber.Fence.Epoch}
 	if fiber.Fence.Seq > pool.minWatchSeq[seqKey] {
 		pool.minWatchSeq[seqKey] = fiber.Fence.Seq
 	}
@@ -1644,7 +1663,7 @@ func (router *Router) completeFlight(
 			}
 			selected.active++
 			w.ch <- selected
-			if wasIdle && w.client != selected.client {
+			if wasIdle && !sameHome(w.client, selected.client) {
 				break
 			}
 		}
@@ -1800,7 +1819,7 @@ selectSlot:
 			if slot.dead || !slotHasCapacity(slot.active, slotCap) {
 				continue
 			}
-			if (slot.active > 0 || slot.flight != nil) && slot.client != grant.Client {
+			if (slot.active > 0 || slot.flight != nil) && !sameHome(slot.client, grant.Client) {
 				continue
 			}
 			if selected == nil || slot.active < selected.active ||
@@ -1894,7 +1913,7 @@ selectSlot:
 				pool.mu.Lock()
 				continue selectSlot
 			}
-			if selected.client == nil || selected.client == freshGrant.Client || (selected.active == 1 && selected.flight == nil) {
+			if selected.client == nil || sameHome(selected.client, freshGrant.Client) || (selected.active == 1 && selected.flight == nil) {
 				drop(grant.Client)
 				grant = freshGrant
 				break selectSlot
@@ -1939,7 +1958,7 @@ selectSlot:
 	// released there and the slot starts a new session, so no session runs
 	// on two homes.
 	var staleRel slotRelease
-	if selected.client != nil && selected.client != grant.Client && selected.active == 1 && selected.flight == nil {
+	if selected.client != nil && !sameHome(selected.client, grant.Client) && selected.active == 1 && selected.flight == nil {
 		staleRel = pool.releaseForLocked(selected)
 		selected.session = fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1))
 		selected.grantUID = ""
@@ -1948,18 +1967,28 @@ selectSlot:
 		selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
 		selected.departuresKnown, selected.endpointVerified = false, false
 	}
-	if selected.client != nil && selected.client != grant.Client {
+	if selected.client != nil && !sameHome(selected.client, grant.Client) {
 		pool.mu.Unlock()
 		router.returnHandedSlot(pool, selected)
 		drop(grant.Client)
 		return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 	}
 	// The slot keeps one hold on its home's connection: one that already
-	// holds it lets go of the request's, and an empty one takes it.
+	// holds it lets go of the request's, and an empty one takes it. When
+	// the same home rolled over to a renewed connection and no other seat
+	// or flight is active on the slot, adopt the new connection without
+	// resetting the session so the draining connection closes once idle.
+	var replacedSameHome FiberClient
 	held := selected.client != nil
 	if !held {
 		selected.client = grant.Client
+	} else if selected.client != grant.Client && selected.active == 1 && selected.flight == nil {
+		replacedSameHome = selected.client
+		selected.client = grant.Client
+		held = false
 	}
+	slotGrant := grant
+	slotGrant.Client = selected.client
 	grantUID := grant.UID
 	var cachedAttempt atomic.Bool
 	var seatProxying bool
@@ -2089,6 +2118,7 @@ selectSlot:
 			if held {
 				drop(grant.Client)
 			}
+			drop(replacedSameHome)
 			router.endSlotLater(staleRel)
 			finish(LeaseOK)
 			if request.Err() != nil {
@@ -2104,27 +2134,36 @@ selectSlot:
 		if held {
 			drop(grant.Client)
 		}
+		drop(replacedSameHome)
 		router.endSlotLater(staleRel)
 		return waitCloneFlight(fl, false)
 	}
 
 	now := time.Now()
 	watchAllows := false
+	var watchSt consumer.Status
+	var watchLive bool
 	if snapper, ok := grant.Client.(watchSnapshotter); ok {
+		watchSt, watchLive = snapper.WatchSnapshot(grant.UID)
+	}
+	if !watchLive && selected.client != nil && selected.client != grant.Client {
+		if snapper, ok := selected.client.(watchSnapshotter); ok {
+			watchSt, watchLive = snapper.WatchSnapshot(grant.UID)
+		}
+	}
+	if watchLive {
 		// In fiberd's ledger within one epoch, Latest.Seq - Running is
 		// invariant across every committed birth/attach/resume and strictly
 		// increases by +1 on every exit, park, release, or failed birth.
 		// fiberd never parks a grant's slots to admit births within MaxFibers
 		// (parking is asynchronous cgroup memory pressure only), so already-
 		// verified warm slots stay cached while sibling slots cold-clone.
-		st, live := snapper.WatchSnapshot(grant.UID)
-		minSeq := pool.minWatchSeq[watchSeqKey{client: grant.Client, grantUID: grant.UID, epoch: st.Latest.Epoch}]
-		if live &&
-			st.Parked == 0 &&
-			st.Latest.Epoch == selected.watchEpoch &&
-			st.Latest.Seq >= max(selected.watchSeq, minSeq) &&
-			st.Latest.Seq >= uint64(st.Running) {
-			curDepartures := st.Latest.Seq - uint64(st.Running)
+		minSeq := pool.minWatchSeq[watchSeqKey{client: homeIdentityKey(grant.Client), grantUID: grant.UID, epoch: watchSt.Latest.Epoch}]
+		if watchSt.Parked == 0 &&
+			watchSt.Latest.Epoch == selected.watchEpoch &&
+			watchSt.Latest.Seq >= max(selected.watchSeq, minSeq) &&
+			watchSt.Latest.Seq >= uint64(watchSt.Running) {
+			curDepartures := watchSt.Latest.Seq - uint64(watchSt.Running)
 			if selected.departuresKnown {
 				watchAllows = curDepartures == selected.departures
 			} else {
@@ -2153,6 +2192,7 @@ selectSlot:
 		if held {
 			drop(grant.Client)
 		}
+		drop(replacedSameHome)
 		router.endSlotLater(staleRel)
 		acquiredAt := time.Now()
 		reverify := func(reqCtx context.Context, retried func(string)) (clonedFiber, bool, error) {
@@ -2247,8 +2287,8 @@ selectSlot:
 				router.observeReusePool(pool)
 				return clonedFiber{}, hasLiveFiber, context.DeadlineExceeded
 			}
-			startGrant := grant
-			if selected.client != nil && selected.client != grant.Client {
+			startGrant := slotGrant
+			if selected.client != nil && !sameHome(selected.client, slotGrant.Client) {
 				startGrant = HomeGrant{
 					UID:       selected.grantUID,
 					Token:     selected.token,
@@ -2256,6 +2296,8 @@ selectSlot:
 					MaxFibers: pool.limit,
 					Client:    selected.client,
 				}
+			} else if selected.client != nil {
+				startGrant.Client = selected.client
 			}
 			fl := &cloneFlight{done: make(chan struct{}), waiting: 1}
 			selected.flight = fl
@@ -2290,9 +2332,10 @@ selectSlot:
 					curGrant = nextGrant
 					curHeld = true
 					var switched slotRelease
+					var replacedConn FiberClient
 					var cannotSwitchShared bool
 					pool.mu.Lock()
-					if selected.client != nil && selected.client != curGrant.Client {
+					if selected.client != nil && !sameHome(selected.client, curGrant.Client) {
 						if selected.proxying > 0 {
 							cannotSwitchShared = true
 						} else {
@@ -2306,11 +2349,16 @@ selectSlot:
 							selected.departuresKnown, selected.endpointVerified = false, false
 							curHeld = false
 						}
+					} else if selected.client != nil && selected.client != curGrant.Client && selected.proxying == 0 {
+						replacedConn = selected.client
+						selected.client = curGrant.Client
+						curHeld = false
 					} else if selected.client == nil {
 						selected.client = curGrant.Client
 						curHeld = false
 					}
 					pool.mu.Unlock()
+					drop(replacedConn)
 					if cannotSwitchShared {
 						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, clonedFiber{}, false, revErr)
 						return
@@ -2347,6 +2395,7 @@ selectSlot:
 		if held {
 			drop(grant.Client)
 		}
+		drop(replacedSameHome)
 		router.endSlotLater(staleRel)
 		finish(LeaseOK)
 		if request.Err() != nil {
@@ -2363,6 +2412,7 @@ selectSlot:
 	if held {
 		drop(grant.Client)
 	}
+	drop(replacedSameHome)
 	// Off the request path, since a hung home would hold it for the whole
 	// release timeout. The stale slot's hold keeps that connection open
 	// until the release ends, and the new session has a name of its own.
@@ -2372,7 +2422,7 @@ selectSlot:
 	}
 	if slotCap == 1 {
 		fiber, keepRunning, cloneErr := router.cloneReuseSlot(
-			request, deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
+			request, deadline, whole, waited, slotCap, namespace, revision, slotGrant, pool, selected,
 		)
 		router.completeFlight(pool, selected, fl, slotCap, grantUID, fiber, keepRunning, cloneErr)
 	} else {
@@ -2382,7 +2432,7 @@ selectSlot:
 			finish(LeaseDestroySlot)
 			return clonedFiber{}, nil, nil, shutErr
 		}
-		if err := hold(grant.Client); err != nil {
+		if err := hold(slotGrant.Client); err != nil {
 			router.releases.Done()
 			router.completeFlight(pool, selected, fl, slotCap, grantUID, clonedFiber{}, false, err)
 			finish(LeaseDestroySlot)
@@ -2390,9 +2440,9 @@ selectSlot:
 		}
 		go func() {
 			defer router.releases.Done()
-			defer drop(grant.Client)
+			defer drop(slotGrant.Client)
 			fiber, keepRunning, cloneErr := router.cloneReuseSlot(
-				context.Background(), deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
+				context.Background(), deadline, whole, waited, slotCap, namespace, revision, slotGrant, pool, selected,
 			)
 			router.completeFlight(pool, selected, fl, slotCap, grantUID, fiber, keepRunning, cloneErr)
 		}()

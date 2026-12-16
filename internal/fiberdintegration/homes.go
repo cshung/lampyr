@@ -409,6 +409,7 @@ const watchStreamCycle = 2 * time.Second
 type homeConnection struct {
 	FiberClient
 	grants *CallerGrants
+	home   homeAddress
 	refs   int
 	closed bool
 
@@ -862,7 +863,7 @@ func (grants *CallerGrants) connect(ctx context.Context, home homeAddress) (Fibe
 	if grants.connections == nil {
 		grants.connections = make(map[homeAddress]*homeConnection)
 	}
-	connection := &homeConnection{FiberClient: client, grants: grants}
+	connection := &homeConnection{FiberClient: client, grants: grants, home: home}
 	grants.connections[home] = connection
 	return connection, nil
 }

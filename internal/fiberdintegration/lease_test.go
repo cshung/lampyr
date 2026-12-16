@@ -1700,3 +1700,260 @@ func TestHandoffReuseAttachPreservesOriginalCallerCertAcrossCertRenewal(t *testi
 	}
 }
 
+type connectHomeResolver struct {
+	grants    *CallerGrants
+	home      homeAddress
+	uid       string
+	maxFibers int
+	token     atomic.Value
+}
+
+func (r *connectHomeResolver) Resolve(ctx context.Context, _, _ string) (HomeGrant, error) {
+	r.grants.mu.Lock()
+	client, err := r.grants.connect(ctx, r.home)
+	r.grants.mu.Unlock()
+	if err != nil {
+		return HomeGrant{}, err
+	}
+	tok, _ := r.token.Load().(string)
+	return HomeGrant{
+		UID:       r.uid,
+		Token:     tok,
+		MaxFibers: r.maxFibers,
+		Client:    client,
+	}, nil
+}
+
+func (*connectHomeResolver) Forget(string, string, string) {}
+func (*connectHomeResolver) Retain(map[string]bool)        {}
+func (*connectHomeResolver) Close() error                  { return nil }
+
+func TestHandoffCertRenewalWithMaxFibersOneSharesBusyReuseSlot(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caFile := filepath.Join(dir, "ca.crt")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
+
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		DNSNames:     []string{"fiberd-demo.default.svc"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, _ := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	srvCert := tls.Certificate{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}
+
+	clientKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	keyPKCS8, _ := x509.MarshalPKCS8PrivateKey(clientKey)
+	certFile := filepath.Join(dir, "tls.crt")
+	keyFile := filepath.Join(dir, "tls.key")
+	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyPKCS8}), 0o600)
+
+	writeClientLeaf := func(serial int64) string {
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &clientKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+		sum := sha256.Sum256(der)
+		return base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+	x5tV1 := writeClientLeaf(40)
+
+	handoffID, err := handoff.Derive(bytes.Repeat([]byte{7}, 32), "grant-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffPair, err := tls.X509KeyPair(handoffID.CertPEM, handoffID.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawHandoffLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSvc := &realGRPCFibersServer{handoffAddr: rawHandoffLn.Addr().String(), id: handoffID}
+	handoffTLSLn := tls.NewListener(rawHandoffLn, &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			rk := strings.TrimSuffix(hello.ServerName, handoff.Suffix)
+			wantPinAny, ok := grpcSvc.pinnedByKey.Load(rk)
+			if !ok {
+				return nil, fmt.Errorf("unknown routing key %q", rk)
+			}
+			wantPin := wantPinAny.(string)
+			return &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{handoffPair},
+				ClientAuth:   tls.RequireAnyClientCert,
+				VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+					if len(raw) == 0 {
+						return fmt.Errorf("missing caller cert")
+					}
+					sum := sha256.Sum256(raw[0])
+					if got := base64.RawURLEncoding.EncodeToString(sum[:]); got != wantPin {
+						return fmt.Errorf("caller pin %q != Clone pin %q", got, wantPin)
+					}
+					return nil
+				},
+			}, nil
+		},
+	})
+	handoffHTTP := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}),
+	}
+	go func() { _ = handoffHTTP.Serve(splicedListener{Listener: handoffTLSLn}) }()
+	t.Cleanup(func() { _ = handoffHTTP.Close() })
+
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+	gs := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	})))
+	grantv1.RegisterFibersServer(gs, grpcSvc)
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = gs.Serve(grpcLn) }()
+	t.Cleanup(gs.Stop)
+
+	grants := &CallerGrants{CAFile: caFile, CertFile: certFile, KeyFile: keyFile}
+	t.Cleanup(func() { _ = grants.Close() })
+	resolver := &connectHomeResolver{
+		grants:    grants,
+		home:      homeAddress{address: grpcLn.Addr().String(), serverName: "fiberd-demo.default.svc"},
+		uid:       "grant-1",
+		maxFibers: 1,
+	}
+	resolver.token.Store("token-v1")
+
+	router, _, revision := routerFixture(t, project.ExecutionReuse)
+	router.AcquireTimeout = 200 * time.Millisecond
+	router.CacheReuseEndpoints = true
+	router.ClientCert = grants.ClientCertificate
+	router.homes = resolver
+
+	cc := int64(4)
+	key := revision.Namespace + "/" + revision.Revision
+	router.mu.Lock()
+	cfgRoute := router.revisions[key]
+	cfgRoute.ContainerConcurrency = &cc
+	router.revisions[key] = cfgRoute
+	router.mu.Unlock()
+
+	hashOf := func(c *tls.Certificate) string {
+		if c == nil || len(c.Certificate) == 0 {
+			return ""
+		}
+		sum := sha256.Sum256(c.Certificate[0])
+		return base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+
+	// 1. Long-lived request holds seat 1 on the single MaxFibers=1 reuse slot.
+	l1, f1 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/long")
+	if f1 != nil {
+		t.Fatalf("l1 acquire failed: %+v", f1)
+	}
+	rk1 := l1.RoutingKey
+
+	// 2. Rotate client certificate on disk to x5tV2 and refresh grant token so
+	// CallerGrants.connect rolls over to a fresh homeConnection for the SAME home.
+	x5tV2 := writeClientLeaf(41)
+	resolver.token.Store("token-v2")
+
+	// 3. Concurrent request while l1 is still active MUST share the busy slot
+	// rather than shedding with 503, and preserve l1's pinned CallerCert (x5tV1).
+	l2, f2 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/concurrent")
+	if f2 != nil {
+		l1.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("concurrent request after cert renewal shed despite spare concurrency: %+v", f2)
+	}
+	if l2.RoutingKey != rk1 || hashOf(l2.CallerCert) != x5tV1 {
+		l2.Finish(http.StatusOK, LeaseOK)
+		l1.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("l2 = (rk=%q, cert=%q), want (rk=%q, cert=%q)", l2.RoutingKey, hashOf(l2.CallerCert), rk1, x5tV1)
+	}
+	req2, _ := http.NewRequestWithContext(
+		WithFiberHandoffCertContext(context.Background(), l2.RoutingKey, l2.ServerKeySHA256, l2.CallerCert),
+		http.MethodGet,
+		"http://"+l2.EndpointHostPort+"/ok",
+		nil,
+	)
+	resp2, err := router.HTTP1Transport().RoundTrip(req2)
+	if err != nil {
+		l2.Finish(http.StatusBadGateway, LeaseDestroySlot)
+		l1.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("l2 RoundTrip failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	l2.Finish(http.StatusOK, LeaseOK)
+	l1.Finish(http.StatusOK, LeaseOK)
+
+	// 4. Once idle, the next request keeps the existing session (no reset on
+	// same home!) while releasing the draining v1 connection, and once the
+	// session is evicted, the new incarnation captures x5tV2.
+	l3, f3 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/idle-keep-session")
+	if f3 != nil {
+		t.Fatalf("l3 acquire failed: %+v", f3)
+	}
+	if l3.RoutingKey != rk1 || hashOf(l3.CallerCert) != x5tV1 {
+		l3.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("idle request reset session across same-home cert renewal: rk=%q (want %q), cert=%q", l3.RoutingKey, rk1, hashOf(l3.CallerCert))
+	}
+	l3.Finish(http.StatusOK, LeaseOK)
+
+	grants.mu.Lock()
+	drainingCount := len(grants.draining)
+	grants.mu.Unlock()
+	if drainingCount != 0 {
+		t.Fatalf("grants.draining retained %d old connections after slot went idle, want 0", drainingCount)
+	}
+
+	grpcSvc.mu.Lock()
+	clear(grpcSvc.bySession)
+	grpcSvc.mu.Unlock()
+	resolver.token.Store("token-v3")
+	l4, f4 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/new-incarnation")
+	if f4 != nil {
+		t.Fatalf("l4 acquire failed: %+v", f4)
+	}
+	defer l4.Finish(http.StatusOK, LeaseOK)
+	if l4.RoutingKey == rk1 || hashOf(l4.CallerCert) != x5tV2 {
+		t.Fatalf("l4 after eviction = (rk=%q, cert=%q), want new rk and %q", l4.RoutingKey, hashOf(l4.CallerCert), x5tV2)
+	}
+}
+
+

@@ -165,6 +165,7 @@ type grantModeCacheEntry struct {
 	revisionUID   string
 	handoff       bool
 	notFound      bool
+	forbidden     bool
 	readyObserved bool
 	expiresAt     time.Time
 }
@@ -298,7 +299,7 @@ func (c *Controller) buildClusterRevisions(
 		if isActive {
 			snap.active[key] = true
 		}
-		isHandoff := c.isRevisionHandoff(ctx, &rev, readyNow || isActive || referenced[key], readyNow)
+		isHandoff := c.isRevisionHandoff(ctx, &rev, readyNow || isActive || referenced[key], readyNow, rolloutPending)
 		activeCopy := isActive
 		route := fiberdintegration.RevisionRoute{
 			Kind:                 "revision",
@@ -329,7 +330,7 @@ func (c *Controller) buildClusterRevisions(
 	return snap, nil
 }
 
-func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revision, checkGrant, readyNow bool) bool {
+func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revision, checkGrant, readyNow, rolloutPending bool) bool {
 	switch strings.ToLower(strings.TrimSpace(rev.Annotations["lampyr.dev/endpoint-mode"])) {
 	case "handoff":
 		return true
@@ -343,7 +344,7 @@ func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revis
 	uid := string(rev.UID)
 	now := c.now()
 	if cached, ok := c.grantModeCache[key]; ok && cached.revisionUID == uid && now.Before(cached.expiresAt) {
-		if !(cached.notFound && readyNow && !cached.readyObserved) {
+		if cached.forbidden || (!rolloutPending && !(cached.notFound && readyNow && !cached.readyObserved)) {
 			return cached.handoff
 		}
 	}
@@ -373,6 +374,7 @@ func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revis
 			return putCache(grantModeCacheEntry{
 				revisionUID:   uid,
 				handoff:       fallbackHandoff,
+				forbidden:     true,
 				readyObserved: readyNow,
 				expiresAt:     now.Add(grantModeForbiddenTTL),
 			})
