@@ -32,8 +32,7 @@ type ReverifiedLease struct {
 	CloneKind        string
 	CloneMS          int64
 	RoutingKey       string
-	ServerKeySHA256  string
-	ServerCertPEM    string
+	ServerPubCertPEM string
 	CallerCert       *tls.Certificate
 }
 
@@ -51,8 +50,7 @@ type Lease struct {
 	CloneKind        string
 	CloneMS          int64
 	RoutingKey       string
-	ServerKeySHA256  string
-	ServerCertPEM    string
+	ServerPubCertPEM string
 	CallerCert       *tls.Certificate
 	Timeout          time.Duration
 	Deadline         time.Time
@@ -250,8 +248,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 			CloneKind:        lease.CloneKind,
 			CloneMS:          lease.CloneMS,
 			RoutingKey:       lease.RoutingKey,
-			ServerKeySHA256:  lease.ServerKeySHA256,
-			ServerCertPEM:    lease.ServerCertPEM,
+			ServerPubCertPEM: lease.ServerPubCertPEM,
 			CallerCert:       lease.CallerCert,
 		}
 		lease.mu.Unlock()
@@ -340,8 +337,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 		CloneKind:        reverified.Kind.String(),
 		CloneMS:          totalAcquired.Milliseconds(),
 		RoutingKey:       reverified.RoutingKey,
-		ServerKeySHA256:  reverified.ServerKeySHA256,
-		ServerCertPEM:    reverified.serverCertPEM,
+		ServerPubCertPEM: reverified.serverPubCertPEM,
 		CallerCert:       reverified.callerCert,
 	}
 	lease.mu.Lock()
@@ -845,8 +841,7 @@ func (router *Router) beginAcquisition(
 		CloneKind:        fiber.Kind.String(),
 		CloneMS:          acquired.Milliseconds(),
 		RoutingKey:       fiber.RoutingKey,
-		ServerKeySHA256:  fiber.ServerKeySHA256,
-		ServerCertPEM:    fiber.serverCertPEM,
+		ServerPubCertPEM: fiber.serverPubCertPEM,
 		CallerCert:       fiber.callerCert,
 		Timeout:          timeout,
 		Deadline:         deadline,

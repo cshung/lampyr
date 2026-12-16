@@ -4,11 +4,14 @@
 package fiberdintegration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -205,8 +208,8 @@ const (
 
 type clonedFiber struct {
 	consumer.Fiber
-	serverCertPEM string
-	callerCert    *tls.Certificate
+	serverPubCertPEM string
+	callerCert       *tls.Certificate
 }
 
 func cloneWithCert(ctx context.Context, client FiberClient, token, session string, deadline time.Duration, payload []byte) (clonedFiber, error) {
@@ -216,9 +219,9 @@ func cloneWithCert(ctx context.Context, client FiberClient, token, session strin
 		return clonedFiber{}, err
 	}
 	return clonedFiber{
-		Fiber:         f,
-		serverCertPEM: cap.serverCertPEM,
-		callerCert:    cap.callerCert,
+		Fiber:            f,
+		serverPubCertPEM: cap.serverPubCertPEM,
+		callerCert:       cap.callerCert,
 	}, nil
 }
 
@@ -409,7 +412,11 @@ type Router struct {
 	// data-plane connections (defaults to homes.ClientCertificate when
 	// available).
 	ClientCert func() (tls.Certificate, error)
-	readyGate  atomic.Bool
+	// OnHandoffPubCert is notified whenever a handoff Fiber is cloned with a
+	// verified public X.509 server certificate so external proxies (such as
+	// agentgateway) can materialize per-Revision backendTLS trust files.
+	OnHandoffPubCert func(namespace, revision, serverPubCertPEM string)
+	readyGate        atomic.Bool
 	observer   func(RequestMetric)
 	requests   *requestTracker
 }
@@ -536,50 +543,52 @@ type fiberPoolIDKey struct{}
 type fiberHandoffKey struct{}
 
 type handoffDialTarget struct {
-	routingKey      string
-	serverKeySHA256 string
-	callerCert      *tls.Certificate
+	routingKey       string
+	serverPubCertPEM string
+	callerCert       *tls.Certificate
 }
 
 // WithFiberHandoffContext tags ctx with a handoff Fiber's SNI routing key and
-// SPKI SHA-256 pin so Router transports and DialFiber connect over mutual TLS.
-func WithFiberHandoffContext(ctx context.Context, routingKey, serverKeySHA256 string) context.Context {
-	return WithFiberHandoffCertContext(ctx, routingKey, serverKeySHA256, nil)
+// public X.509 server certificate PEM so Router transports and DialFiber
+// connect over mutual TLS.
+func WithFiberHandoffContext(ctx context.Context, routingKey, serverPubCertPEM string) context.Context {
+	return WithFiberHandoffCertContext(ctx, routingKey, serverPubCertPEM, nil)
 }
 
 // WithFiberHandoffCertContext tags ctx with a handoff Fiber's SNI routing key,
-// SPKI SHA-256 pin, and optional captured caller client certificate (pinned at
-// Clone time so cert-manager renewals do not break in-flight handoff fibers).
+// public X.509 server certificate PEM, and optional captured caller client
+// certificate (pinned at Clone time so cert-manager renewals do not break
+// in-flight handoff fibers).
 func WithFiberHandoffCertContext(
 	ctx context.Context,
-	routingKey, serverKeySHA256 string,
+	routingKey, serverPubCertPEM string,
 	callerCert *tls.Certificate,
 ) context.Context {
 	if routingKey == "" {
 		return ctx
 	}
 	return context.WithValue(ctx, fiberHandoffKey{}, handoffDialTarget{
-		routingKey:      routingKey,
-		serverKeySHA256: serverKeySHA256,
-		callerCert:      callerCert,
+		routingKey:       routingKey,
+		serverPubCertPEM: serverPubCertPEM,
+		callerCert:       callerCert,
 	})
 }
 
 // DialFiber opens a connection to endpointHostPort, using plaintext TCP for
-// direct grants (routingKey == "") and SNI-routed TLS 1.3 mTLS pinned to
-// serverKeySHA256 for handoff grants.
+// direct grants (routingKey == "") and SNI-routed TLS 1.3 mTLS verified
+// against serverPubCertPEM for handoff grants.
 func (router *Router) DialFiber(
 	ctx context.Context,
-	endpointHostPort, routingKey, serverKeySHA256 string,
+	endpointHostPort, routingKey, serverPubCertPEM string,
 ) (net.Conn, error) {
-	return router.DialFiberWithCert(ctx, endpointHostPort, routingKey, serverKeySHA256, nil)
+	return router.DialFiberWithCert(ctx, endpointHostPort, routingKey, serverPubCertPEM, nil)
 }
 
 // DialFiberWithCert is DialFiber using callerCert when non-nil and falling
 // back to router.ClientCert otherwise.
 func (router *Router) DialFiberWithCert(
 	ctx context.Context,
-	endpointHostPort, routingKey, serverKeySHA256 string,
+	endpointHostPort, routingKey, serverPubCertPEM string,
 	callerCert *tls.Certificate,
 ) (net.Conn, error) {
 	base := &net.Dialer{
@@ -602,12 +611,32 @@ func (router *Router) DialFiberWithCert(
 	default:
 		return nil, errors.New("router handoff client certificate is not configured")
 	}
-	if serverKeySHA256 == "" {
-		return nil, errors.New("handoff fiber is missing server key pin")
+	block, _ := pem.Decode([]byte(serverPubCertPEM))
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 {
+		return nil, errors.New("handoff fiber is missing valid server public certificate")
 	}
+	pubCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse handoff server public certificate: %w", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(pubCert)
+	expectedDER := pubCert.Raw
 	d := tls.Dialer{
 		NetDialer: base,
-		Config:    handoff.ClientConfig(routingKey, serverKeySHA256, cert),
+		Config: &tls.Config{
+			ServerName:   routingKey + handoff.Suffix,
+			MinVersion:   tls.VersionTLS13,
+			MaxVersion:   tls.VersionTLS13,
+			RootCAs:      roots,
+			Certificates: []tls.Certificate{cert},
+			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+				if len(raw) == 0 || !bytes.Equal(raw[0], expectedDER) {
+					return handoff.ErrKeyMismatch
+				}
+				return nil
+			},
+		},
 	}
 	return d.DialContext(ctx, "tcp", endpointHostPort)
 }
@@ -659,7 +688,7 @@ func newCachedSafeDialer(router *Router) func(context.Context, string, string) (
 		}
 		actualAddr := decodeFiberPoolAddr(addr)
 		if target, ok := ctx.Value(fiberHandoffKey{}).(handoffDialTarget); ok && target.routingKey != "" {
-			return router.DialFiberWithCert(ctx, actualAddr, target.routingKey, target.serverKeySHA256, target.callerCert)
+			return router.DialFiberWithCert(ctx, actualAddr, target.routingKey, target.serverPubCertPEM, target.callerCert)
 		}
 		return base.DialContext(ctx, network, actualAddr)
 	}
@@ -743,7 +772,8 @@ func (transport upgradeCloseWriteTransport) RoundTrip(request *http.Request) (*h
 	if (fiberID != "" || (hasHandoff && handoffTarget.routingKey != "")) && request.URL != nil && request.URL.Host != "" {
 		poolKey := fiberID
 		if hasHandoff && handoffTarget.routingKey != "" {
-			poolKey = fiberID + "\x00" + handoffTarget.routingKey + "\x00" + handoffTarget.serverKeySHA256
+			pubSum := sha256.Sum256([]byte(handoffTarget.serverPubCertPEM))
+			poolKey = fmt.Sprintf("%s\x00%s\x00%x", fiberID, handoffTarget.routingKey, pubSum[:8])
 			if handoffTarget.callerCert != nil && len(handoffTarget.callerCert.Certificate) > 0 {
 				certSum := sha256.Sum256(handoffTarget.callerCert.Certificate[0])
 				poolKey += fmt.Sprintf("\x00%x", certSum[:8])
@@ -1607,10 +1637,10 @@ func (router *Router) cloneReuseSlot(
 			other.endpointVerified = false
 		}
 	}
-	if fiber.serverCertPEM == "" &&
-		selected.fiber.serverCertPEM != "" &&
-		selected.fiber.ServerKeySHA256 == fiber.ServerKeySHA256 {
-		fiber.serverCertPEM = selected.fiber.serverCertPEM
+	if fiber.serverPubCertPEM == "" &&
+		selected.fiber.serverPubCertPEM != "" &&
+		(fiber.ServerKeySHA256 == "" || selected.fiber.ServerKeySHA256 == fiber.ServerKeySHA256) {
+		fiber.serverPubCertPEM = selected.fiber.serverPubCertPEM
 	}
 	if fiber.Kind == consumer.Attach &&
 		selected.fiber.callerCert != nil &&
@@ -1630,6 +1660,9 @@ func (router *Router) cloneReuseSlot(
 	selected.endpointVerified = true
 	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
+	if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
+		router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM)
+	}
 	return fiber, true, nil
 }
 
@@ -1749,6 +1782,9 @@ func (router *Router) clone(
 		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
 			router.endSlot(slotRelease{client: grant.Client, id: fiber.ID})
 			return clonedFiber{}, nil, nil, errRevisionChanged
+		}
+		if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
+			router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM)
 		}
 		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
@@ -2936,7 +2972,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		reqCtx = WithFiberHandoffCertContext(
 			reqCtx,
 			currentFiber.RoutingKey,
-			currentFiber.ServerKeySHA256,
+			currentFiber.serverPubCertPEM,
 			currentFiber.callerCert,
 		)
 		origBody := request.Body

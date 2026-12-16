@@ -24,6 +24,7 @@ import (
 	"time"
 
 	grantv1 "github.com/Azure/fiberd/api/grant/v1"
+	"github.com/Azure/fiberd/pkg/handoff"
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -126,6 +128,11 @@ type CallerGrants struct {
 	// CertFile and KeyFile are the router's client certificate, and CAFile
 	// the fiberd CA that signs it, the controller's and every grant Pod's.
 	CertFile, KeyFile, CAFile string
+	// CertFiles optionally returns the active client certificate and key
+	// paths (for example, the pair already confirmed in agentgateway so
+	// gRPC Clone connections do not roll to a renewed leaf before the
+	// data plane does).
+	CertFiles func() (certFile, keyFile string)
 	// HTTP overrides the client built from the files, for tests.
 	HTTP *http.Client
 	// Dial overrides how a home is dialled, for tests.
@@ -770,27 +777,49 @@ func (grants *CallerGrants) httpClient() (*http.Client, error) {
 	if grants.HTTP != nil {
 		return grants.HTTP, nil
 	}
-	config, err := grants.tlsConfig()
+	baseCfg, err := grants.tlsConfig()
 	if err != nil {
 		return nil, err
 	}
 	grants.mu.Lock()
 	defer grants.mu.Unlock()
 	if grants.client == nil {
+		// Controller /v1/caller-grants calls never touch agentgateway's
+		// backendTLS, so always present the freshest disk certificate even if
+		// agentgateway has not yet confirmed a reload.
+		certFile, keyFile := grants.CertFile, grants.KeyFile
+		issuerTLS := baseCfg.Clone()
+		issuerTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			certificate, loadErr := tls.LoadX509KeyPair(certFile, keyFile)
+			if loadErr != nil {
+				return nil, fmt.Errorf("load client certificate: %w", loadErr)
+			}
+			return &certificate, nil
+		}
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.TLSClientConfig = config
+		transport.TLSClientConfig = issuerTLS
 		grants.client = &http.Client{Transport: transport, Timeout: 5 * time.Second}
 	}
 	return grants.client, nil
 }
 
+func (grants *CallerGrants) activeCertFiles() (string, string) {
+	if grants.CertFiles != nil {
+		if cf, kf := grants.CertFiles(); cf != "" && kf != "" {
+			return cf, kf
+		}
+	}
+	return grants.CertFile, grants.KeyFile
+}
+
 // ClientCertificate loads the router's current mTLS client certificate and
-// private key from CertFile and KeyFile for handoff data-plane connections.
+// private key from activeCertFiles for handoff data-plane connections.
 func (grants *CallerGrants) ClientCertificate() (tls.Certificate, error) {
-	if grants.CertFile == "" || grants.KeyFile == "" {
+	certFile, keyFile := grants.activeCertFiles()
+	if certFile == "" || keyFile == "" {
 		return tls.Certificate{}, errors.New("router client certificate files are not configured")
 	}
-	cert, err := tls.LoadX509KeyPair(grants.CertFile, grants.KeyFile)
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("load client certificate: %w", err)
 	}
@@ -813,7 +842,6 @@ func (grants *CallerGrants) tlsConfig() (*tls.Config, error) {
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, fmt.Errorf("fiberd CA %s holds no certificate", grants.CAFile)
 	}
-	certFile, keyFile := grants.CertFile, grants.KeyFile
 	grants.tls = &tls.Config{
 		RootCAs:    roots,
 		MinVersion: tls.VersionTLS13,
@@ -821,6 +849,7 @@ func (grants *CallerGrants) tlsConfig() (*tls.Config, error) {
 		// the mounted Secret is presented without a restart. The renewal
 		// keeps the key, which is what the grants are bound to.
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			certFile, keyFile := grants.activeCertFiles()
 			certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
 			if err != nil {
 				return nil, fmt.Errorf("load client certificate: %w", err)
@@ -869,7 +898,8 @@ func (grants *CallerGrants) connect(ctx context.Context, home homeAddress) (Fibe
 }
 
 func (grants *CallerGrants) connectionLeafStale(connection *homeConnection) bool {
-	if grants.CertFile == "" || grants.KeyFile == "" {
+	certFile, keyFile := grants.activeCertFiles()
+	if certFile == "" || keyFile == "" {
 		return false
 	}
 	hc, ok := connection.FiberClient.(*homeClient)
@@ -880,7 +910,7 @@ func (grants *CallerGrants) connectionLeafStale(connection *homeConnection) bool
 	if presented == nil || len(presented.Certificate) == 0 {
 		return false
 	}
-	current, err := tls.LoadX509KeyPair(grants.CertFile, grants.KeyFile)
+	current, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil || len(current.Certificate) == 0 {
 		return false
 	}
@@ -1061,17 +1091,17 @@ func (e *notSent) Unwrap() error { return e.err }
 func (e *notSent) GRPCStatus() *status.Status { return status.Convert(e.err) }
 
 type cloneHandoffCapture struct {
-	serverCertPEM string
-	callerCert    *tls.Certificate
+	serverPubCertPEM string
+	callerCert       *tls.Certificate
 }
 
 type serverCertCaptureKey struct{}
 
-// RecordCloneServerCertPEM records a handoff grant's PEM-encoded server
-// certificate onto a Clone call's context when present.
-func RecordCloneServerCertPEM(ctx context.Context, certPEM string) {
+// RecordCloneServerPubCertPEM records a handoff grant's PEM-encoded public
+// X.509 server certificate onto a Clone call's context when present.
+func RecordCloneServerPubCertPEM(ctx context.Context, pubCertPEM string) {
 	if dst, ok := ctx.Value(serverCertCaptureKey{}).(*cloneHandoffCapture); ok && dst != nil {
-		dst.serverCertPEM = certPEM
+		dst.serverPubCertPEM = pubCertPEM
 	}
 }
 
@@ -1098,11 +1128,30 @@ func makeHomeUnaryInterceptor(presented *atomic.Pointer[tls.Certificate], sawHan
 		}
 		if err == nil {
 			if resp, ok := reply.(*grantv1.CloneResponse); ok {
-				if len(resp.GetServerCert()) > 0 {
-					RecordCloneServerCertPEM(ctx, string(pem.EncodeToMemory(&pem.Block{
+				releaseLeaked := func() {
+					if fid := resp.GetFiberId(); fid != "" && connection != nil {
+						relCtx, cancelRel := context.WithTimeout(context.Background(), 2*time.Second)
+						_ = connection.Invoke(relCtx, grantv1.Fibers_Release_FullMethodName, &grantv1.ReleaseRequest{FiberId: fid}, &emptypb.Empty{})
+						cancelRel()
+					}
+				}
+				if rawCert := resp.GetServerCert(); len(rawCert) > 0 {
+					parsed, parseErr := x509.ParseCertificate(rawCert)
+					if parseErr != nil {
+						releaseLeaked()
+						return fmt.Errorf("parse handoff server public certificate: %w", parseErr)
+					}
+					if wantPin := resp.GetServerKeySha256(); wantPin != "" && handoff.KeyPin(parsed.RawSubjectPublicKeyInfo) != wantPin {
+						releaseLeaked()
+						return fmt.Errorf("handoff server public certificate SPKI does not match server_key_sha256")
+					}
+					RecordCloneServerPubCertPEM(ctx, string(pem.EncodeToMemory(&pem.Block{
 						Type:  "CERTIFICATE",
-						Bytes: resp.GetServerCert(),
+						Bytes: rawCert,
 					})))
+				} else if resp.GetRoutingKey() != "" {
+					releaseLeaked()
+					return errors.New("handoff CloneResponse missing server_cert public certificate")
 				}
 				if resp.GetRoutingKey() != "" {
 					if sawHandoff != nil {

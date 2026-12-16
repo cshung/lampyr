@@ -41,7 +41,7 @@ type localHandoffHome struct {
 }
 
 func (h *localHandoffHome) Clone(ctx context.Context, _, _ string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
-	fiberdintegration.RecordCloneServerCertPEM(ctx, string(h.id.CertPEM))
+	fiberdintegration.RecordCloneServerPubCertPEM(ctx, string(h.id.CertPEM))
 	fiberdintegration.RecordCloneCallerCert(ctx, h.callerCert)
 	return consumer.Fiber{
 		ID:              "fiber-ho-1",

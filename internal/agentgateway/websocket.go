@@ -666,13 +666,13 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	serveAttempt := func(
 		hostPort, fiberID, cloneKind string,
 		cloneMS int64,
-		routingKey, serverKeySHA256 string,
+		routingKey, serverPubCertPEM string,
 		callerCert *tls.Certificate,
 		idleOnly bool,
 	) bool {
 		needsReverify := false
 		attemptCtx := fiberdintegration.WithFiberPoolContext(proxyBaseCtx, fiberID, idleOnly)
-		attemptCtx = fiberdintegration.WithFiberHandoffCertContext(attemptCtx, routingKey, serverKeySHA256, callerCert)
+		attemptCtx = fiberdintegration.WithFiberHandoffCertContext(attemptCtx, routingKey, serverPubCertPEM, callerCert)
 		proxyReq := request.WithContext(attemptCtx)
 		if hasCustomTransport {
 			otel.GetTextMapPropagator().Inject(lease.Context(), propagation.HeaderCarrier(proxyReq.Header))
@@ -764,7 +764,7 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		lease.CloneKind,
 		lease.CloneMS,
 		lease.RoutingKey,
-		lease.ServerKeySHA256,
+		lease.ServerPubCertPEM,
 		lease.CallerCert,
 		canIdleVerify,
 	) {
@@ -787,7 +787,7 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			revSnap.CloneKind,
 			revSnap.CloneMS,
 			revSnap.RoutingKey,
-			revSnap.ServerKeySHA256,
+			revSnap.ServerPubCertPEM,
 			revSnap.CallerCert,
 			false,
 		)

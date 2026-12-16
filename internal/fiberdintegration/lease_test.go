@@ -877,7 +877,7 @@ type handoffFakeHome struct {
 }
 
 func (h *handoffFakeHome) Clone(ctx context.Context, _ string, session string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
-	RecordCloneServerCertPEM(ctx, string(h.id.CertPEM))
+	RecordCloneServerPubCertPEM(ctx, string(h.id.CertPEM))
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.bySess == nil {
@@ -999,20 +999,20 @@ func TestHandoffLeaseReuseSlotsAndDialFiberEndToEnd(t *testing.T) {
 	if !l1.IsHandoff() || !l2.IsHandoff() || l1.RoutingKey == l2.RoutingKey {
 		t.Fatalf("handoff leases = (%+v, %+v), want distinct non-empty RoutingKeys", l1, l2)
 	}
-	if l1.ServerKeySHA256 != srvID.KeySHA256 || l1.ServerCertPEM != string(srvID.CertPEM) {
-		t.Fatalf("l1 handoff identity = (%q, %q), want (%q, CertPEM)", l1.ServerKeySHA256, l1.ServerCertPEM, srvID.KeySHA256)
+	if l1.ServerPubCertPEM != string(srvID.CertPEM) {
+		t.Fatalf("l1 ServerPubCertPEM = %q, want CertPEM", l1.ServerPubCertPEM)
 	}
 	l1.Finish(http.StatusOK, LeaseOK)
 	l2.Finish(http.StatusOK, LeaseOK)
 
-	// Next BeginAcquisition must be a cached reuse hit preserving ServerCertPEM!
+	// Next BeginAcquisition must be a cached reuse hit preserving ServerPubCertPEM!
 	l3, f3 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/cached")
 	if f3 != nil {
 		t.Fatalf("l3 acquire failed: %+v", f3)
 	}
-	if !l3.Cached() || !l3.IsHandoff() || l3.ServerCertPEM != string(srvID.CertPEM) {
+	if !l3.Cached() || !l3.IsHandoff() || l3.ServerPubCertPEM != string(srvID.CertPEM) {
 		l3.Finish(http.StatusOK, LeaseOK)
-		t.Fatalf("cached handoff lease = %+v, want Cached=true and ServerCertPEM preserved", l3)
+		t.Fatalf("cached handoff lease = %+v, want Cached=true and ServerPubCertPEM preserved", l3)
 	}
 	l3.Finish(http.StatusOK, LeaseOK)
 
@@ -1063,6 +1063,7 @@ func (s *realGRPCFibersServer) Clone(ctx context.Context, req *grantv1.CloneRequ
 				Endpoint:        existing.GetEndpoint(),
 				RoutingKey:      existing.GetRoutingKey(),
 				ServerKeySha256: existing.GetServerKeySha256(),
+				ServerCert:      existing.GetServerCert(),
 				Kind:            grantv1.CloneKind_ATTACH,
 				Fence:           existing.GetFence(),
 			}
@@ -1283,8 +1284,8 @@ func TestHandoffRealGRPCInterceptorCertRenewalFreshAndH2C(t *testing.T) {
 		t.Fatalf("fresh BeginAcquisition failed: %+v", fail1)
 	}
 	defer lease1.Finish(http.StatusOK, LeaseOK)
-	if lease1.ServerCertPEM != string(handoffID.CertPEM) || lease1.CallerCert == nil {
-		t.Fatalf("fresh Lease = (ServerCertPEM len=%d, CallerCert=%v), want DER->PEM and captured CallerCert", len(lease1.ServerCertPEM), lease1.CallerCert != nil)
+	if lease1.ServerPubCertPEM != string(handoffID.CertPEM) || lease1.CallerCert == nil {
+		t.Fatalf("fresh Lease = (ServerPubCertPEM len=%d, CallerCert=%v), want DER->PEM and captured CallerCert", len(lease1.ServerPubCertPEM), lease1.CallerCert != nil)
 	}
 
 	// Rotate client certificate on disk BEFORE dialling lease1!
@@ -1297,7 +1298,7 @@ func TestHandoffRealGRPCInterceptorCertRenewalFreshAndH2C(t *testing.T) {
 
 	// Dial H2C (cleartext HTTP/2 inside the TLS 1.3 handoff tunnel) using lease1's captured CallerCert!
 	h2Req, err := http.NewRequestWithContext(
-		WithFiberHandoffCertContext(context.Background(), lease1.RoutingKey, lease1.ServerKeySHA256, lease1.CallerCert),
+		WithFiberHandoffCertContext(context.Background(), lease1.RoutingKey, lease1.ServerPubCertPEM, lease1.CallerCert),
 		http.MethodGet,
 		"http://"+lease1.EndpointHostPort+"/h2c",
 		nil,
@@ -1668,7 +1669,7 @@ func TestHandoffReuseAttachPreservesOriginalCallerCertAcrossCertRenewal(t *testi
 		t.Fatalf("ATTACH overwrote original CallerCert with %q, want preserved %q", got, x5tV1)
 	}
 	req2, _ := http.NewRequestWithContext(
-		WithFiberHandoffCertContext(context.Background(), l2.RoutingKey, l2.ServerKeySHA256, l2.CallerCert),
+		WithFiberHandoffCertContext(context.Background(), l2.RoutingKey, l2.ServerPubCertPEM, l2.CallerCert),
 		http.MethodGet,
 		"http://"+l2.EndpointHostPort+"/check",
 		nil,
@@ -1907,7 +1908,7 @@ func TestHandoffCertRenewalWithMaxFibersOneSharesBusyReuseSlot(t *testing.T) {
 		t.Fatalf("l2 = (rk=%q, cert=%q), want (rk=%q, cert=%q)", l2.RoutingKey, hashOf(l2.CallerCert), rk1, x5tV1)
 	}
 	req2, _ := http.NewRequestWithContext(
-		WithFiberHandoffCertContext(context.Background(), l2.RoutingKey, l2.ServerKeySHA256, l2.CallerCert),
+		WithFiberHandoffCertContext(context.Background(), l2.RoutingKey, l2.ServerPubCertPEM, l2.CallerCert),
 		http.MethodGet,
 		"http://"+l2.EndpointHostPort+"/ok",
 		nil,
