@@ -1593,6 +1593,13 @@ func (router *Router) cloneReuseSlot(
 		selected.fiber.ServerKeySHA256 == fiber.ServerKeySHA256 {
 		fiber.serverCertPEM = selected.fiber.serverCertPEM
 	}
+	if fiber.Kind == consumer.Attach &&
+		selected.fiber.callerCert != nil &&
+		selected.fiber.ID == fiber.ID &&
+		selected.fiber.RoutingKey != "" &&
+		selected.fiber.RoutingKey == fiber.RoutingKey {
+		fiber.callerCert = selected.fiber.callerCert
+	}
 	selected.grantUID = grant.UID
 	selected.fiber = fiber
 	selected.token = grant.Token

@@ -34,12 +34,15 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"knative.dev/networking/pkg/apis/networking"
 	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
@@ -3351,3 +3354,165 @@ func TestWave13CatchAllMultiSANTLSAndExpiredOrFutureCerts(t *testing.T) {
 		t.Fatalf("external-https listener count for app.explicitwc.example.com = %d, want 1:\n%s", appListenerCount, twoSecBytes)
 	}
 }
+
+func TestControllerCapacityGrantModeCacheAndForbiddenRecovery(t *testing.T) {
+	fc := &fakeFiberClient{endpoint: "10.244.0.10:8485"}
+	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	one := int64(1)
+	makeUnannotatedRev := func(name, uid string) *servingv1.Revision {
+		r := &servingv1.Revision{
+			TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				UID:       types.UID("types-" + uid),
+				Labels:    map[string]string{"serving.knative.dev/routingState": "active"},
+				Annotations: map[string]string{
+					"lampyr.dev/fiberd-template": "reg.example/app@sha256:" + strings.Repeat("e", 64),
+					"lampyr.dev/execution-mode":  project.ExecutionFresh,
+				},
+			},
+			Spec: servingv1.RevisionSpec{
+				ContainerConcurrency: &one,
+				PodSpec:              corev1.PodSpec{Containers: []corev1.Container{{Name: "user-container"}}},
+			},
+		}
+		r.Status.InitializeConditions()
+		r.Status.MarkResourcesAvailableTrue()
+		r.Status.MarkContainerHealthyTrue()
+		r.Status.MarkActiveTrue()
+		return r
+	}
+	toU := func(obj any) *unstructured.Unstructured {
+		m, convErr := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if convErr != nil {
+			t.Fatal(convErr)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	revHandoff := makeUnannotatedRev("handoff-00001", "1")
+	revDirect := makeUnannotatedRev("direct-00001", "2")
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR:      "RevisionList",
+			kingressGVR:      "IngressList",
+			capacityGrantGVR: "CapacityGrantList",
+		},
+		toU(revHandoff),
+	)
+
+	var getCalls atomic.Int64
+	var denyForbidden atomic.Bool
+	denyForbidden.Store(true)
+	fakeAPI.PrependReactor("get", "capacitygrants", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		getCalls.Add(1)
+		getAct := action.(k8stesting.GetAction)
+		if denyForbidden.Load() {
+			return true, nil, apierrors.NewForbidden(capacityGrantGVR.GroupResource(), getAct.GetName(), nil)
+		}
+		mode := "direct"
+		if getAct.GetName() == "handoff-00001" {
+			mode = "handoff"
+		}
+		return true, &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "fiberd.io/v1alpha1",
+				"kind":       "CapacityGrant",
+				"metadata": map[string]any{
+					"name":      getAct.GetName(),
+					"namespace": getAct.GetNamespace(),
+				},
+				"spec": map[string]any{
+					"endpointMode": mode,
+				},
+			},
+		}, nil
+	})
+
+	now := time.Unix(1_700_000_000, 0)
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      true,
+		ConfigPath:         filepath.Join(t.TempDir(), "config.yaml"),
+		CertsDir:           filepath.Join(t.TempDir(), "certs"),
+		GenerationProbeURL: probeSrv.URL,
+		Now:                func() time.Time { return now },
+	}
+
+	// 1. Initial Forbidden lookup suppresses immediate retry during backoff window,
+	//    then recovers once permissions are repaired and backoff expires.
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := getCalls.Load(); got != 1 {
+		t.Fatalf("initial CapacityGrant Get count = %d, want 1", got)
+	}
+	if router.Revisions()["default/handoff-00001"].Handoff {
+		t.Fatal("expected Handoff=false while CapacityGrant Get is Forbidden")
+	}
+
+	denyForbidden.Store(false)
+	now = now.Add(5 * time.Second)
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := getCalls.Load(); got != 1 {
+		t.Fatalf("CapacityGrant Get count during Forbidden backoff = %d, want 1", got)
+	}
+
+	now = now.Add(30 * time.Second)
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := getCalls.Load(); got != 2 {
+		t.Fatalf("CapacityGrant Get count after Forbidden backoff expiry = %d, want 2", got)
+	}
+	if !router.Revisions()["default/handoff-00001"].Handoff {
+		t.Fatal("Forbidden grant lookup never recovered after permissions were repaired")
+	}
+
+	// 2. Adding an unannotated direct-mode Revision fetches its CapacityGrant once
+	//    and serves BOTH unchanged Revisions from bounded cache across 2s Sync loops.
+	if _, err := fakeAPI.Resource(revisionGVR).Namespace("default").Create(context.Background(), toU(revDirect), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := getCalls.Load(); got != 3 {
+		t.Fatalf("CapacityGrant Get count after adding direct-00001 = %d, want 3", got)
+	}
+	for range 3 {
+		now = now.Add(2 * time.Second)
+		if err := ctrl.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := getCalls.Load(); got != 3 {
+		t.Fatalf("repeated 2s Sync calls performed %d CapacityGrant Gets, want cached 3", got)
+	}
+
+	// 3. Advancing past cache TTL revalidates both Revisions cleanly.
+	now = now.Add(20 * time.Second)
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := getCalls.Load(); got != 5 {
+		t.Fatalf("CapacityGrant Get count after cache TTL expiry = %d, want 5", got)
+	}
+}
+

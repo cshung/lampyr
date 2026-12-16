@@ -1036,12 +1036,14 @@ type realGRPCFibersServer struct {
 	id            handoff.Identity
 	seq           atomic.Uint64
 	pinnedByKey   sync.Map // routingKey -> expected caller x5t#S256
+	mu            sync.Mutex
+	bySession     map[string]*grantv1.CloneResponse
 	blockFirst    bool
 	clone1Started chan struct{}
 	releaseClone1 chan struct{}
 }
 
-func (s *realGRPCFibersServer) Clone(ctx context.Context, _ *grantv1.CloneRequest) (*grantv1.CloneResponse, error) {
+func (s *realGRPCFibersServer) Clone(ctx context.Context, req *grantv1.CloneRequest) (*grantv1.CloneResponse, error) {
 	pr, ok := peer.FromContext(ctx)
 	if !ok {
 		return nil, fmt.Errorf("missing peer")
@@ -1052,6 +1054,23 @@ func (s *realGRPCFibersServer) Clone(ctx context.Context, _ *grantv1.CloneReques
 	}
 	sum := sha256.Sum256(ti.State.PeerCertificates[0].Raw)
 	callerX5T := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	if sess := req.GetSession(); sess != "" {
+		s.mu.Lock()
+		if existing, ok := s.bySession[sess]; ok {
+			attached := &grantv1.CloneResponse{
+				FiberId:         existing.GetFiberId(),
+				Endpoint:        existing.GetEndpoint(),
+				RoutingKey:      existing.GetRoutingKey(),
+				ServerKeySha256: existing.GetServerKeySha256(),
+				Kind:            grantv1.CloneKind_ATTACH,
+				Fence:           existing.GetFence(),
+			}
+			s.mu.Unlock()
+			return attached, nil
+		}
+		s.mu.Unlock()
+	}
 
 	n := s.seq.Add(1)
 	if s.blockFirst && n == 1 {
@@ -1064,7 +1083,7 @@ func (s *realGRPCFibersServer) Clone(ctx context.Context, _ *grantv1.CloneReques
 	}
 	rk := fmt.Sprintf("grpcroute%018d", n)
 	s.pinnedByKey.Store(rk, callerX5T)
-	return &grantv1.CloneResponse{
+	resp := &grantv1.CloneResponse{
 		FiberId:         fmt.Sprintf("grant-1/1/%d", n),
 		Endpoint:        "tcp://" + s.handoffAddr,
 		RoutingKey:      rk,
@@ -1072,7 +1091,16 @@ func (s *realGRPCFibersServer) Clone(ctx context.Context, _ *grantv1.CloneReques
 		ServerCert:      s.id.Cert,
 		Kind:            grantv1.CloneKind_CREATE,
 		Fence:           &grantv1.Fence{GrantUid: "grant-1", Epoch: 1, Seq: n},
-	}, nil
+	}
+	if sess := req.GetSession(); sess != "" {
+		s.mu.Lock()
+		if s.bySession == nil {
+			s.bySession = make(map[string]*grantv1.CloneResponse)
+		}
+		s.bySession[sess] = resp
+		s.mu.Unlock()
+	}
+	return resp, nil
 }
 
 func (s *realGRPCFibersServer) Release(context.Context, *grantv1.ReleaseRequest) (*emptypb.Empty, error) {
@@ -1454,3 +1482,221 @@ func TestOverlappingGRPCTransportsBindCallerCertPerRPC(t *testing.T) {
 		t.Fatalf("Clone 2 on new transport captured CallerCert %q, want %q", got2, x5tV2)
 	}
 }
+
+func TestHandoffReuseAttachPreservesOriginalCallerCertAcrossCertRenewal(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caFile := filepath.Join(dir, "ca.crt")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
+
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		DNSNames:     []string{"fiberd-demo.default.svc"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, _ := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	srvCert := tls.Certificate{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}
+
+	clientKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	keyPKCS8, _ := x509.MarshalPKCS8PrivateKey(clientKey)
+	certFile := filepath.Join(dir, "tls.crt")
+	keyFile := filepath.Join(dir, "tls.key")
+	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyPKCS8}), 0o600)
+
+	writeClientLeaf := func(serial int64) string {
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &clientKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+		sum := sha256.Sum256(der)
+		return base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+	x5tV1 := writeClientLeaf(30)
+
+	handoffID, err := handoff.Derive(bytes.Repeat([]byte{6}, 32), "grant-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffPair, err := tls.X509KeyPair(handoffID.CertPEM, handoffID.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawHandoffLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSvc := &realGRPCFibersServer{handoffAddr: rawHandoffLn.Addr().String(), id: handoffID}
+	handoffTLSLn := tls.NewListener(rawHandoffLn, &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			rk := strings.TrimSuffix(hello.ServerName, handoff.Suffix)
+			wantPinAny, ok := grpcSvc.pinnedByKey.Load(rk)
+			if !ok {
+				return nil, fmt.Errorf("unknown routing key %q", rk)
+			}
+			wantPin := wantPinAny.(string)
+			return &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{handoffPair},
+				ClientAuth:   tls.RequireAnyClientCert,
+				VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+					if len(raw) == 0 {
+						return fmt.Errorf("missing caller cert")
+					}
+					sum := sha256.Sum256(raw[0])
+					if got := base64.RawURLEncoding.EncodeToString(sum[:]); got != wantPin {
+						return fmt.Errorf("caller pin %q != Clone pin %q", got, wantPin)
+					}
+					return nil
+				},
+			}, nil
+		},
+	})
+	handoffHTTP := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}),
+	}
+	go func() { _ = handoffHTTP.Serve(splicedListener{Listener: handoffTLSLn}) }()
+	t.Cleanup(func() { _ = handoffHTTP.Close() })
+
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+	gs := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{srvCert},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    caPool,
+		})),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionAge:      60 * time.Millisecond,
+			MaxConnectionAgeGrace: 5 * time.Second,
+		}),
+	)
+	grantv1.RegisterFibersServer(gs, grpcSvc)
+	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = gs.Serve(grpcLn) }()
+	t.Cleanup(gs.Stop)
+
+	grants := &CallerGrants{CAFile: caFile, CertFile: certFile, KeyFile: keyFile}
+	t.Cleanup(func() { _ = grants.Close() })
+	grants.mu.Lock()
+	sharedConn, err := grants.connect(context.Background(), homeAddress{
+		address:    grpcLn.Addr().String(),
+		serverName: "fiberd-demo.default.svc",
+	})
+	grants.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reuse Revision with CacheReuseEndpoints=false so each request calls Clone(session).
+	router, _, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = false
+	router.ClientCert = grants.ClientCertificate
+	router.homes = testHomeResolver{client: sharedConn}
+
+	hashOf := func(c *tls.Certificate) string {
+		if c == nil || len(c.Certificate) == 0 {
+			return ""
+		}
+		sum := sha256.Sum256(c.Certificate[0])
+		return base64.RawURLEncoding.EncodeToString(sum[:])
+	}
+
+	// 1. Initial Clone(session) creates fiber incarnation 1 pinned to x5tV1.
+	l1, f1 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/init")
+	if f1 != nil {
+		t.Fatalf("initial BeginAcquisition failed: %+v", f1)
+	}
+	rk1 := l1.RoutingKey
+	if got := hashOf(l1.CallerCert); got != x5tV1 {
+		l1.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("initial CallerCert = %q, want %q", got, x5tV1)
+	}
+	l1.Finish(http.StatusOK, LeaseOK)
+
+	// 2. Rotate client cert on disk to x5tV2 and wait past MaxConnectionAge so
+	// sharedConn reconnects over TLS with x5tV2. Clone(session) returns ATTACH
+	// for the existing incarnation (rk1), which is still pinned to x5tV1!
+	x5tV2 := writeClientLeaf(31)
+	time.Sleep(120 * time.Millisecond)
+
+	l2, f2 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/attach")
+	if f2 != nil {
+		t.Fatalf("ATTACH BeginAcquisition failed: %+v", f2)
+	}
+	if l2.RoutingKey != rk1 {
+		l2.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("ATTACH RoutingKey = %q, want %q", l2.RoutingKey, rk1)
+	}
+	if got := hashOf(l2.CallerCert); got != x5tV1 {
+		l2.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("ATTACH overwrote original CallerCert with %q, want preserved %q", got, x5tV1)
+	}
+	req2, _ := http.NewRequestWithContext(
+		WithFiberHandoffCertContext(context.Background(), l2.RoutingKey, l2.ServerKeySHA256, l2.CallerCert),
+		http.MethodGet,
+		"http://"+l2.EndpointHostPort+"/check",
+		nil,
+	)
+	resp2, err := router.HTTP1Transport().RoundTrip(req2)
+	if err != nil {
+		l2.Finish(http.StatusBadGateway, LeaseDestroySlot)
+		t.Fatalf("data-plane RoundTrip after ATTACH with renewed gRPC cert failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	l2.Finish(http.StatusOK, LeaseOK)
+
+	// 3. Once the session is evicted and Clone creates a NEW incarnation (rk2),
+	// the slot must capture the new certificate (x5tV2).
+	grpcSvc.mu.Lock()
+	clear(grpcSvc.bySession)
+	grpcSvc.mu.Unlock()
+
+	l3, f3 := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/recreate")
+	if f3 != nil {
+		t.Fatalf("recreate BeginAcquisition failed: %+v", f3)
+	}
+	defer l3.Finish(http.StatusOK, LeaseOK)
+	if l3.RoutingKey == rk1 {
+		t.Fatalf("expected new RoutingKey after session eviction, still got %q", l3.RoutingKey)
+	}
+	if got := hashOf(l3.CallerCert); got != x5tV2 {
+		t.Fatalf("new incarnation CallerCert = %q, want %q", got, x5tV2)
+	}
+}
+

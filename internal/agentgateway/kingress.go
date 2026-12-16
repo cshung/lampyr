@@ -151,8 +151,22 @@ type Controller struct {
 	liveReferenced     map[string]bool
 	liveRevisions      map[string]fiberdintegration.RevisionRoute
 	latestRevisionUIDs map[string]string
-	forbiddenGrantUIDs map[string]bool
+	grantModeCache     map[string]grantModeCacheEntry
 	pendingGens        []stagedGeneration
+}
+
+const (
+	grantModeCacheTTL     = 15 * time.Second
+	grantModeNotFoundTTL  = 10 * time.Second
+	grantModeForbiddenTTL = 30 * time.Second
+)
+
+type grantModeCacheEntry struct {
+	revisionUID   string
+	handoff       bool
+	notFound      bool
+	readyObserved bool
+	expiresAt     time.Time
 }
 
 func acceptsIngressClass(annotations map[string]string) bool {
@@ -284,7 +298,7 @@ func (c *Controller) buildClusterRevisions(
 		if isActive {
 			snap.active[key] = true
 		}
-		isHandoff := c.isRevisionHandoff(ctx, &rev, readyNow || isActive || referenced[key])
+		isHandoff := c.isRevisionHandoff(ctx, &rev, readyNow || isActive || referenced[key], readyNow)
 		activeCopy := isActive
 		route := fiberdintegration.RevisionRoute{
 			Kind:                 "revision",
@@ -307,23 +321,15 @@ func (c *Controller) buildClusterRevisions(
 		snap.routes[key] = route
 	}
 	c.readyUIDs = nextReadyUIDs
-	if len(c.forbiddenGrantUIDs) > 0 {
-		seenUIDs := make(map[string]bool, len(snap.uids))
-		for _, uid := range snap.uids {
-			if uid != "" {
-				seenUIDs[uid] = true
-			}
-		}
-		for uid := range c.forbiddenGrantUIDs {
-			if !seenUIDs[uid] {
-				delete(c.forbiddenGrantUIDs, uid)
-			}
+	for key := range c.grantModeCache {
+		if !snap.lampyr[key] {
+			delete(c.grantModeCache, key)
 		}
 	}
 	return snap, nil
 }
 
-func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revision, checkGrant bool) bool {
+func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revision, checkGrant, readyNow bool) bool {
 	switch strings.ToLower(strings.TrimSpace(rev.Annotations["lampyr.dev/endpoint-mode"])) {
 	case "handoff":
 		return true
@@ -335,31 +341,52 @@ func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revis
 	}
 	key := rev.Namespace + "/" + rev.Name
 	uid := string(rev.UID)
-	if uid != "" && c.forbiddenGrantUIDs[uid] {
-		return false
+	now := c.now()
+	if cached, ok := c.grantModeCache[key]; ok && cached.revisionUID == uid && now.Before(cached.expiresAt) {
+		if !(cached.notFound && readyNow && !cached.readyObserved) {
+			return cached.handoff
+		}
+	}
+	putCache := func(entry grantModeCacheEntry) bool {
+		if c.grantModeCache == nil {
+			c.grantModeCache = make(map[string]grantModeCacheEntry)
+		}
+		c.grantModeCache[key] = entry
+		return entry.handoff
+	}
+	fallbackHandoff := false
+	if prev, hadPrev := c.liveRevisions[key]; hadPrev && (prev.UID == "" || prev.UID == uid) {
+		fallbackHandoff = prev.Handoff
 	}
 	raw, err := c.API.Resource(capacityGrantGVR).Namespace(rev.Namespace).Get(ctx, rev.Name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return false
+			return putCache(grantModeCacheEntry{
+				revisionUID:   uid,
+				handoff:       false,
+				notFound:      true,
+				readyObserved: readyNow,
+				expiresAt:     now.Add(grantModeNotFoundTTL),
+			})
 		}
 		if apierrors.IsForbidden(err) {
-			if uid != "" {
-				if c.forbiddenGrantUIDs == nil {
-					c.forbiddenGrantUIDs = make(map[string]bool)
-				}
-				c.forbiddenGrantUIDs[uid] = true
-			}
-			return false
+			return putCache(grantModeCacheEntry{
+				revisionUID:   uid,
+				handoff:       fallbackHandoff,
+				readyObserved: readyNow,
+				expiresAt:     now.Add(grantModeForbiddenTTL),
+			})
 		}
 		log.Printf("get CapacityGrant %s for endpointMode: %v", key, err)
-		if prev, hadPrev := c.liveRevisions[key]; hadPrev && (prev.UID == "" || prev.UID == uid) {
-			return prev.Handoff
-		}
-		return false
+		return fallbackHandoff
 	}
 	mode, _, _ := unstructured.NestedString(raw.Object, "spec", "endpointMode")
-	return strings.EqualFold(strings.TrimSpace(mode), "handoff")
+	return putCache(grantModeCacheEntry{
+		revisionUID:   uid,
+		handoff:       strings.EqualFold(strings.TrimSpace(mode), "handoff"),
+		readyObserved: readyNow,
+		expiresAt:     now.Add(grantModeCacheTTL),
+	})
 }
 
 func collectReferencedServices(items []unstructured.Unstructured) map[string]bool {
