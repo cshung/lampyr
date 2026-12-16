@@ -283,7 +283,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 				s.HandoffTLS.TriggerSyncClientCertAsync()
 			}
 		}
-		if !s.HandoffTLS.MatchesConfirmedClientLeaf(lease.CallerCert) {
+		if !s.HandoffTLS.MatchesConfirmedClientLeaf(lease.CallerCert) &&
+			!s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
 			if lease.EvictForRotation() {
 				lease, failure = acquireOnce()
 				if failure != nil {
@@ -348,7 +349,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 					if !pubCertConfirmed && serverPubCertPEM != "" {
 						s.HandoffTLS.TriggerEnsureRevisionUIDTrustedAsync(splitKey, lease.RevisionUID, serverPubCertPEM)
 					}
-					if !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
+					if !callerConfirmed || !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
 						s.HandoffTLS.TriggerSyncClientCertAsync()
 					}
 					recordedStatus = http.StatusServiceUnavailable

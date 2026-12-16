@@ -2516,6 +2516,272 @@ func TestControllerSyncInvalidatesHandoffTLSOnRevisionUIDChange(t *testing.T) {
 	}
 }
 
+func TestHandoffTLSNearExpiryColdMismatchAndOverflowInflightRestore(t *testing.T) {
+	t.Run("near_expiry_refreshes_disk_cert_without_reconcile", func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certDir := t.TempDir()
+		// Issue initial client cert expiring in 2 minutes (< confirmedCertExpiryMargin = 10m).
+		shortTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			Subject:      pkix.Name{CommonName: "fiber-router"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(2 * time.Minute),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		shortDER, err := x509.CreateCertificate(rand.Reader, shortTmpl, shortTmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPKCS8, err := x509.MarshalPKCS8PrivateKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcCert := filepath.Join(certDir, "tls.crt")
+		srcKey := filepath.Join(certDir, "tls.key")
+		_ = os.WriteFile(srcCert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: shortDER}), 0o600)
+		_ = os.WriteFile(srcKey, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyPKCS8}), 0o600)
+
+		store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		// Simulate Controller.Sync / OnReload failing continuously!
+		store.OnReload = func(context.Context) error {
+			return errors.New("simulated ingress list failure")
+		}
+
+		// Cert-manager writes a renewed 24h leaf onto disk while reconciliation is failing.
+		renewedCert, renewedKey, renewedPair := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+		_ = os.WriteFile(srcCert, renewedCert, 0o600)
+		_ = os.WriteFile(srcKey, renewedKey, 0o600)
+
+		got, err := store.ConfirmedClientCertificate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Certificate[0], renewedPair.Certificate[0]) {
+			t.Fatal("ConfirmedClientCertificate returned near-expiry initial cert instead of refreshing renewed cert from disk")
+		}
+
+		// Also verify that Reuse Clones using that renewed near-expiry fallback
+		// leaf are NOT treated as stale/retired while OnReload is still failing!
+		srvNear, pinNear := newTestGrantServerIdentity(t, 160, "grant-near-expiry")
+		fcNear := &handoffFakeFiberClient{
+			endpoint:         "10.244.12.9:8485",
+			serverPubCertPEM: string(srvNear.CertPEM),
+			serverPin:        pinNear,
+			callerCert:       &renewedPair,
+		}
+		routesDir := t.TempDir()
+		rev := fiberdintegration.RevisionRoute{
+			Kind:      "revision",
+			Namespace: "default",
+			Revision:  "near-reuse",
+			UID:       "uid-near-1",
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "5m"},
+			Handoff:   true,
+			Timeout:   "30s",
+			Routed:    true,
+		}
+		raw, _ := json.Marshal(rev)
+		_ = os.WriteFile(filepath.Join(routesDir, "rev.json"), raw, 0o644)
+		routerNear, err := fiberdintegration.NewRouter(&maxOneHandoffResolver{client: fcNear}, routesDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer routerNear.Close()
+		routerNear.CacheReuseEndpoints = true
+		store.AttachRouter(routerNear)
+
+		ln1, fn1 := routerNear.BeginAcquisition(context.Background(), "default", "near-reuse", http.MethodGet, "/1")
+		if fn1 != nil {
+			t.Fatalf("ln1: %+v", fn1)
+		}
+		firstRK := ln1.RoutingKey
+		ln1.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+		ln2, fn2 := routerNear.BeginAcquisition(context.Background(), "default", "near-reuse", http.MethodGet, "/2")
+		if fn2 != nil {
+			t.Fatalf("ln2: %+v", fn2)
+		}
+		secondRK := ln2.RoutingKey
+		ln2.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		if secondRK != firstRK {
+			t.Fatalf("near-expiry fallback leaf retired healthy reuse slot (%q -> %q)", firstRK, secondRK)
+		}
+	})
+
+	t.Run("cold_reuse_clone_with_stale_leaf_retires_slot_without_prior_deferral", func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certDir := t.TempDir()
+		_, _, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+		cert2, key2, pair2 := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+		srcCert := filepath.Join(certDir, "tls.crt")
+		srcKey := filepath.Join(certDir, "tls.key")
+		_ = os.WriteFile(srcCert, cert2, 0o600)
+		_ = os.WriteFile(srcKey, key2, 0o600)
+
+		store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		store.OnReload = func(context.Context) error { return nil }
+
+		srvID, srvPin := newTestGrantServerIdentity(t, 161, "grant-cold-stale")
+		// Simulate first Clone on a cold reuse Revision completing with stale leaf pair1
+		// after pair2 is already confirmed in store (no prior deferral exists!).
+		fc := &handoffFakeFiberClient{
+			endpoint:         "10.244.12.1:8485",
+			serverPubCertPEM: string(srvID.CertPEM),
+			serverPin:        srvPin,
+			callerCert:       &pair1,
+		}
+		routesDir := t.TempDir()
+		rev := fiberdintegration.RevisionRoute{
+			Kind:      "revision",
+			Namespace: "default",
+			Revision:  "cold-stale",
+			UID:       "uid-cold-1",
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "5m"},
+			Handoff:   true,
+			Timeout:   "30s",
+			Routed:    true,
+		}
+		raw, _ := json.Marshal(rev)
+		_ = os.WriteFile(filepath.Join(routesDir, "rev.json"), raw, 0o644)
+		router, err := fiberdintegration.NewRouter(&maxOneHandoffResolver{client: fc}, routesDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer router.Close()
+		router.CacheReuseEndpoints = true
+		store.AttachRouter(router)
+
+		l1, f1 := router.BeginAcquisition(context.Background(), "default", "cold-stale", http.MethodGet, "/cold1")
+		if f1 != nil {
+			t.Fatalf("l1: %+v", f1)
+		}
+		l1.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+		// Subsequent local-proxy BeginAcquisition (with fc now returning pair2) MUST
+		// find the stale pair1 slot retired, clone a fresh pair2 Fiber, and promote!
+		fc.mu.Lock()
+		fc.callerCert = &pair2
+		fc.mu.Unlock()
+		l2, f2 := router.BeginAcquisition(context.Background(), "default", "cold-stale", http.MethodGet, "/cold2")
+		if f2 != nil {
+			t.Fatalf("l2: %+v", f2)
+		}
+		l2.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+
+		deadline := time.Now().Add(time.Second)
+		for !store.IsRevisionTrustedConfirmed("default/cold-stale", string(srvID.CertPEM)) {
+			if time.Now().After(deadline) {
+				t.Fatal("cold reuse Revision stayed stuck on local proxy with unretired stale-leaf slot")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+
+	t.Run("overflow_drain_during_inflight_demote_reload_retries_restore", func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certDir := t.TempDir()
+		cert1, key1, _ := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+		srcCert := filepath.Join(certDir, "tls.crt")
+		srcKey := filepath.Join(certDir, "tls.key")
+		_ = os.WriteFile(srcCert, cert1, 0o600)
+		_ = os.WriteFile(srcKey, key1, 0o600)
+
+		store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		var certs [9]string
+		for i := range certs {
+			id, _ := newTestGrantServerIdentity(t, byte(170+i), fmt.Sprintf("grant-ovf-race-%d", i))
+			certs[i] = string(id.CertPEM)
+		}
+
+		var liveMu sync.Mutex
+		liveSet := make(map[string]bool)
+		store.LiveRevisionPubCerts = func(string) []string {
+			liveMu.Lock()
+			defer liveMu.Unlock()
+			var out []string
+			for c := range liveSet {
+				out = append(out, c)
+			}
+			return out
+		}
+		store.OnReload = func(context.Context) error { return nil }
+
+		// Seed 8 live Homes first so Revision is promoted on direct TLS.
+		for i := range 8 {
+			liveMu.Lock()
+			liveSet[certs[i]] = true
+			liveMu.Unlock()
+			if err := store.EnsureRevisionUIDTrusted(context.Background(), "default/ovf-race", "uid-ovf-1", certs[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Block the 9th-Home overflow demotion reload inside OnReload while
+		// TriggerEnsureRevisionUIDTrustedAsync still holds `inflight[flightKey]`!
+		ovfEntered := make(chan struct{})
+		releaseOvf := make(chan struct{})
+		var blockOnce sync.Once
+		store.OnReload = func(context.Context) error {
+			blockOnce.Do(func() {
+				close(ovfEntered)
+				<-releaseOvf
+			})
+			return nil
+		}
+
+		liveMu.Lock()
+		liveSet[certs[8]] = true
+		liveMu.Unlock()
+		store.TriggerEnsureRevisionUIDTrustedAsync("default/ovf-race", "uid-ovf-1", certs[8])
+		<-ovfEntered
+
+		// While the overflow worker STILL holds `inflight` for certs[8], drain 2 Homes
+		// (9 -> 7, keeping certs[8] live) and fire NotifyRevisionSlotDrained!
+		liveMu.Lock()
+		delete(liveSet, certs[0])
+		delete(liveSet, certs[1])
+		liveMu.Unlock()
+		store.NotifyRevisionSlotDrained("default/ovf-race")
+
+		// Release the overflow demotion reload; pending restoration MUST retry after
+		// the active worker finishes rather than leaving default/ovf-race unpromoted!
+		close(releaseOvf)
+
+		deadline := time.Now().Add(time.Second)
+		for !store.IsRevisionTrustedConfirmed("default/ovf-race", certs[8]) ||
+			store.Config().RevisionRoots["default/ovf-race"] == "" {
+			if time.Now().After(deadline) {
+				t.Fatalf("overflow drain during inflight worker failed to restore direct TLS (RevisionRoots=%+v)", store.Config().RevisionRoots)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+}
+
+
 
 
 

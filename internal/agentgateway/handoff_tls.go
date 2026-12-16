@@ -123,6 +123,7 @@ type HandoffTLSStore struct {
 	reloadMu               sync.Mutex
 	closed                 bool
 	clientSyncFlight       bool
+	clientSyncRerun        bool
 	confirmedSeq           uint64
 	certPath               string
 	keyPath                string
@@ -136,6 +137,7 @@ type HandoffTLSStore struct {
 	clientNotAfter         time.Time
 	confirmedLeafDER       []byte
 	confirmedNotAfter      time.Time
+	lastExpiryRefresh      time.Time
 	order                  []string                   // LRU hash order (oldest -> most recent)
 	pems                   map[string]string          // cert hash -> canonical public cert PEM
 	confirmedHashes        map[string]bool            // cert hash -> confirmed (for revKey=="" callers)
@@ -154,6 +156,7 @@ type HandoffTLSStore struct {
 	certLeaves             map[string][]byte          // cert file basename -> client leaf DER (recent ring)
 	recentCertOrder        []string                   // bounded FIFO order of certLeaves keys
 	inflight               map[string]bool            // async EnsureRevisionTrusted key -> running
+	rerunInflight          map[string]bool            // async EnsureRevisionTrusted key -> retry requested while running
 	pemCache               map[string]parsedPubCertEntry
 	bgWG                   sync.WaitGroup
 }
@@ -186,6 +189,7 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		rootBundles:            make(map[string]map[string]bool),
 		certLeaves:             make(map[string][]byte),
 		inflight:               make(map[string]bool),
+		rerunInflight:          make(map[string]bool),
 		pemCache:               make(map[string]parsedPubCertEntry),
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -224,25 +228,64 @@ func (s *HandoffTLSStore) Config() HandoffTLSConfig {
 }
 
 // ConfirmedClientCertificate returns the in-memory client tls.Certificate most
-// recently confirmed active in agentgateway under `s.mu.RLock` (falling back to
-// the freshest materialized pair when within confirmedCertExpiryMargin of
-// expiry), avoiding any file-path TOCTOU race with MarkGenerationConfirmed.
+// recently confirmed active in agentgateway under `s.mu.RLock` (refreshing and
+// falling back to the freshest materialized pair on disk when within
+// confirmedCertExpiryMargin of expiry, even if Controller.Sync is failing),
+// avoiding any file-path TOCTOU race with MarkGenerationConfirmed.
 func (s *HandoffTLSStore) ConfirmedClientCertificate() (tls.Certificate, error) {
 	if s == nil {
 		return tls.Certificate{}, errors.New("handoff TLS store is not initialized")
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	nearExpiry := !s.confirmedNotAfter.IsZero() &&
+		time.Until(s.confirmedNotAfter) < confirmedCertExpiryMargin
+	if nearExpiry &&
+		len(s.clientPair.Certificate) > 0 &&
+		s.clientNotAfter.After(s.confirmedNotAfter) &&
+		time.Until(s.clientNotAfter) >= confirmedCertExpiryMargin {
+		pair := s.clientPair
+		s.mu.RUnlock()
+		return pair, nil
+	}
+	if !nearExpiry {
+		if len(s.confirmedPair.Certificate) == 0 {
+			s.mu.RUnlock()
+			return tls.Certificate{}, errors.New("no confirmed handoff client certificate available")
+		}
+		pair := s.confirmedPair
+		s.mu.RUnlock()
+		return pair, nil
+	}
+	s.mu.RUnlock()
+
+	var kickSync bool
+	s.mu.Lock()
+	if !s.confirmedNotAfter.IsZero() &&
+		time.Until(s.confirmedNotAfter) < confirmedCertExpiryMargin &&
+		(!s.clientNotAfter.After(s.confirmedNotAfter) || time.Until(s.clientNotAfter) < confirmedCertExpiryMargin) &&
+		time.Since(s.lastExpiryRefresh) >= time.Second {
+		s.lastExpiryRefresh = time.Now()
+		if changed, err := s.refreshClientPairLocked(); err == nil && changed {
+			kickSync = true
+		}
+	}
+	var chosen tls.Certificate
 	if !s.confirmedNotAfter.IsZero() &&
 		time.Until(s.confirmedNotAfter) < confirmedCertExpiryMargin &&
 		len(s.clientPair.Certificate) > 0 &&
 		s.clientNotAfter.After(s.confirmedNotAfter) {
-		return s.clientPair, nil
+		chosen = s.clientPair
+	} else if len(s.confirmedPair.Certificate) > 0 {
+		chosen = s.confirmedPair
 	}
-	if len(s.confirmedPair.Certificate) == 0 {
+	s.mu.Unlock()
+	if kickSync {
+		s.TriggerSyncClientCertAsync()
+	}
+	if len(chosen.Certificate) == 0 {
 		return tls.Certificate{}, errors.New("no confirmed handoff client certificate available")
 	}
-	return s.confirmedPair, nil
+	return chosen, nil
 }
 
 // AttachRouter wires `router` and `s` together so handoff Clone observations,
@@ -486,11 +529,29 @@ func (s *HandoffTLSStore) RetainRevisionUIDs(active map[string]string) {
 // and schedules an async reload so RenderConfig routes `revKey` over the
 // 127.0.0.1 local proxy while shared pre-rotation reuse slots drain.
 func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
+	s.deferRevisionDirectTLSWithUID(revKey, "")
+}
+
+func (s *HandoffTLSStore) effectiveAcceptableLeafLocked() []byte {
+	if !s.confirmedNotAfter.IsZero() &&
+		time.Until(s.confirmedNotAfter) < confirmedCertExpiryMargin &&
+		len(s.clientLeafDER) > 0 &&
+		s.clientNotAfter.After(s.confirmedNotAfter) {
+		return append([]byte(nil), s.clientLeafDER...)
+	}
+	return append([]byte(nil), s.confirmedLeafDER...)
+}
+
+func (s *HandoffTLSStore) deferRevisionDirectTLSWithUID(revKey, revUID string) {
 	if s == nil || revKey == "" {
 		return
 	}
 	flightKey := "demote|" + revKey
 	s.mu.Lock()
+	if !s.matchesOrBindsUIDLocked(revKey, revUID) {
+		s.mu.Unlock()
+		return
+	}
 	_, had := s.revisionRoots[revKey]
 	if had {
 		delete(s.revisionRoots, revKey)
@@ -498,8 +559,8 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 		s.pendingDemotes[revKey] = true
 	}
 	needReload := had || s.confirmedRevisionRoots[revKey] != "" || s.pendingDemotes[revKey]
-	confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
-	s.deferredRotations[revKey] = confirmedLeaf
+	targetLeaf := s.effectiveAcceptableLeafLocked()
+	s.deferredRotations[revKey] = append([]byte(nil), s.confirmedLeafDER...)
 	retireFn := s.RetireUnrotatedSlots
 	onReload := s.OnReload
 	canRun := needReload && !s.closed && s.bgCtx.Err() == nil && onReload != nil && !s.inflight[flightKey]
@@ -509,8 +570,8 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 	}
 	s.mu.Unlock()
 
-	if retireFn != nil && len(confirmedLeaf) > 0 {
-		retireFn(revKey, confirmedLeaf)
+	if retireFn != nil && len(targetLeaf) > 0 {
+		retireFn(revKey, targetLeaf)
 	}
 	s.NotifyRevisionSlotDrained(revKey)
 	if !canRun {
@@ -570,14 +631,20 @@ func (s *HandoffTLSStore) ObserveClonedHandoffFiberWithUID(revKey, revUID, serve
 		}
 		_, isDeferred := s.deferredRotations[revKey]
 		confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
+		matchesDiskLeaf := callerCert != nil && len(callerCert.Certificate) > 0 && bytes.Equal(callerCert.Certificate[0], s.clientLeafDER)
 		hasFn := s.HasUnrotatedSlots
-		retireFn := s.RetireUnrotatedSlots
 		hasCaller := callerCert != nil && len(callerCert.Certificate) > 0
 		matchesConfirmed := (!isDeferred && !hasCaller) || (hasCaller && bytes.Equal(callerCert.Certificate[0], confirmedLeaf))
 		if !matchesConfirmed {
 			s.mu.Unlock()
-			if isDeferred && retireFn != nil && len(confirmedLeaf) > 0 {
-				retireFn(revKey, confirmedLeaf)
+			if matchesDiskLeaf {
+				// Near-expiry fallback presented the newer unconfirmed disk leaf;
+				// keep the new-leaf slot alive and kick client cert confirmation.
+				s.TriggerSyncClientCertAsync()
+				return
+			}
+			if revKey != "" && hasCaller && len(confirmedLeaf) > 0 {
+				s.deferRevisionDirectTLSWithUID(revKey, revUID)
 			}
 			return
 		}
@@ -693,8 +760,6 @@ func (s *HandoffTLSStore) NotifyRevisionSlotDrained(revKey string) {
 						s.mu.Unlock()
 						return
 					}
-					delete(s.overflowRevisions, revKey)
-					delete(s.overflowPendingCert, revKey)
 					s.mu.Unlock()
 					s.TriggerEnsureRevisionUIDTrustedAsync(revKey, snapUID, restoreCert)
 				}
@@ -868,7 +933,12 @@ func (s *HandoffTLSStore) TriggerSyncClientCertAsync() {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.clientSyncFlight || s.bgCtx.Err() != nil {
+	if s.closed || s.bgCtx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.clientSyncFlight {
+		s.clientSyncRerun = true
 		s.mu.Unlock()
 		return
 	}
@@ -878,14 +948,23 @@ func (s *HandoffTLSStore) TriggerSyncClientCertAsync() {
 
 	go func() {
 		defer s.bgWG.Done()
-		defer func() {
+		for {
+			ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
+			syncErr := s.SyncClientCert(ctx)
+			cancel()
+
 			s.mu.Lock()
+			if syncErr == nil && s.clientSyncRerun && !s.closed && s.bgCtx.Err() == nil &&
+				(s.confirmedCert != s.certPath || !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER)) {
+				s.clientSyncRerun = false
+				s.mu.Unlock()
+				continue
+			}
+			s.clientSyncRerun = false
 			s.clientSyncFlight = false
 			s.mu.Unlock()
-		}()
-		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
-		defer cancel()
-		_ = s.SyncClientCert(ctx)
+			return
+		}
 	}()
 }
 
@@ -1035,7 +1114,12 @@ func (s *HandoffTLSStore) TriggerEnsureRevisionUIDTrustedAsync(revKey, revUID, s
 	s.mu.Lock()
 	if !s.matchesOrBindsUIDLocked(revKey, revUID) ||
 		s.isRevisionEntryConfirmedLocked(revKey, entry) ||
-		s.closed || s.inflight[flightKey] || s.bgCtx.Err() != nil {
+		s.closed || s.bgCtx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.inflight[flightKey] {
+		s.rerunInflight[flightKey] = true
 		s.mu.Unlock()
 		return
 	}
@@ -1045,14 +1129,25 @@ func (s *HandoffTLSStore) TriggerEnsureRevisionUIDTrustedAsync(revKey, revUID, s
 
 	go func() {
 		defer s.bgWG.Done()
-		defer func() {
+		for {
+			ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
+			ensureErr := s.EnsureRevisionUIDTrusted(ctx, revKey, revUID, serverPubCertPEM)
+			cancel()
+
 			s.mu.Lock()
+			if ensureErr == nil && s.rerunInflight[flightKey] &&
+				!s.closed && s.bgCtx.Err() == nil &&
+				s.matchesOrBindsUIDLocked(revKey, revUID) &&
+				!s.isRevisionEntryConfirmedLocked(revKey, entry) {
+				delete(s.rerunInflight, flightKey)
+				s.mu.Unlock()
+				continue
+			}
+			delete(s.rerunInflight, flightKey)
 			delete(s.inflight, flightKey)
 			s.mu.Unlock()
-		}()
-		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
-		defer cancel()
-		_ = s.EnsureRevisionUIDTrusted(ctx, revKey, revUID, serverPubCertPEM)
+			return
+		}
 	}()
 }
 
