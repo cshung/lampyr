@@ -2550,9 +2550,14 @@ func TestHandoffTLSNearExpiryColdMismatchAndOverflowInflightRestore(t *testing.T
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = store.Close() })
-		// Simulate Controller.Sync / OnReload failing continuously!
+		// Simulate Controller.Sync / OnReload failing continuously until flipped!
+		var reloadShouldFail atomic.Bool
+		reloadShouldFail.Store(true)
 		store.OnReload = func(context.Context) error {
-			return errors.New("simulated ingress list failure")
+			if reloadShouldFail.Load() {
+				return errors.New("simulated ingress list failure")
+			}
+			return nil
 		}
 
 		// Cert-manager writes a renewed 24h leaf onto disk while reconciliation is failing.
@@ -2613,6 +2618,20 @@ func TestHandoffTLSNearExpiryColdMismatchAndOverflowInflightRestore(t *testing.T
 		ln2.Finish(http.StatusOK, fiberdintegration.LeaseOK)
 		if secondRK != firstRK {
 			t.Fatalf("near-expiry fallback leaf retired healthy reuse slot (%q -> %q)", firstRK, secondRK)
+		}
+
+		// Once client-certificate synchronization recovers without any new Clone,
+		// the retained UID-bound observation MUST promote default/near-reuse!
+		reloadShouldFail.Store(false)
+		if err := store.SyncClientCert(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		promDeadline := time.Now().Add(time.Second)
+		for !store.IsRevisionTrustedConfirmed("default/near-reuse", string(srvNear.CertPEM)) {
+			if time.Now().After(promDeadline) {
+				t.Fatal("near-reuse stayed unpromoted on loopback after renewed client leaf confirmed")
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	})
 

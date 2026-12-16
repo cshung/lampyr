@@ -48,6 +48,13 @@ type parsedPubCertEntry struct {
 	hash      string
 }
 
+type pendingLeafObservation struct {
+	revKey           string
+	revUID           string
+	serverPubCertPEM string
+	callerLeafDER    []byte
+}
+
 // HandoffTLSConfig names the client mTLS keypair and per-Revision public server
 // certificate root files rendered onto agentgateway's `backendTLS` policy for
 // HANDOFF routes.
@@ -147,9 +154,10 @@ type HandoffTLSStore struct {
 	revisionEntries        map[string][]parsedPubCertEntry
 	revisionRoots          map[string]string          // "ns/rev" -> .../grant-<tag>.pem
 	confirmedRevisionRoots map[string]string          // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
-	deferredRotations      map[string][]byte          // "ns/rev" -> confirmedLeafDER awaiting replacement Clone
-	deferredPendingCert    map[string]string          // "ns/rev" -> latest confirmed-leaf serverPubCertPEM observed during drain
-	pendingDemotes         map[string]bool            // "ns/rev" -> unconfirmed root removed by DeferRevisionDirectTLS
+	deferredRotations      map[string][]byte                 // "ns/rev" -> confirmedLeafDER awaiting replacement Clone
+	deferredPendingCert    map[string]string                 // "ns/rev" -> latest confirmed-leaf serverPubCertPEM observed during drain
+	pendingLeafObs         map[string]pendingLeafObservation // "ns/rev" -> unconfirmed disk-leaf observation awaiting client leaf confirmation
+	pendingDemotes         map[string]bool                   // "ns/rev" -> unconfirmed root removed by DeferRevisionDirectTLS
 	overflowRevisions      map[string]bool            // "ns/rev" -> demoted to local proxy while >maxPerRevisionHandoffRoots live Homes exist
 	overflowPendingCert    map[string]string          // "ns/rev" -> latest serverPubCertPEM to restore once live Homes drop below cap
 	rootBundles            map[string]map[string]bool // grant-<tag>.pem -> included public cert hashes
@@ -183,6 +191,7 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		confirmedRevisionRoots: make(map[string]string),
 		deferredRotations:      make(map[string][]byte),
 		deferredPendingCert:    make(map[string]string),
+		pendingLeafObs:         make(map[string]pendingLeafObservation),
 		pendingDemotes:         make(map[string]bool),
 		overflowRevisions:      make(map[string]bool),
 		overflowPendingCert:    make(map[string]string),
@@ -391,6 +400,7 @@ func (s *HandoffTLSStore) invalidateRevisionStateLocked(revKey string) {
 	delete(s.revisionEntries, revKey)
 	delete(s.deferredRotations, revKey)
 	delete(s.deferredPendingCert, revKey)
+	delete(s.pendingLeafObs, revKey)
 	delete(s.overflowRevisions, revKey)
 	delete(s.overflowPendingCert, revKey)
 	if had || s.confirmedRevisionRoots[revKey] != "" {
@@ -489,6 +499,7 @@ func (s *HandoffTLSStore) RetainRevisionUIDs(active map[string]string) {
 		delete(s.revisionEntries, revKey)
 		delete(s.deferredRotations, revKey)
 		delete(s.deferredPendingCert, revKey)
+		delete(s.pendingLeafObs, revKey)
 		delete(s.pendingDemotes, revKey)
 		delete(s.overflowRevisions, revKey)
 		delete(s.overflowPendingCert, revKey)
@@ -500,6 +511,9 @@ func (s *HandoffTLSStore) RetainRevisionUIDs(active map[string]string) {
 		dropIfInactive(revKey)
 	}
 	for revKey := range s.deferredRotations {
+		dropIfInactive(revKey)
+	}
+	for revKey := range s.pendingLeafObs {
 		dropIfInactive(revKey)
 	}
 	for revKey := range s.pendingDemotes {
@@ -636,17 +650,30 @@ func (s *HandoffTLSStore) ObserveClonedHandoffFiberWithUID(revKey, revUID, serve
 		hasCaller := callerCert != nil && len(callerCert.Certificate) > 0
 		matchesConfirmed := (!isDeferred && !hasCaller) || (hasCaller && bytes.Equal(callerCert.Certificate[0], confirmedLeaf))
 		if !matchesConfirmed {
-			s.mu.Unlock()
 			if matchesDiskLeaf {
+				if revKey != "" {
+					s.pendingLeafObs[revKey] = pendingLeafObservation{
+						revKey:           revKey,
+						revUID:           revUID,
+						serverPubCertPEM: serverPubCertPEM,
+						callerLeafDER:    append([]byte(nil), callerCert.Certificate[0]...),
+					}
+				}
+				s.mu.Unlock()
 				// Near-expiry fallback presented the newer unconfirmed disk leaf;
-				// keep the new-leaf slot alive and kick client cert confirmation.
+				// retain the UID-bound observation, keep the new-leaf slot alive,
+				// and kick client cert confirmation.
 				s.TriggerSyncClientCertAsync()
 				return
 			}
+			s.mu.Unlock()
 			if revKey != "" && hasCaller && len(confirmedLeaf) > 0 {
 				s.deferRevisionDirectTLSWithUID(revKey, revUID)
 			}
 			return
+		}
+		if revKey != "" {
+			delete(s.pendingLeafObs, revKey)
 		}
 		if !isDeferred || revKey == "" {
 			s.mu.Unlock()
@@ -798,9 +825,22 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	if s == nil {
 		return
 	}
+	replay := s.markGenerationConfirmedLocked(cfg)
+	for _, obs := range replay {
+		s.ObserveClonedHandoffFiberWithUID(
+			obs.revKey,
+			obs.revUID,
+			obs.serverPubCertPEM,
+			&tls.Certificate{Certificate: [][]byte{obs.callerLeafDER}},
+		)
+	}
+}
+
+func (s *HandoffTLSStore) markGenerationConfirmedLocked(cfg HandoffTLSConfig) []pendingLeafObservation {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.confirmedSeq++
+	var leafConfirmed bool
 	if cfg.CertFile != "" && cfg.CertFile == s.certPath {
 		if s.confirmedCert != "" && s.confirmedCert != cfg.CertFile {
 			s.prevConfirmedCert = s.confirmedCert
@@ -811,6 +851,22 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 		s.confirmedNotAfter = s.clientNotAfter
 		if !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER) {
 			s.confirmedLeafDER = append([]byte(nil), s.clientLeafDER...)
+		}
+		leafConfirmed = true
+	}
+	var replay []pendingLeafObservation
+	if leafConfirmed && len(s.pendingLeafObs) > 0 {
+		for revKey, obs := range s.pendingLeafObs {
+			if !s.matchesOrBindsUIDLocked(revKey, obs.revUID) {
+				delete(s.pendingLeafObs, revKey)
+				continue
+			}
+			if bytes.Equal(obs.callerLeafDER, s.confirmedLeafDER) {
+				replay = append(replay, obs)
+				delete(s.pendingLeafObs, revKey)
+			} else if !bytes.Equal(obs.callerLeafDER, s.clientLeafDER) {
+				delete(s.pendingLeafObs, revKey)
+			}
 		}
 	}
 	if cfg.KeyFile != "" && cfg.KeyFile == s.keyPath {
@@ -888,7 +944,7 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	}
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
-		return
+		return replay
 	}
 	for _, entry := range entries {
 		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
@@ -898,6 +954,7 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 			_ = os.Remove(filepath.Join(s.dir, entry.Name()))
 		}
 	}
+	return replay
 }
 
 // MatchesDiskClientLeaf reports whether `callerCert` matches the client leaf
