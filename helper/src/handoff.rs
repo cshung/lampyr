@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::io::{self, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -30,7 +30,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recv, recvmsg,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SocketFlags,
+    SocketType, connect, recv, recvmsg, socket_with, sockopt,
 };
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustls::client::danger::HandshakeSignatureValid;
@@ -892,7 +893,14 @@ fn serve_tls_conn(
         let _ = tls_sock.shutdown(Shutdown::Both);
         return dropped();
     };
-    let Ok(mut guest_sock) = TcpStream::connect(guest) else {
+    let Some(mut guest_sock) = connect_guest(
+        guest,
+        stopped,
+        wake,
+        fiber_stopped,
+        fiber_wake,
+        handshake_timeout,
+    ) else {
         let _ = tls_sock.shutdown(Shutdown::Both);
         return;
     };
@@ -907,11 +915,6 @@ fn serve_tls_conn(
         return;
     }
     let _ = guest_sock.set_nodelay(true);
-    if guest_sock.set_nonblocking(true).is_err() {
-        let _ = tls_sock.shutdown(Shutdown::Both);
-        let _ = guest_sock.shutdown(Shutdown::Both);
-        return;
-    }
 
     match pump_tls_splice(
         &mut tls_sock,
@@ -930,6 +933,84 @@ fn serve_tls_conn(
             let _ = rustix::net::sockopt::set_socket_linger(&guest_sock, Some(Duration::ZERO));
             drop(guest_sock);
         }
+    }
+}
+
+fn connect_guest(
+    guest: SocketAddr,
+    stopped: &AtomicBool,
+    wake: &OwnedFd,
+    fiber_stopped: &AtomicBool,
+    fiber_wake: &OwnedFd,
+    timeout: Duration,
+) -> Option<TcpStream> {
+    if stopped.load(Ordering::Acquire) || fiber_stopped.load(Ordering::Acquire) {
+        return None;
+    }
+    let family = match guest {
+        SocketAddr::V4(_) => AddressFamily::INET,
+        SocketAddr::V6(_) => AddressFamily::INET6,
+    };
+    let sock = socket_with(
+        family,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match connect(&sock, &guest) {
+            Ok(()) => return Some(TcpStream::from(sock)),
+            Err(e) if e == rustix::io::Errno::INTR => continue,
+            Err(e) if e == rustix::io::Errno::INPROGRESS => break,
+            Err(_) => return None,
+        }
+    }
+    loop {
+        if stopped.load(Ordering::Acquire) || fiber_stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = duration_to_timespec(deadline.saturating_duration_since(now));
+        let mut fds = [
+            PollFd::new(&sock, PollFlags::OUT),
+            PollFd::new(wake, PollFlags::IN),
+            PollFd::new(fiber_wake, PollFlags::IN),
+        ];
+        match poll(&mut fds, Some(&rem)) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if !fds[1].revents().is_empty()
+                    || !fds[2].revents().is_empty()
+                    || stopped.load(Ordering::Acquire)
+                    || fiber_stopped.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                if !fds[0].revents().is_empty() {
+                    return match sockopt::socket_error(&sock) {
+                        Ok(Ok(())) => Some(TcpStream::from(sock)),
+                        _ => None,
+                    };
+                }
+            }
+            Err(e) if e == rustix::io::Errno::INTR => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+fn socket_outq(sock: &TcpStream) -> Option<usize> {
+    let mut outq: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::TIOCOUTQ, &mut outq) };
+    if rc == 0 && outq >= 0 {
+        Some(outq as usize)
+    } else {
+        None
     }
 }
 
@@ -1121,7 +1202,7 @@ fn pump_tls_splice(
     let mut guest_eof = false;
     let mut guest_hup = false;
     let mut close_notify_queued = false;
-    let mut drain_deadline: Option<Instant> = None;
+    let mut drain_deadline: Option<(Instant, Option<usize>)> = None;
 
     loop {
         if fiber_stopped.load(Ordering::Acquire) {
@@ -1283,9 +1364,18 @@ fn pump_tls_splice(
         }
 
         if (guest_eof || guest_hup) && tls_conn.wants_write() {
-            let dl = *drain_deadline.get_or_insert_with(|| Instant::now() + drain_timeout);
-            if Instant::now() >= dl {
-                return SpliceOutcome::Clean;
+            let now = Instant::now();
+            let cur_outq = socket_outq(tls_sock);
+            let (dl, prev_outq) =
+                *drain_deadline.get_or_insert_with(|| (now + drain_timeout, cur_outq));
+            if now >= dl {
+                if let (Some(cur), Some(prev)) = (cur_outq, prev_outq)
+                    && cur < prev
+                {
+                    drain_deadline = Some((now + drain_timeout, Some(cur)));
+                } else {
+                    return SpliceOutcome::Clean;
+                }
             }
         } else {
             drain_deadline = None;
@@ -1349,12 +1439,22 @@ fn pump_tls_splice(
         }
 
         let poll_timeout = match drain_deadline {
-            Some(dl) => {
+            Some((dl, prev_outq)) => {
                 let now = Instant::now();
                 if now >= dl {
-                    return SpliceOutcome::Clean;
+                    let cur_outq = socket_outq(tls_sock);
+                    if let (Some(cur), Some(prev)) = (cur_outq, prev_outq)
+                        && cur < prev
+                    {
+                        let next_dl = now + drain_timeout;
+                        drain_deadline = Some((next_dl, Some(cur)));
+                        Some(duration_to_timespec(drain_timeout))
+                    } else {
+                        return SpliceOutcome::Clean;
+                    }
+                } else {
+                    Some(duration_to_timespec(dl.saturating_duration_since(now)))
                 }
-                Some(duration_to_timespec(dl.saturating_duration_since(now)))
             }
             None => None,
         };
@@ -1368,7 +1468,7 @@ fn pump_tls_splice(
                     PollFd::new(fiber_wake, PollFlags::IN),
                 ];
                 match poll(&mut fds, timeout_ref) {
-                    Ok(0) if drain_deadline.is_some() => return SpliceOutcome::Clean,
+                    Ok(0) => continue,
                     Ok(_) => (fds[1].revents(), PollFlags::empty()),
                     Err(e) if e == rustix::io::Errno::INTR => continue,
                     Err(_) => return SpliceOutcome::Clean,
@@ -1380,7 +1480,7 @@ fn pump_tls_splice(
                     PollFd::new(fiber_wake, PollFlags::IN),
                 ];
                 match poll(&mut fds, timeout_ref) {
-                    Ok(0) if drain_deadline.is_some() => return SpliceOutcome::Clean,
+                    Ok(0) => continue,
                     Ok(_) => (fds[1].revents(), fds[0].revents()),
                     Err(e) if e == rustix::io::Errno::INTR => continue,
                     Err(_) => return SpliceOutcome::Clean,
@@ -1393,7 +1493,7 @@ fn pump_tls_splice(
                     PollFd::new(fiber_wake, PollFlags::IN),
                 ];
                 match poll(&mut fds, timeout_ref) {
-                    Ok(0) if drain_deadline.is_some() => return SpliceOutcome::Clean,
+                    Ok(0) => continue,
                     Ok(_) => (fds[2].revents(), fds[1].revents()),
                     Err(e) if e == rustix::io::Errno::INTR => continue,
                     Err(_) => return SpliceOutcome::Clean,
@@ -1461,10 +1561,7 @@ fn duration_to_timespec(d: Duration) -> Timespec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::net::{
-        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags,
-        SocketType, sendmsg, socketpair,
-    };
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg, socketpair};
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -2184,10 +2281,16 @@ mod tests {
     fn bridge_drop_preserves_active_splice_until_endpoint_drops() {
         let guest_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let guest_addr = guest_ln.local_addr().unwrap();
+        let (established_tx, established_rx) = std::sync::mpsc::channel();
         let (hold_tx, hold_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            // First connection: echo across a temporary `HandoffBridge` drop.
+            // First connection: confirm splice is established, then echo across
+            // a temporary `HandoffBridge` drop.
             let (mut s1, _) = guest_ln.accept().unwrap();
+            let mut ready = [0u8; 1];
+            s1.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"r");
+            let _ = established_tx.send(());
             let mut buf = [0u8; 4];
             s1.read_exact(&mut buf).unwrap();
             assert_eq!(&buf, b"ping");
@@ -2247,19 +2350,12 @@ mod tests {
         let sni = ServerName::try_from("abc123.fiberd").unwrap();
         let mut tls1 =
             StreamOwned::new(ClientConnection::new(cfg.clone(), sni.clone()).unwrap(), c1);
-        tls1.conn.complete_io(&mut tls1.sock).unwrap();
+        tls1.write_all(b"r").unwrap();
+        tls1.flush().unwrap();
+        established_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Wait until the helper has acquired the splice slot, then drop
-        // `bridge1` (simulating a failed synchronous `PARK`): the active
-        // splice must remain open and usable!
-        let wait_slot = Instant::now() + Duration::from_secs(2);
-        while splices.take_slot(1).is_some() {
-            assert!(
-                Instant::now() < wait_slot,
-                "first splice never acquired slot"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+        // Once the splice is established (`pump_tls_splice`), dropping `bridge1`
+        // (simulating a failed synchronous `PARK`) must keep it open and usable.
         drop(bridge1);
 
         tls1.write_all(b"ping").unwrap();
@@ -2309,6 +2405,149 @@ mod tests {
         assert!(
             reclaimed,
             "dropping HandoffEndpoint did not immediately wake stalled backpressured splice"
+        );
+    }
+
+    #[test]
+    fn saturated_guest_backlog_cancels_and_times_out_promptly() {
+        let ln_fd = rustix::net::socket_with(
+            AddressFamily::INET,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&ln_fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        rustix::net::listen(&ln_fd, 0).unwrap();
+        let ln = TcpListener::from(ln_fd);
+        let guest_addr = ln.local_addr().unwrap();
+
+        // Saturate the listener's accept/SYN queue without calling accept()
+        // until a nonblocking connect reports EINPROGRESS/EAGAIN.
+        let mut fillers = Vec::new();
+        let mut saturated = false;
+        for _ in 0..64 {
+            let f = rustix::net::socket_with(
+                AddressFamily::INET,
+                SocketType::STREAM,
+                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            match rustix::net::connect(&f, &guest_addr) {
+                Ok(()) => fillers.push(f),
+                Err(e) if e == rustix::io::Errno::INPROGRESS || e == rustix::io::Errno::AGAIN => {
+                    fillers.push(f);
+                    saturated = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected filler connect error: {e:?}"),
+            }
+        }
+        assert!(saturated, "failed to saturate loopback listener backlog");
+
+        let (host_ch, helper_ch) = seqpacket_pair();
+        let rec = make_incarnation_record("1", "clone", "g/1/1", &caller_x5t(), CALLER_CERT_PEM);
+        send_with_fds(&host_ch, &rec, &[]);
+
+        let endpoint = open_channel(
+            helper_ch,
+            "g/1/1",
+            1,
+            "clone",
+            Instant::now() + Duration::from_secs(2),
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        let splices = Splices::default();
+
+        // 1. Bounded deadline reclaims splice slot even while bridge & endpoint stay alive.
+        let bridge1 = endpoint
+            .bind_capped(guest_addr, &splices, 1, Duration::from_millis(150), || {
+                Some(1)
+            })
+            .unwrap();
+        let (mut c1, s1) = tcp_pair();
+        let s1_fd = OwnedFd::from(s1);
+        send_with_fds(&host_ch, b"c", &[s1_fd.as_fd()]);
+        drop(s1_fd);
+        let cfg = client_tls_config(Some((CALLER_CERT_PEM, CALLER_KEY_PEM)));
+        let sni = ServerName::try_from("abc123.fiberd").unwrap();
+        let mut conn1 = ClientConnection::new(cfg.clone(), sni.clone()).unwrap();
+        while conn1.is_handshaking() {
+            conn1.complete_io(&mut c1).unwrap();
+        }
+        let wait_slot1 = Instant::now() + Duration::from_secs(2);
+        while splices.take_slot(1).is_some() {
+            assert!(
+                Instant::now() < wait_slot1,
+                "first worker never acquired splice slot"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let deadline1 = Instant::now() + Duration::from_millis(750);
+        let mut timed_out_reclaimed = false;
+        while Instant::now() < deadline1 {
+            if let Some(_slot) = splices.take_slot(1) {
+                timed_out_reclaimed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(c1);
+        drop(bridge1);
+        assert!(
+            timed_out_reclaimed,
+            "guest connect on full backlog ignored deadline and retained splice slot"
+        );
+
+        // 2. Dropping bridge/endpoint cancels in-flight guest connect immediately
+        //    without waiting for a long 30s connect deadline.
+        let bridge2 = endpoint
+            .bind_with_timeouts(
+                guest_addr,
+                &splices,
+                1,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                || Some(1),
+            )
+            .unwrap();
+        let (mut c2, s2) = tcp_pair();
+        let s2_fd = OwnedFd::from(s2);
+        send_with_fds(&host_ch, b"c", &[s2_fd.as_fd()]);
+        drop(s2_fd);
+        let mut conn2 = ClientConnection::new(cfg, sni).unwrap();
+        while conn2.is_handshaking() {
+            conn2.complete_io(&mut c2).unwrap();
+        }
+        let wait_slot = Instant::now() + Duration::from_secs(2);
+        while splices.take_slot(1).is_some() {
+            assert!(
+                Instant::now() < wait_slot,
+                "second worker never acquired splice slot"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(bridge2);
+        drop(endpoint);
+
+        let deadline2 = Instant::now() + Duration::from_millis(400);
+        let mut cancel_reclaimed = false;
+        while Instant::now() < deadline2 {
+            if let Some(_slot) = splices.take_slot(1) {
+                cancel_reclaimed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(c2);
+        drop(fillers);
+        drop(ln);
+        assert!(
+            cancel_reclaimed,
+            "dropping bridge/endpoint did not cancel blocked guest connect"
         );
     }
 }
