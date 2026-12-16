@@ -1,4 +1,5 @@
 import base64
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import tempfile
@@ -7,6 +8,28 @@ import time
 
 AKS_SERVER_ID = "6dae42f8-4368-4678-94ff-3960e28e3630"
 AKS_RBAC_CLUSTER_ADMIN_ROLE = "b1ff04bb-8a4e-4dc4-8eb5-8693973ce19b"
+
+
+@contextmanager
+def azure_cli_lock(call):
+    call("auth.lock", None)
+    try:
+        yield
+    finally:
+        call("auth.unlock", None)
+
+
+def run_azure(args, bounded_run, call):
+    command = ["/bin/az", *args, "--only-show-errors", "--output", "json"]
+    options = {
+        "timeout": 120,
+        "stdout_limit": 8 * 1024 * 1024,
+        "stderr_limit": 1024 * 1024,
+    }
+    if args[:2] == ("bicep", "build"):
+        return bounded_run(command, **options)
+    with azure_cli_lock(call):
+        return bounded_run(command, **options)
 
 
 def managed_entra(config, fail):

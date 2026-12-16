@@ -8,7 +8,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call as mock_call, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eventgrid"))
@@ -500,6 +500,42 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(result["status"], "error")
                 self.assertEqual(result["code"], "provider-failed")
                 self.assertEqual(result["message"], str(error))
+
+    def test_azure_cli_cache_lock_is_scoped_to_each_command(self):
+        with patch.object(provider.hyperlight, "call") as host_call:
+            with patch.object(
+                provider,
+                "bounded_run",
+                return_value=subprocess.CompletedProcess([], 0, "{}", ""),
+            ):
+                provider.run("account", "show")
+            self.assertEqual(
+                host_call.call_args_list,
+                [
+                    mock_call("auth.lock", None),
+                    mock_call("auth.unlock", None),
+                ],
+            )
+            host_call.reset_mock()
+            with patch.object(
+                provider,
+                "bounded_run",
+                return_value=subprocess.CompletedProcess([], 0, "{}", ""),
+            ) as command:
+                provider.run("bicep", "build")
+            host_call.assert_not_called()
+            self.assertEqual(command.call_args.args[0][:3], ["/bin/az", "bicep", "build"])
+            host_call.reset_mock()
+            with patch.object(provider, "bounded_run", side_effect=PermissionError("failed")):
+                with self.assertRaises(PermissionError):
+                    provider.run("account", "show")
+            self.assertEqual(
+                host_call.call_args_list,
+                [
+                    mock_call("auth.lock", None),
+                    mock_call("auth.unlock", None),
+                ],
+            )
 
     def test_azure_output_limit_stops_the_process_before_full_capture(self):
         with self.assertRaises(provider.ProviderError) as error:

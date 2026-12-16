@@ -237,12 +237,7 @@ def bounded_run(command, *, env=None, timeout, stdout_limit, stderr_limit):
 
 
 def run(*args):
-    return bounded_run(
-        ["/bin/az", *args, "--only-show-errors", "--output", "json"],
-        timeout=120,
-        stdout_limit=8 * 1024 * 1024,
-        stderr_limit=1024 * 1024,
-    )
+    return credential_helper.run_azure(args, bounded_run, hyperlight.call)
 
 
 def az(*args, missing=False):
@@ -277,9 +272,12 @@ def browser_login(tenant, interactive):
     ])
     environment["AZURE_CORE_LOGIN_EXPERIENCE_V2"] = "off"
     environment["PYTHONUNBUFFERED"] = "1"
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment)
-    if stream_login(process, 900) != 0:
-        fail("authentication-failed", "Azure browser login failed")
+    with credential_helper.azure_cli_lock(hyperlight.call):
+        process = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
+        )
+        if stream_login(process, 900) != 0:
+            fail("authentication-failed", "Azure browser login failed")
 
 
 def device_code_login(tenant, interactive):
@@ -292,9 +290,12 @@ def device_code_login(tenant, interactive):
     environment = os.environ.copy()
     environment["AZURE_CORE_LOGIN_EXPERIENCE_V2"] = "off"
     environment["PYTHONUNBUFFERED"] = "1"
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment)
-    if stream_login(process, 900) != 0:
-        fail("authentication-failed", "Azure device-code login failed")
+    with credential_helper.azure_cli_lock(hyperlight.call):
+        process = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
+        )
+        if stream_login(process, 900) != 0:
+            fail("authentication-failed", "Azure device-code login failed")
 
 
 def authentication_mode(config, expected=None):

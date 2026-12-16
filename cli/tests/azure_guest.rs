@@ -13,7 +13,7 @@ fn azure_provider_requires_dedicated_credentials_and_never_prompts_unattended() 
     use lampyr_cli::artifact::{Artifact, Operation};
     use lampyr_cli::provider::{Authorization, Provider, Request};
     use lampyr_cli::workspace::Directory;
-    use std::{fs::File, sync::Arc};
+    use std::sync::Arc;
 
     let artifact = std::env::var_os("LAMPYR_TEST_AZURE_ARTIFACT")
         .expect("set LAMPYR_TEST_AZURE_ARTIFACT to the independently built Azure artifact");
@@ -32,9 +32,6 @@ fn azure_provider_requires_dedicated_credentials_and_never_prompts_unattended() 
             )),
             auth_cache: Some(Arc::new(
                 Directory::private(directory.path().join("auth")).unwrap(),
-            )),
-            auth_lock: Some(Arc::new(
-                File::create(directory.path().join("auth.lock")).unwrap(),
             )),
             network: Some(NetworkPolicy::AllowList(
                 AllowList::from_hosts(denied_hosts).unwrap(),

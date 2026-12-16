@@ -110,7 +110,7 @@ impl Context {
         }
         let mut private = tempfile::NamedTempFile::new()?;
         private.write_all(source.as_bytes())?;
-        let request_timeout = if exec { "120s" } else { "15s" };
+        let request_timeout = if exec { "180s" } else { "15s" };
         let namespace = host.capture(
             host.command("kubectl")?
                 .arg("--kubeconfig")
