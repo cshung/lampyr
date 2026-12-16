@@ -1096,7 +1096,7 @@ func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 	}
 	slot := &routerSlot{
 		session: "sess-1",
-		fiber:   fiber,
+		fiber:   clonedFiber{Fiber: fiber},
 		client:  client,
 		active:  1,
 	}
@@ -2632,7 +2632,7 @@ func TestReturnHandedDeadSlotWakesRemainingWaiterWithReplacement(t *testing.T) {
 	slot := &routerSlot{
 		session:  "grant-1-1",
 		grantUID: "grant-1",
-		fiber:    fiber,
+		fiber:    clonedFiber{Fiber: fiber},
 		client:   client,
 		active:   1,
 		dead:     true,

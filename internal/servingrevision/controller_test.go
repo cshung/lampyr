@@ -1655,3 +1655,93 @@ func TestReconcileRecoversGrantPodsWedgedBeforeInitialJWKSLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDesiredCapacityGrantHandoffModeAndOverride(t *testing.T) {
+	revision := &servingv1.Revision{ObjectMeta: metav1.ObjectMeta{Name: "demo-00001", Namespace: "default", UID: "revision-uid"}}
+	baseGrant, err := desiredCapacityGrant(revision, testSpec(t), testHome())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseHash := baseGrant.GetAnnotations()[grantSpecAnnotation]
+
+	// Explicit direct keeps the identical spec digest.
+	directHome := testHome()
+	directHome.endpointMode = "direct"
+	directGrant, err := desiredCapacityGrant(revision, testSpec(t), directHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if directGrant.GetAnnotations()[grantSpecAnnotation] != baseHash {
+		t.Fatal("explicit direct endpointMode changed grantSpecAnnotation")
+	}
+
+	// Installation handoff + handoffKeySecret sets both fields.
+	handoffHome := testHome()
+	handoffHome.endpointMode = "handoff"
+	handoffHome.handoffKeySecret = "lampyr-fiberd-handoff-key"
+	handoffGrant, err := desiredCapacityGrant(revision, testSpec(t), handoffHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := unstructured.NestedString(handoffGrant.Object, "spec", "endpointMode"); got != "handoff" {
+		t.Fatalf("spec.endpointMode = %q, want handoff", got)
+	}
+	if got, _, _ := unstructured.NestedString(handoffGrant.Object, "spec", "handoffKeySecretName"); got != "lampyr-fiberd-handoff-key" {
+		t.Fatalf("spec.handoffKeySecretName = %q, want lampyr-fiberd-handoff-key", got)
+	}
+	if handoffGrant.GetAnnotations()[grantSpecAnnotation] == baseHash {
+		t.Fatal("handoff grant kept direct spec digest")
+	}
+
+	// Revision annotation overrides installation mode in both directions.
+	overrideDirect := testSpec(t)
+	overrideDirect.endpointMode = "direct"
+	overridden, err := desiredCapacityGrant(revision, overrideDirect, handoffHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overridden.GetAnnotations()[grantSpecAnnotation] != baseHash {
+		t.Fatal("Revision direct override did not restore direct spec digest")
+	}
+	overrideHandoff := testSpec(t)
+	overrideHandoff.endpointMode = "handoff"
+	handoffFromDirect, err := desiredCapacityGrant(revision, overrideHandoff, directHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := unstructured.NestedString(handoffFromDirect.Object, "spec", "endpointMode"); got != "handoff" {
+		t.Fatalf("Revision handoff override on direct home = %q, want handoff", got)
+	}
+
+	// Invalid modes in installation ConfigMap or Revision annotation fail.
+	concurrency := int64(1)
+	badRev := &servingv1.Revision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "demo-00001",
+			Namespace: "default",
+			Annotations: map[string]string{
+				templateAnnotation:     "registry.example/app@sha256:" + digest,
+				endpointModeAnnotation: "proxy",
+			},
+		},
+		Spec: servingv1.RevisionSpec{
+			ContainerConcurrency: &concurrency,
+			PodSpec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:  "user-container",
+				Image: "registry.example/app@sha256:" + digest,
+			}}},
+		},
+	}
+	if _, err := validateRevision(badRev); err == nil {
+		t.Fatal("invalid Revision endpoint-mode annotation was accepted")
+	}
+	key := newKey(t)
+	badInstall := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-install", Namespace: "kube-system"},
+		Data:       map[string]string{"grantImage": "fiberd", "helperImage": "helper", "endpointMode": "proxy"},
+	}
+	reconciler := &Reconciler{kube: fake.NewSimpleClientset(badInstall, routerCertificate(t, key))}
+	if _, err := reconciler.homeConfiguration(context.Background()); err == nil {
+		t.Fatal("invalid installation endpointMode was accepted")
+	}
+}

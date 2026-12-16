@@ -5,6 +5,7 @@ package fiberdintegration
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,16 @@ type ReverifiedLease struct {
 	FiberID          string
 	CloneKind        string
 	CloneMS          int64
+	RoutingKey       string
+	ServerKeySHA256  string
+	ServerCertPEM    string
+	CallerCert       *tls.Certificate
+}
+
+// IsHandoff reports whether this ReverifiedLease targets a fiberd HANDOFF
+// endpoint over mutual TLS.
+func (rev ReverifiedLease) IsHandoff() bool {
+	return rev.RoutingKey != ""
 }
 
 // Lease holds one acquired Fiber endpoint for an external data plane (such as
@@ -39,6 +50,10 @@ type Lease struct {
 	FiberID          string
 	CloneKind        string
 	CloneMS          int64
+	RoutingKey       string
+	ServerKeySHA256  string
+	ServerCertPEM    string
+	CallerCert       *tls.Certificate
 	Timeout          time.Duration
 	Deadline         time.Time
 	AllowConcurrent  bool
@@ -181,6 +196,12 @@ func (lease *Lease) recordAcquireFailure(err error, dur time.Duration) {
 	})
 }
 
+// IsHandoff reports whether this Lease targets a fiberd HANDOFF endpoint over
+// mutual TLS.
+func (lease *Lease) IsHandoff() bool {
+	return lease != nil && lease.RoutingKey != ""
+}
+
 // Cached reports whether this Lease's initial EndpointHostPort came from
 // fiber-router's warm reuse endpoint cache and has not yet completed Reverify.
 // After Reverify succeeds, callers dialing a new connection MUST use the
@@ -228,6 +249,10 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 			FiberID:          lease.FiberID,
 			CloneKind:        lease.CloneKind,
 			CloneMS:          lease.CloneMS,
+			RoutingKey:       lease.RoutingKey,
+			ServerKeySHA256:  lease.ServerKeySHA256,
+			ServerCertPEM:    lease.ServerCertPEM,
+			CallerCert:       lease.CallerCert,
 		}
 		lease.mu.Unlock()
 		return snap, nil
@@ -314,6 +339,10 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 		FiberID:          reverified.ID,
 		CloneKind:        reverified.Kind.String(),
 		CloneMS:          totalAcquired.Milliseconds(),
+		RoutingKey:       reverified.RoutingKey,
+		ServerKeySHA256:  reverified.ServerKeySHA256,
+		ServerCertPEM:    reverified.serverCertPEM,
+		CallerCert:       reverified.callerCert,
 	}
 	lease.mu.Lock()
 	if lease.finished {
@@ -815,6 +844,10 @@ func (router *Router) beginAcquisition(
 		FiberID:          fiber.ID,
 		CloneKind:        fiber.Kind.String(),
 		CloneMS:          acquired.Milliseconds(),
+		RoutingKey:       fiber.RoutingKey,
+		ServerKeySHA256:  fiber.ServerKeySHA256,
+		ServerCertPEM:    fiber.serverCertPEM,
+		CallerCert:       fiber.callerCert,
 		Timeout:          timeout,
 		Deadline:         deadline,
 		AllowConcurrent:  allowConcurrent,

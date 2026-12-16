@@ -49,13 +49,14 @@ import (
 )
 
 const (
-	controllerAgentName = "lampyr-revision-controller"
-	systemNamespace     = "lampyr-system"
-	routerService       = "fiber-router.lampyr-system.svc.cluster.local"
-	routerH2CService    = "fiber-router-h2c.lampyr-system.svc.cluster.local"
-	defaultMaxFibers    = 100
-	templateAnnotation  = "lampyr.dev/fiberd-template"
-	grantSpecAnnotation = "lampyr.dev/grant-spec"
+	controllerAgentName    = "lampyr-revision-controller"
+	systemNamespace        = "lampyr-system"
+	routerService          = "fiber-router.lampyr-system.svc.cluster.local"
+	routerH2CService       = "fiber-router-h2c.lampyr-system.svc.cluster.local"
+	defaultMaxFibers       = 100
+	templateAnnotation     = "lampyr.dev/fiberd-template"
+	endpointModeAnnotation = "lampyr.dev/endpoint-mode"
+	grantSpecAnnotation    = "lampyr.dev/grant-spec"
 	// fiberdPodConditionZygoteReady is the readiness-gate condition fiberd
 	// patches onto a grant Pod once its first template is warm.
 	fiberdPodConditionZygoteReady = corev1.PodConditionType("fiberd.io/zygote-ready")
@@ -672,6 +673,7 @@ type revisionSpec struct {
 	maxFibers         int64
 	memory            string
 	execution         project.ExecutionPolicy
+	endpointMode      string
 	timeout           time.Duration
 }
 
@@ -807,6 +809,10 @@ func validateRevisionWithConfig(
 	if err != nil {
 		return revisionSpec{}, err
 	}
+	endpointMode, err := parseEndpointMode(revision.Annotations[endpointModeAnnotation])
+	if err != nil {
+		return revisionSpec{}, fmt.Errorf("%s: %w", endpointModeAnnotation, err)
+	}
 	concurrency := revision.Spec.GetContainerConcurrency()
 	if concurrency < 0 {
 		return revisionSpec{}, fmt.Errorf("containerConcurrency must be non-negative")
@@ -843,8 +849,19 @@ func validateRevisionWithConfig(
 		maxFibers:         maxScale,
 		memory:            memory,
 		execution:         effective,
+		endpointMode:      endpointMode,
 		timeout:           time.Duration(timeoutSeconds) * time.Second,
 	}, nil
+}
+
+func parseEndpointMode(raw string) (string, error) {
+	mode := strings.TrimSpace(raw)
+	switch mode {
+	case "", "direct", "handoff":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("unsupported endpoint mode %q (want direct or handoff)", mode)
+	}
 }
 
 func isDefaultReadinessProbe(probe *corev1.Probe) bool {
@@ -887,8 +904,10 @@ type homePodMetadata struct {
 
 // homeConfig is what every grant Pod of this installation shares.
 type homeConfig struct {
-	grantImage  string
-	helperImage string
+	grantImage       string
+	helperImage      string
+	endpointMode     string
+	handoffKeySecret string
 	// callerThumbprint names the router's key, the only caller a grant
 	// Pod serves.
 	callerThumbprint string
@@ -913,6 +932,15 @@ func (r *Reconciler) homeConfiguration(ctx context.Context) (homeConfig, error) 
 	}
 	if config.grantImage == "" || config.helperImage == "" {
 		return homeConfig{}, fmt.Errorf("Lampyr installation metadata has no grantImage or helperImage")
+	}
+	if config.endpointMode, err = parseEndpointMode(installation.Data["endpointMode"]); err != nil {
+		return homeConfig{}, fmt.Errorf("Lampyr installation metadata endpointMode: %w", err)
+	}
+	if secret := strings.TrimSpace(installation.Data["handoffKeySecret"]); secret != "" {
+		if errs := kvalidation.IsDNS1123Subdomain(secret); len(errs) != 0 {
+			return homeConfig{}, fmt.Errorf("invalid Lampyr installation metadata handoffKeySecret %q: %s", secret, strings.Join(errs, ", "))
+		}
+		config.handoffKeySecret = secret
 	}
 	if config.metadata, err = parseHomePodMetadata(installation.Data["homePodMetadata"]); err != nil {
 		return homeConfig{}, err
@@ -1189,6 +1217,16 @@ func desiredCapacityGrant(
 				}},
 			},
 		},
+	}
+	endpointMode := home.endpointMode
+	if spec.endpointMode != "" {
+		endpointMode = spec.endpointMode
+	}
+	if endpointMode == "handoff" {
+		grantSpec["endpointMode"] = "handoff"
+		if home.handoffKeySecret != "" {
+			grantSpec["handoffKeySecretName"] = home.handoffKeySecret
+		}
 	}
 	encoded, err := json.Marshal(grantSpec)
 	if err != nil {
