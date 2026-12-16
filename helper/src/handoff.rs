@@ -1157,11 +1157,23 @@ fn pump_tls_splice(
         // Flush any newly queued ciphertext / close_notify immediately.
         while tls_conn.wants_write() {
             match tls_conn.write_tls(tls_sock) {
-                Ok(0) => return SpliceOutcome::Clean,
+                Ok(0) => {
+                    return if guest_write_shut || guest_eof {
+                        SpliceOutcome::Clean
+                    } else {
+                        SpliceOutcome::ResetGuest
+                    };
+                }
                 Ok(_) => progressed = true,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return SpliceOutcome::Clean,
+                Err(_) => {
+                    return if guest_write_shut || guest_eof {
+                        SpliceOutcome::Clean
+                    } else {
+                        SpliceOutcome::ResetGuest
+                    };
+                }
             }
         }
 
@@ -1317,7 +1329,12 @@ mod tests {
     // plus a stranger leaf signed by the SAME `fiberd-ca` (`CN=other-caller-same-ca`).
     const CALLER_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBZTCCAQqgAwIBAgIBAjAKBggqhkjOPQQDAjAUMRIwEAYDVQQDEwlmaWJlcmQt\nY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMBcxFTATBgNVBAMT\nDGZpYmVyLXJvdXRlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG/tEdj0iZW9\n4VTDrzy1Iu/q69ZAIhNHvybmq3QkR7YFTeHJ18DcjkvTkHjE8SxKIPZagG9qDnHY\nRjRz4vmKp3ajSDBGMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcD\nAjAfBgNVHSMEGDAWgBRfognmSzL8XEgT5NoirU4H8tLQTDAKBggqhkjOPQQDAgNJ\nADBGAiEA2SbJ0zuuD28uTmcG43pvyli+pt02diytfNK9IWp3ntkCIQCZYHqI82hP\nvlUPVekui2VMmeJAgjdAlgJ8hB9AdxDKnA==\n-----END CERTIFICATE-----\n";
     const CALLER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgy8OAc5sqEO4OxXZc\njbwi4qI7+8ZGshdRL1qDdTiiwt+hRANCAARv7RHY9ImVveFUw688tSLv6uvWQCIT\nR78m5qt0JEe2BU3hydfA3I5L05B4xPEsSiD2WoBvag5x2EY0c+L5iqd2\n-----END PRIVATE KEY-----\n";
-    const CALLER_X5T: &str = "XujJXMEzABDFnA3BE-qZAV6xXEJUcAoQlYb9mlFuOEU";
+
+    fn caller_x5t() -> String {
+        let der = CertificateDer::from_pem_slice(CALLER_CERT_PEM.as_bytes()).unwrap();
+        let digest = Sha256::digest(der.as_ref());
+        URL_SAFE_NO_PAD.encode(digest)
+    }
 
     const STRANGER_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBazCCARKgAwIBAgIBAzAKBggqhkjOPQQDAjAUMRIwEAYDVQQDEwlmaWJlcmQt\nY2EwIBcNMjAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMB8xHTAbBgNVBAMT\nFG90aGVyLWNhbGxlci1zYW1lLWNhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\nuJbHGBzoCtudtTwCpoH5CJ4texxifn1YtoKOfhBUe+fHrd2Ttp6CIw3JPQyVaVZ6\nwRyEeI0qnmd7a7aUOFOsq6NIMEYwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoG\nCCsGAQUFBwMCMB8GA1UdIwQYMBaAFF+iCeZLMvxcSBPk2iKtTgfy0tBMMAoGCCqG\nSM49BAMCA0cAMEQCIE0/osXJ2pRhMSD1KYjRThkgQ/2Tz5hNd7p+AKwKUMj+AiAw\nF3/y0cLj/DTUeBYzhjcpmqLWKYLH2XZh2gTaLZNSDg==\n-----END CERTIFICATE-----\n";
     const STRANGER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQggRh3/9kB8IUZFTCW\nKbcF5jgVfeYB/FqlHRAzJFGwyWehRANCAAS4lscYHOgK2521PAKmgfkIni17HGJ+\nfVi2go5+EFR758et3ZO2noIjDck9DJVpVnrBHIR4jSqeZ3trtpQ4U6yr\n-----END PRIVATE KEY-----\n";
@@ -1460,7 +1477,8 @@ mod tests {
 
     #[test]
     fn incarnation_record_validates_identity_and_caller_pin() {
-        let ok = make_incarnation_record("1", "clone", "g/1/1", CALLER_X5T, CALLER_CERT_PEM);
+        let x5t = caller_x5t();
+        let ok = make_incarnation_record("1", "clone", "g/1/1", &x5t, CALLER_CERT_PEM);
         parse_incarnation_tls(&ok, "g/1/1", 1, "clone").unwrap();
 
         // Wrong fence, generation, kind, x5t#S256, or multi-cert PEM are refused.
@@ -1478,7 +1496,7 @@ mod tests {
         assert!(parse_incarnation_tls(&bad_pin, "g/1/1", 1, "clone").is_err());
 
         let two_certs = format!("{CALLER_CERT_PEM}{STRANGER_CERT_PEM}");
-        let multi = make_incarnation_record("1", "clone", "g/1/1", CALLER_X5T, &two_certs);
+        let multi = make_incarnation_record("1", "clone", "g/1/1", &x5t, &two_certs);
         assert!(parse_incarnation_tls(&multi, "g/1/1", 1, "clone").is_err());
     }
 
@@ -1597,7 +1615,7 @@ mod tests {
         });
 
         let (host_ch, helper_ch) = seqpacket_pair();
-        let rec = make_incarnation_record("1", "clone", "g/1/1", CALLER_X5T, CALLER_CERT_PEM);
+        let rec = make_incarnation_record("1", "clone", "g/1/1", &caller_x5t(), CALLER_CERT_PEM);
         send_with_fds(&host_ch, &rec, &[]);
 
         let endpoint = open_channel(
@@ -1722,7 +1740,7 @@ mod tests {
         });
 
         let (host_ch, helper_ch) = seqpacket_pair();
-        let rec = make_incarnation_record("1", "clone", "g/1/1", CALLER_X5T, CALLER_CERT_PEM);
+        let rec = make_incarnation_record("1", "clone", "g/1/1", &caller_x5t(), CALLER_CERT_PEM);
         send_with_fds(&host_ch, &rec, &[]);
 
         let endpoint = open_channel(
@@ -1791,7 +1809,7 @@ mod tests {
         });
 
         let (host_ch, helper_ch) = seqpacket_pair();
-        let rec = make_incarnation_record("1", "clone", "g/1/1", CALLER_X5T, CALLER_CERT_PEM);
+        let rec = make_incarnation_record("1", "clone", "g/1/1", &caller_x5t(), CALLER_CERT_PEM);
         send_with_fds(&host_ch, &rec, &[]);
 
         let endpoint = open_channel(
@@ -1849,6 +1867,82 @@ mod tests {
             "PlaintextQueue capacity grew to {} bytes (> {}) under partial drains",
             q.capacity(),
             MAX_TO_GUEST_BUF * 2
+        );
+    }
+
+    #[test]
+    fn duplex_client_reset_during_guest_response_resets_guest_socket() {
+        let guest_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let guest_addr = guest_ln.local_addr().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (rst_tx, rst_rx) = std::sync::mpsc::channel();
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = guest_ln.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            // Read the first upload chunk so `pump_tls_splice` parks in `poll`
+            // waiting on `tls_sock` IN and `guest_sock` IN (`guest_eof == false`,
+            // `guest_write_shut == false`).
+            let mut first = [0u8; 7];
+            s.read_exact(&mut first).unwrap();
+            ready_tx.send(()).unwrap();
+            rst_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            // Emit response bytes and continue reading upload; either `write_all`
+            // or `read_to_end` must observe the socket reset (`ECONNRESET`/`EPIPE`),
+            // never both succeeding with a clean EOF.
+            let mut rest = Vec::new();
+            let io_res = s
+                .write_all(&[b'R'; 32 << 10])
+                .and_then(|()| s.read_to_end(&mut rest));
+            let _ = res_tx.send(io_res);
+        });
+
+        let (host_ch, helper_ch) = seqpacket_pair();
+        let rec = make_incarnation_record("1", "clone", "g/1/1", &caller_x5t(), CALLER_CERT_PEM);
+        send_with_fds(&host_ch, &rec, &[]);
+
+        let endpoint = open_channel(
+            helper_ch,
+            "g/1/1",
+            1,
+            "clone",
+            Instant::now() + Duration::from_secs(2),
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        let splices = Splices::default();
+        let _bridge = endpoint
+            .bind_capped(guest_addr, &splices, 4, Duration::from_millis(500), || {
+                Some(1)
+            })
+            .unwrap();
+
+        let (client_tcp, server_tcp) = tcp_pair();
+        let server_fd = OwnedFd::from(server_tcp);
+        send_with_fds(&host_ch, b"c", &[server_fd.as_fd()]);
+        drop(server_fd);
+
+        let cfg = client_tls_config(Some((CALLER_CERT_PEM, CALLER_KEY_PEM)));
+        let sni = ServerName::try_from("abc123.fiberd").unwrap();
+        let conn = ClientConnection::new(cfg, sni).unwrap();
+        let mut tls = StreamOwned::new(conn, client_tcp);
+
+        tls.write_all(b"chunk-1").unwrap();
+        tls.flush().unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        // Reset client TCP socket while guest is about to emit response bytes
+        // before upload EOF.
+        rustix::net::sockopt::set_socket_linger(&tls.sock, Some(Duration::ZERO)).unwrap();
+        drop(tls);
+        rst_tx.send(()).unwrap();
+
+        let read_res = res_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            read_res.is_err(),
+            "guest saw clean EOF {:?} after duplex client reset during response flush",
+            read_res
         );
     }
 }
