@@ -691,6 +691,12 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		// Home Pod Fiber port directly via extproc.fiberTarget.
 		// agentgateway evaluates metadataContext entries as CEL expressions,
 		// so rule.ID is formatted as a quoted CEL string literal.
+		routeMetaContext := map[string]any{
+			"id": fmt.Sprintf("%q", rule.ID),
+		}
+		if allFiberHandoff {
+			routeMetaContext["tlsGen"] = fmt.Sprintf("%q", opts.Handoff.ID())
+		}
 		routePolicies := map[string]any{
 			"transformations": map[string]any{
 				"response": map[string]any{
@@ -712,9 +718,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 					"allowModeOverride":   true,
 				},
 				"metadataContext": map[string]any{
-					"lampyr.route": map[string]any{
-						"id": fmt.Sprintf("%q", rule.ID),
-					},
+					"lampyr.route": routeMetaContext,
 				},
 			},
 		}

@@ -942,4 +942,184 @@ func TestControllerDetectsHandoffFromCapacityGrant(t *testing.T) {
 	if !strings.Contains(string(rendered), "backendTLS:") || !strings.Contains(string(rendered), "insecureHost: true") {
 		t.Fatalf("expected backendTLS in rendered config:\n%s", rendered)
 	}
+
+	// Flipping CapacityGrant spec.endpointMode in place (without changing Revision UID)
+	// must be picked up on the next Sync rather than pinned forever by UID cache.
+	grant.Object["spec"] = map[string]any{"endpointMode": "direct"}
+	if _, err := dyn.Resource(capacityGrantGVR).Namespace("default").Update(context.Background(), grant, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if gotAfter := router.Revisions()["default/app-handoff-00001"]; gotAfter.Handoff {
+		t.Fatalf("RevisionRoute.Handoff stayed true after CapacityGrant switched to direct: %#v", gotAfter)
+	}
+}
+
+func TestHandoffDNSPeriodicExpirySweepAbove4096Routes(t *testing.T) {
+	now := time.Now()
+	dns := NewHandoffDNS(nil)
+	dns.now = func() time.Time { return now }
+
+	for i := 0; i < 4100; i++ {
+		if err := dns.Register(fmt.Sprintf("rk%024d", i), "10.0.0.1", now.Add(5*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed one already-expired sentinel right after initial population; 1ms later
+	// (< periodic sweep interval), subsequent Register calls above 4,096 entries
+	// must NOT scan the whole map on every write.
+	dns.mu.Lock()
+	dns.routes["expiredsentinel"] = handoffDNSEntry{expiresAt: now.Add(-time.Second)}
+	dns.mu.Unlock()
+
+	now = now.Add(time.Millisecond)
+	if err := dns.Register("rknew000000000000000000001", "10.0.0.2", now.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	dns.mu.RLock()
+	_, scannedEveryWrite := dns.routes["expiredsentinel"]
+	dns.mu.RUnlock()
+	if !scannedEveryWrite {
+		t.Fatal("Register performed an O(N) full-map scan above 4096 routes before the periodic sweep interval")
+	}
+
+	// Advance past the periodic sweep interval; next Register must sweep expired entries.
+	now = now.Add(10 * time.Second)
+	if err := dns.Register("rknew000000000000000000002", "10.0.0.3", now.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	dns.mu.RLock()
+	_, stillPresent := dns.routes["expiredsentinel"]
+	dns.mu.RUnlock()
+	if stillPresent {
+		t.Fatal("expired DNS route was not swept after periodic sweep interval elapsed")
+	}
+}
+
+func TestExtProcValidatesMatchedRouteTLSGenInsteadOfWallClock(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	tlsStore, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tlsStore.StartBridge("127.0.0.1:0", func(context.Context, string, string, string, *tls.Certificate) (net.Conn, error) {
+		return nil, errors.New("unused")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tlsStore.Close() })
+	tlsStore.OnReload = func(context.Context) error { return nil }
+
+	oldTLSGen := tlsStore.Config().ID()
+
+	srvID, srvPin := newTestGrantServerIdentity(t, 99, "grant-stale-gen")
+	if err := tlsStore.EnsureTrusted(context.Background(), string(srvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+	// Wait past the old 500ms wall-clock grace window!
+	time.Sleep(550 * time.Millisecond)
+
+	dns := NewHandoffDNS(nil)
+	fc := &handoffFakeFiberClient{
+		endpoint:      "10.244.3.10:8485",
+		serverCertPEM: string(srvID.CertPEM),
+		serverPin:     srvPin,
+		callerCert:    &pair1,
+	}
+	routesDir := t.TempDir()
+	rev := fiberdintegration.RevisionRoute{
+		Kind:      "revision",
+		Namespace: "default",
+		Revision:  "stale-gen-rev",
+		Execution: project.ExecutionPolicy{Mode: project.ExecutionFresh},
+		Handoff:   true,
+		Timeout:   "30s",
+		Routed:    true,
+	}
+	raw, _ := json.Marshal(rev)
+	_ = os.WriteFile(filepath.Join(routesDir, "rev.json"), raw, 0o644)
+	router, err := fiberdintegration.NewRouter(&handoffFakeResolver{client: fc}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID:         "stale-gen-route",
+		External:   true,
+		Hostnames:  []string{"stale.default.localhost"},
+		PathPrefix: "/",
+		Splits: []WeightedSplit{{
+			Namespace: "default",
+			Revision:  "stale-gen-rev",
+			Handoff:   true,
+			Percent:   100,
+		}},
+	}})
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSrv := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(grpcSrv, &ExtProcServer{
+		Router:     router,
+		Table:      table,
+		HandoffDNS: dns,
+		HandoffTLS: tlsStore,
+	})
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(grpcSrv.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	epClient := extprocv3.NewExternalProcessorClient(conn)
+
+	stream, err := epClient.Process(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a request that matched oldTLSGen BEFORE reload and reached Process >550ms later.
+	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "stale-gen-route", "tlsGen": oldTLSGen})
+	if err := stream.Send(&extprocv3.ProcessingRequest{
+		MetadataContext: &corev3.Metadata{
+			FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
+		},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extprocv3.HttpHeaders{
+				EndOfStream: true,
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":method", RawValue: []byte("GET")},
+					{Key: ":path", RawValue: []byte("/")},
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotTarget := resp.GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
+	_ = stream.CloseSend()
+	if !strings.HasPrefix(gotTarget, "br") {
+		t.Fatalf("request on stale route tlsGen=%q bypassed bridge with direct target %q", oldTLSGen, gotTarget)
+	}
 }

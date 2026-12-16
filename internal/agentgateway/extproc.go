@@ -56,7 +56,7 @@ func headerOption(key, value string) *corev3.HeaderValueOption {
 	}
 }
 
-func extractRouteID(req *extprocv3.ProcessingRequest) string {
+func extractRouteMetaString(req *extprocv3.ProcessingRequest, key string) string {
 	meta := req.GetMetadataContext()
 	if meta == nil {
 		return ""
@@ -65,11 +65,19 @@ func extractRouteID(req *extprocv3.ProcessingRequest) string {
 	if !ok || ns == nil {
 		return ""
 	}
-	field, ok := ns.Fields["id"]
+	field, ok := ns.Fields[key]
 	if !ok || field == nil {
 		return ""
 	}
 	return field.GetStringValue()
+}
+
+func extractRouteID(req *extprocv3.ProcessingRequest) string {
+	return extractRouteMetaString(req, "id")
+}
+
+func extractRouteTLSGen(req *extprocv3.ProcessingRequest) string {
+	return extractRouteMetaString(req, "tlsGen")
 }
 
 func immediateError(status int, body, retryAfter string, extra ...*corev3.HeaderValueOption) *extprocv3.ProcessingResponse {
@@ -163,7 +171,6 @@ func cancelOutcome(lease *fiberdintegration.Lease) fiberdintegration.LeaseOutcom
 }
 
 func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer) error {
-	reqArrived := time.Now()
 	reqCtx := stream.Context()
 	if s.BaseCtx != nil {
 		merged, cancel := context.WithCancel(reqCtx)
@@ -235,6 +242,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	traceCtx := otel.GetTextMapPropagator().Extract(reqCtx, inTrace)
 
 	routeID := extractRouteID(first)
+	matchedTLSGen := extractRouteTLSGen(first)
 	if routeID == "" {
 		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Route selection\n", ""))
 	}
@@ -327,14 +335,14 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		}
 		fiberTarget = routingKey + handoff.Suffix + ":" + portStr
 		if s.HandoffTLS != nil {
-			rootConfirmed := serverCertPEM == "" || s.HandoffTLS.IsTrustedConfirmedAt(serverCertPEM, reqArrived)
-			callerConfirmed := s.HandoffTLS.IsCallerCertConfirmedAt(lease.CallerCert, reqArrived)
+			rootConfirmed := serverCertPEM == "" || s.HandoffTLS.GenerationCoversRoot(matchedTLSGen, serverCertPEM)
+			callerConfirmed := s.HandoffTLS.GenerationCoversCallerCert(matchedTLSGen, lease.CallerCert)
 			if !rootConfirmed || !callerConfirmed {
 				if s.HandoffTLS.HasBridge() && s.HandoffDNS != nil {
-					if !rootConfirmed {
+					if !s.HandoffTLS.IsTrustedConfirmed(serverCertPEM) {
 						s.HandoffTLS.TriggerEnsureTrustedAsync(serverCertPEM)
 					}
-					if !callerConfirmed {
+					if !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
 						s.HandoffTLS.TriggerSyncClientCertAsync()
 					}
 					brKey, brHost, brPort, brErr := s.HandoffTLS.IssueBridgeTicket(

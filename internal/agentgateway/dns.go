@@ -34,9 +34,10 @@ const (
 	dnsRcodeNXDomain = 3
 	dnsRcodeNotImpl  = 4
 
-	handoffDNSTTLSeconds   = 5
-	minHandoffRouteHold    = 5 * time.Minute
-	upstreamDNSForwardWait = 2 * time.Second
+	handoffDNSTTLSeconds    = 5
+	minHandoffRouteHold     = 5 * time.Minute
+	handoffDNSSweepInterval = 5 * time.Second
+	upstreamDNSForwardWait  = 2 * time.Second
 )
 
 type handoffDNSEntry struct {
@@ -50,7 +51,7 @@ type handoffDNSEntry struct {
 type HandoffDNS struct {
 	mu             sync.RWMutex
 	routes         map[string]handoffDNSEntry
-	writes         uint64
+	nextSweep      time.Time
 	upstreams      []string
 	searchSuffixes []string
 	now            func() time.Time
@@ -152,13 +153,15 @@ func (d *HandoffDNS) Register(routingKey, hostIP string, until time.Time) error 
 
 	d.mu.Lock()
 	d.routes[key] = handoffDNSEntry{addr: addr, expiresAt: until}
-	d.writes++
-	if d.writes%64 == 0 || len(d.routes) > 4096 {
+	if d.nextSweep.IsZero() {
+		d.nextSweep = now.Add(handoffDNSSweepInterval)
+	} else if !now.Before(d.nextSweep) {
 		for k, entry := range d.routes {
 			if !now.Before(entry.expiresAt) {
 				delete(d.routes, k)
 			}
 		}
+		d.nextSweep = now.Add(handoffDNSSweepInterval)
 	}
 	d.mu.Unlock()
 	return nil

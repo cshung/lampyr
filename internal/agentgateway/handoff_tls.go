@@ -67,6 +67,16 @@ type HandoffTLSConfig struct {
 	DNSEnabled bool
 }
 
+// ID returns the compact content-addressed identifier (`<certBase>|<rootBase>`)
+// embedded in a route's `lampyr.route` metadataContext so ExtProcServer can
+// verify the exact backendTLS bundle compiled into the matched route.
+func (c HandoffTLSConfig) ID() string {
+	if c.CertFile == "" || c.RootFile == "" {
+		return ""
+	}
+	return filepath.Base(c.CertFile) + "|" + filepath.Base(c.RootFile)
+}
+
 // HandoffTLSStore materializes the gateway's client mTLS keypair (`0600`) and
 // active grant `*.fiberd` server certificates into content-addressed files in a
 // directory shared with agentgateway, invoking OnReload when a newly discovered
@@ -97,6 +107,8 @@ type HandoffTLSStore struct {
 	order            []string                   // LRU hash order (oldest -> most recent)
 	pems             map[string]string          // content hash -> trimmed PEM
 	confirmedAt      map[string]time.Time       // content hash -> time confirmed in agentgateway
+	rootBundles      map[string]map[string]bool // root file basename -> included cert hashes
+	certLeaves       map[string][]byte          // cert file basename -> client leaf DER
 	inflight         map[string]bool            // content hash -> async EnsureTrusted running
 	pemCache         map[string]parsedCertEntry // raw PEM -> parsed canonical + hash
 
@@ -131,6 +143,8 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		bgCancel:    bgCancel,
 		pems:        make(map[string]string),
 		confirmedAt: make(map[string]time.Time),
+		rootBundles: make(map[string]map[string]bool),
+		certLeaves:  make(map[string][]byte),
 		inflight:    make(map[string]bool),
 		pemCache:    make(map[string]parsedCertEntry),
 		tickets:     make(map[string]handoffBridgeTicket),
@@ -222,6 +236,16 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 		filepath.Base(s.confirmedCert): true,
 		filepath.Base(s.confirmedKey):  true,
 		filepath.Base(s.confirmedRoot): true,
+	}
+	for rb := range s.rootBundles {
+		if !keep[rb] {
+			delete(s.rootBundles, rb)
+		}
+	}
+	for cb := range s.certLeaves {
+		if !keep[cb] {
+			delete(s.certLeaves, cb)
+		}
 	}
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
@@ -349,6 +373,58 @@ func (s *HandoffTLSStore) resolveCertEntry(serverCertPEM string) (parsedCertEntr
 	s.pemCache[serverCertPEM] = entry
 	s.mu.Unlock()
 	return entry, nil
+}
+
+// GenerationCoversRoot reports whether the backendTLS bundle compiled into a
+// matched route (`matchedTLSGen` = `<certBase>|<rootBase>`, or empty in direct
+// unit tests) contains `serverCertPEM`.
+func (s *HandoffTLSStore) GenerationCoversRoot(matchedTLSGen, serverCertPEM string) bool {
+	if s == nil || serverCertPEM == "" {
+		return true
+	}
+	entry, err := s.resolveCertEntry(serverCertPEM)
+	if err != nil {
+		return false
+	}
+	if matchedTLSGen != "" {
+		_, rootBase, ok := strings.Cut(matchedTLSGen, "|")
+		if !ok || rootBase == "" {
+			return false
+		}
+		s.mu.RLock()
+		covered := s.rootBundles[rootBase][entry.hash]
+		s.mu.RUnlock()
+		return covered
+	}
+	s.mu.RLock()
+	_, ok := s.confirmedAt[entry.hash]
+	s.mu.RUnlock()
+	return ok
+}
+
+// GenerationCoversCallerCert reports whether the client leaf compiled into a
+// matched route (`matchedTLSGen` = `<certBase>|<rootBase>`, or empty in direct
+// unit tests) matches `callerCert`.
+func (s *HandoffTLSStore) GenerationCoversCallerCert(matchedTLSGen string, callerCert *tls.Certificate) bool {
+	if s == nil || callerCert == nil || len(callerCert.Certificate) == 0 {
+		return true
+	}
+	if matchedTLSGen != "" {
+		certBase, _, ok := strings.Cut(matchedTLSGen, "|")
+		if !ok || certBase == "" {
+			return false
+		}
+		s.mu.RLock()
+		leafDER, exists := s.certLeaves[certBase]
+		match := exists && bytes.Equal(callerCert.Certificate[0], leafDER)
+		s.mu.RUnlock()
+		return match
+	}
+	s.mu.RLock()
+	match := bytes.Equal(callerCert.Certificate[0], s.confirmedLeafDER) &&
+		bytes.Equal(s.confirmedLeafDER, s.clientLeafDER)
+	s.mu.RUnlock()
+	return match
 }
 
 // IsTrustedConfirmed reports whether `serverCertPEM` is confirmed in
@@ -784,6 +860,10 @@ func (s *HandoffTLSStore) refreshClientPairLocked() (bool, error) {
 	s.certPath = nextCert
 	s.keyPath = nextKey
 	s.clientLeafDER = append([]byte(nil), pair.Certificate[0]...)
+	if s.certLeaves == nil {
+		s.certLeaves = make(map[string][]byte)
+	}
+	s.certLeaves[filepath.Base(nextCert)] = append([]byte(nil), pair.Certificate[0]...)
 	return leafChanged, nil
 }
 
@@ -796,6 +876,16 @@ func (s *HandoffTLSStore) writeRootsBundleLocked() error {
 		return fmt.Errorf("write handoff roots bundle: %w", err)
 	}
 	s.rootPath = nextRoot
+	if s.rootBundles == nil {
+		s.rootBundles = make(map[string]map[string]bool)
+	}
+	members := make(map[string]bool, len(s.order))
+	for _, h := range s.order {
+		if _, ok := s.pems[h]; ok {
+			members[h] = true
+		}
+	}
+	s.rootBundles[filepath.Base(nextRoot)] = members
 	return nil
 }
 

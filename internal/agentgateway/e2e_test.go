@@ -1475,7 +1475,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 		}
 		if i == 1 {
 			confirmDeadline := time.Now().Add(5 * time.Second)
-			for !tlsStore.IsTrustedConfirmedAt(string(home1.id.CertPEM), time.Now()) {
+			for !tlsStore.IsTrustedConfirmed(string(home1.id.CertPEM)) {
 				if time.Now().After(confirmDeadline) {
 					t.Fatal("timed out waiting for async home1 trust confirmation")
 				}
@@ -1548,7 +1548,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 		}
 		if attempt == 1 {
 			confirmDeadline := time.Now().Add(5 * time.Second)
-			for !tlsStore.IsTrustedConfirmedAt(string(home2.id.CertPEM), time.Now()) {
+			for !tlsStore.IsTrustedConfirmed(string(home2.id.CertPEM)) {
 				if time.Now().After(confirmDeadline) {
 					t.Fatal("timed out waiting for async home2 trust confirmation")
 				}
