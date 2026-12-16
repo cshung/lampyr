@@ -422,6 +422,11 @@ func (r *Reconciler) recoverUnverifiedGrantPods(
 	grantUID := string(grant.GetUID())
 	replicaSets := map[string]*appsv1.ReplicaSet{}
 	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	for i := range pods.Items {
 		if !r.canAttemptGrantRecovery(grant.GetUID(), now) {
 			break
@@ -436,9 +441,7 @@ func (r *Reconciler) recoverUnverifiedGrantPods(
 		}
 		owned, err := r.podControlledByDeployment(inspectCtx, pod, deployment, replicaSets)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			recordErr(err)
 			continue
 		}
 		if !owned {
@@ -450,8 +453,8 @@ func (r *Reconciler) recoverUnverifiedGrantPods(
 		}
 		logs, err := readLogs(inspectCtx, pod.Namespace, pod.Name)
 		if err != nil {
-			if !apierrors.IsNotFound(err) && !apierrors.IsBadRequest(err) && firstErr == nil {
-				firstErr = fmt.Errorf("read fiberd logs for Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			if !apierrors.IsNotFound(err) && !apierrors.IsBadRequest(err) {
+				recordErr(fmt.Errorf("read fiberd logs for Pod %s/%s: %w", pod.Namespace, pod.Name, err))
 			}
 			continue
 		}
@@ -463,9 +466,7 @@ func (r *Reconciler) recoverUnverifiedGrantPods(
 			continue
 		}
 		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("re-read Pod %s/%s before recovery: %w", pod.Namespace, pod.Name, err)
-			}
+			recordErr(fmt.Errorf("re-read Pod %s/%s before recovery: %w", pod.Namespace, pod.Name, err))
 			continue
 		}
 		refreshedState, stillUnverified := unverifiedRunningFiberd(refreshed, grantUID)
@@ -479,9 +480,7 @@ func (r *Reconciler) recoverUnverifiedGrantPods(
 			continue
 		}
 		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("re-read Deployment %s/%s before recovery: %w", grant.GetNamespace(), deployment.Name, err)
-			}
+			recordErr(fmt.Errorf("re-read Deployment %s/%s before recovery: %w", grant.GetNamespace(), deployment.Name, err))
 			continue
 		}
 		if refreshedDeployment.UID != deployment.UID || !metav1.IsControlledBy(refreshedDeployment, grant) {
@@ -489,9 +488,7 @@ func (r *Reconciler) recoverUnverifiedGrantPods(
 		}
 		owned, err = r.podControlledByDeployment(inspectCtx, refreshed, refreshedDeployment, nil)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			recordErr(err)
 			continue
 		}
 		if !owned {
@@ -510,8 +507,8 @@ func (r *Reconciler) recoverUnverifiedGrantPods(
 				ResourceVersion: &resourceVersion,
 			},
 		}); err != nil {
-			if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) && firstErr == nil {
-				firstErr = err
+			if !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+				recordErr(err)
 			}
 			continue
 		}
