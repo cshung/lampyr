@@ -49,12 +49,11 @@ type handoffDNSEntry struct {
 // UDP and TCP (127.0.0.1:53 inside the gateway Pod) and forwards all other DNS
 // queries to upstream cluster nameservers.
 type HandoffDNS struct {
-	mu             sync.RWMutex
-	routes         map[string]handoffDNSEntry
-	nextSweep      time.Time
-	upstreams      []string
-	searchSuffixes []string
-	now            func() time.Time
+	mu        sync.RWMutex
+	routes    map[string]handoffDNSEntry
+	nextSweep time.Time
+	upstreams []string
+	now       func() time.Time
 
 	udpConn net.PacketConn
 	tcpLis  net.Listener
@@ -63,19 +62,11 @@ type HandoffDNS struct {
 
 // NewHandoffDNS constructs a HandoffDNS responder forwarding non-`.fiberd`
 // queries to upstreams (`host:port`, typically parsed from `/etc/resolv.conf`).
-func NewHandoffDNS(upstreams []string, searchDomains ...string) *HandoffDNS {
-	suffixes := []string{".svc.cluster.local", ".cluster.local"}
-	for _, s := range searchDomains {
-		clean := strings.Trim(strings.ToLower(strings.TrimSpace(s)), ".")
-		if clean != "" {
-			suffixes = append(suffixes, "."+clean)
-		}
-	}
+func NewHandoffDNS(upstreams []string, _ ...string) *HandoffDNS {
 	return &HandoffDNS{
-		routes:         make(map[string]handoffDNSEntry),
-		upstreams:      append([]string(nil), upstreams...),
-		searchSuffixes: suffixes,
-		now:            time.Now,
+		routes:    make(map[string]handoffDNSEntry),
+		upstreams: append([]string(nil), upstreams...),
+		now:       time.Now,
 	}
 }
 
@@ -298,12 +289,6 @@ func (d *HandoffDNS) handleQuery(query []byte, overTCP bool) []byte {
 			return buildDNSAnswer(id, rd, questionBytes, 0, nil)
 		}
 	}
-	if isFiberdSearchDomainQuery(lowerName, d.searchSuffixes) {
-		// Short-circuit resolv.conf search-domain expansions of `<rk>.fiberd`
-		// locally without forwarding per-Fiber queries to CoreDNS, while still
-		// forwarding legitimate public domains such as `api.fiberd.io`.
-		return buildDNSError(id, rd, questionBytes, dnsRcodeNXDomain)
-	}
 
 	return d.forwardUpstream(query, id, rd, questionBytes, overTCP)
 }
@@ -474,22 +459,6 @@ func ParseResolvConfServers(path string) ([]string, error) {
 		return nil, err
 	}
 	return servers, nil
-}
-
-func isFiberdSearchDomainQuery(lowerName string, suffixes []string) bool {
-	rk, rest, ok := strings.Cut(lowerName, ".fiberd.")
-	if !ok || rk == "" || strings.ContainsRune(rk, '.') || rest == "" {
-		return false
-	}
-	if rest == "cluster.local" || strings.HasSuffix(rest, ".cluster.local") {
-		return true
-	}
-	for _, suf := range suffixes {
-		if "."+rest == suf {
-			return true
-		}
-	}
-	return false
 }
 
 // ParseResolvConfSearch extracts `search` domains from a resolv.conf file.

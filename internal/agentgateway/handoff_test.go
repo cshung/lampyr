@@ -225,15 +225,16 @@ func TestHandoffDNSUDPAndTCPAndUpstreamForward(t *testing.T) {
 		t.Fatalf("missing .fiberd rcode = %d, want NXDOMAIN", gotRcode)
 	}
 
-	// 4. Search-domain expansion `<rk>.fiberd.<search>` returns immediate local NXDOMAIN
-	if _, err := udpClient.Write(buildTestDNSQuery(t, 0x4440, rkey+".fiberd.lampyr-system.svc.cluster.local", dnsTypeA)); err != nil {
+	// 4. Ordinary Kubernetes Service in namespace `fiberd` (`api.fiberd.svc.cluster.local`)
+	// MUST forward upstream to CoreDNS rather than receiving local NXDOMAIN!
+	if _, err := udpClient.Write(buildTestDNSQuery(t, 0x4440, "api.fiberd.svc.cluster.local", dnsTypeA)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := udpClient.Read(buf); err != nil {
 		t.Fatal(err)
 	}
-	if gotRcode := binary.BigEndian.Uint16(buf[2:4]) & 0x000f; gotRcode != dnsRcodeNXDomain {
-		t.Fatalf("search-expanded .fiberd rcode = %d, want NXDOMAIN", gotRcode)
+	if gotRcode := binary.BigEndian.Uint16(buf[2:4]) & 0x000f; gotRcode != dnsRcodeNoError {
+		t.Fatalf("api.fiberd.svc.cluster.local rcode = %d, want upstream NOERROR (got local NXDOMAIN)", gotRcode)
 	}
 
 	// 5. Non-.fiberd forwards to upstream UDP preserving TC=1, and TCP query forwards over TCP
@@ -1320,7 +1321,10 @@ func TestExtProcHandoffResumesParkedReuseFiberAndDefersBusyRotationEviction(t *t
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tlsStore.Close() })
-	tlsStore.OnReload = func(context.Context) error { return nil }
+	tlsStore.OnReload = func(context.Context) error {
+		tlsStore.MarkGenerationConfirmed(tlsStore.Config())
+		return nil
+	}
 
 	dns := NewHandoffDNS(nil)
 	srvID, srvPin := newTestGrantServerIdentity(t, 55, "grant-reuse-1")
@@ -1353,6 +1357,9 @@ func TestExtProcHandoffResumesParkedReuseFiberAndDefersBusyRotationEviction(t *t
 	}
 	router.AcquireTimeout = 150 * time.Millisecond
 	router.CacheReuseEndpoints = true
+	router.OnHandoffPubCert = func(ns, rev, pubCertPEM string, callerCert *tls.Certificate) {
+		tlsStore.ObserveClonedHandoffFiber(ns+"/"+rev, pubCertPEM, callerCert)
+	}
 	t.Cleanup(func() { _ = router.Close() })
 
 	table := NewTable()
@@ -1476,23 +1483,51 @@ func TestExtProcHandoffResumesParkedReuseFiberAndDefersBusyRotationEviction(t *t
 
 	_, activeTLSGen := tlsStore.Config().RouteRootAndID([]WeightedSplit{{Namespace: "default", Revision: "reuse-parked", Handoff: true}})
 	_ = sendExtProc(activeTLSGen)
+	demoteDeadline := time.Now().Add(time.Second)
+	for tlsStore.IsRevisionTrustedConfirmed("default/reuse-parked", string(srvID.CertPEM)) {
+		if time.Now().After(demoteDeadline) {
+			heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+			t.Fatal("timed out waiting for DeferRevisionDirectTLS demotion confirmation")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	// Because heldLease is still active on MaxFibers=1 (ContainerConcurrency=4),
-	// the shared slot must NOT have been marked dead—a concurrent seat acquisition
-	// must still succeed immediately!
-	concurrentSeat, seatFail := router.BeginAcquisition(context.Background(), "default", "reuse-parked", http.MethodGet, "/seat2")
+	// the shared slot must NOT have been marked dead—AND attaching to that old-cert
+	// slot (e.g. via BeginUpgradeAcquisition on WebSocketHandler) must NOT
+	// re-promote `default/reuse-parked` back to direct backendTLS before `heldLease` drains!
+	fc.mu.Lock()
+	fc.callerCert = &pair1
+	fc.mu.Unlock()
+	concurrentSeat, seatFail := router.BeginUpgradeAcquisition(context.Background(), "default", "reuse-parked", http.MethodGet, "/seat2")
 	if seatFail != nil {
 		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
 		t.Fatalf("rotation marked shared MaxFibers=1 slot dead while seat 1 was active: %+v", seatFail)
 	}
+	time.Sleep(30 * time.Millisecond)
+	if gotRoot := tlsStore.Config().RevisionRoots["default/reuse-parked"]; gotRoot != "" {
+		concurrentSeat.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+		t.Fatalf("attaching to still-draining pre-rotation Fiber prematurely re-promoted direct RevisionRoot %q", gotRoot)
+	}
+	fc.mu.Lock()
+	fc.callerCert = &pair2
+	fc.mu.Unlock()
 	concurrentSeat.Finish(http.StatusOK, fiberdintegration.LeaseOK)
 	heldLease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
 
-	// Once seat 1 finishes, the next request evicts the idle v1 slot cleanly and
-	// clones fiber-3 pinned to v2!
+	// Once seat 1 finishes, the next request evicts the idle v1 slot cleanly,
+	// clones fiber-3 pinned to v2, and re-promotes direct RevisionRoot!
 	rotatedTarget := sendExtProc("").GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
 	if rotatedTarget != "rkey0000000000000000000003.fiberd:8485" {
 		t.Fatalf("after stream drained, expected fresh rotated target rkey...3, got %q", rotatedTarget)
+	}
+	repromoteDeadline := time.Now().Add(time.Second)
+	for tlsStore.Config().RevisionRoots["default/reuse-parked"] == "" {
+		if time.Now().After(repromoteDeadline) {
+			t.Fatal("RevisionRoot was not re-promoted after post-drain v2 Clone")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

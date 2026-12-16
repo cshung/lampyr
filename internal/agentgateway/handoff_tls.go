@@ -125,6 +125,7 @@ type HandoffTLSStore struct {
 	revisionEntries        map[string][]parsedPubCertEntry
 	revisionRoots          map[string]string          // "ns/rev" -> .../grant-<tag>.pem
 	confirmedRevisionRoots map[string]string          // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
+	deferredRotations      map[string][]byte          // "ns/rev" -> confirmedLeafDER awaiting replacement Clone
 	rootBundles            map[string]map[string]bool // grant-<tag>.pem -> included public cert hashes
 	certLeaves             map[string][]byte          // cert file basename -> client leaf DER (recent ring)
 	recentCertOrder        []string                   // bounded FIFO order of certLeaves keys
@@ -151,6 +152,7 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		revisionEntries:        make(map[string][]parsedPubCertEntry),
 		revisionRoots:          make(map[string]string),
 		confirmedRevisionRoots: make(map[string]string),
+		deferredRotations:      make(map[string][]byte),
 		rootBundles:            make(map[string]map[string]bool),
 		certLeaves:             make(map[string][]byte),
 		inflight:               make(map[string]bool),
@@ -228,12 +230,17 @@ func (s *HandoffTLSStore) RetainRevisions(active map[string]bool) {
 			delete(s.revisionEntries, revKey)
 		}
 	}
+	for revKey := range s.deferredRotations {
+		if !active[revKey] {
+			delete(s.deferredRotations, revKey)
+		}
+	}
 }
 
 // DeferRevisionDirectTLS temporarily removes `revKey`'s direct backendTLS root
-// binding and schedules an async reload so RenderConfig routes `revKey` over
-// the 127.0.0.1 local proxy while a shared pre-rotation reuse slot drains; the
-// next post-drain Clone automatically re-promotes `revKey` via OnHandoffPubCert.
+// binding, marks `revKey` deferred until a Fiber cloned under the confirmed
+// leaf arrives, and schedules an async reload so RenderConfig routes `revKey`
+// over the 127.0.0.1 local proxy while shared pre-rotation reuse slots drain.
 func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 	if s == nil || revKey == "" {
 		return
@@ -244,6 +251,7 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 		delete(s.revisionRoots, revKey)
 		delete(s.revisionEntries, revKey)
 	}
+	s.deferredRotations[revKey] = append([]byte(nil), s.confirmedLeafDER...)
 	onReload := s.OnReload
 	canRun := had && !s.closed && s.bgCtx.Err() == nil && onReload != nil
 	if canRun {
@@ -261,6 +269,29 @@ func (s *HandoffTLSStore) DeferRevisionDirectTLS(revKey string) {
 		defer cancel()
 		_ = onReload(ctx)
 	}()
+}
+
+// ObserveClonedHandoffFiber records a newly cloned or attached handoff Fiber's
+// public certificate, blocking re-promotion while `revKey` is draining an
+// older pre-rotation caller certificate and re-promoting once a Fiber cloned
+// under the active confirmed client leaf is observed.
+func (s *HandoffTLSStore) ObserveClonedHandoffFiber(revKey, serverPubCertPEM string, callerCert *tls.Certificate) {
+	if s == nil || serverPubCertPEM == "" {
+		return
+	}
+	s.mu.Lock()
+	_, isDeferred := s.deferredRotations[revKey]
+	hasCaller := callerCert != nil && len(callerCert.Certificate) > 0
+	matchesConfirmed := (!isDeferred && !hasCaller) || (hasCaller && bytes.Equal(callerCert.Certificate[0], s.confirmedLeafDER))
+	if !matchesConfirmed {
+		s.mu.Unlock()
+		return
+	}
+	if revKey != "" {
+		delete(s.deferredRotations, revKey)
+	}
+	s.mu.Unlock()
+	s.TriggerEnsureRevisionTrustedAsync(revKey, serverPubCertPEM)
 }
 
 // RefreshForSync refreshes the materialized client certificate from disk during
@@ -634,6 +665,12 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 	}
 
 	s.mu.Lock()
+	if revKey != "" {
+		if _, deferred := s.deferredRotations[revKey]; deferred {
+			s.mu.Unlock()
+			return nil
+		}
+	}
 	if s.isRevisionEntryConfirmedLocked(revKey, entry) {
 		if idx := slices.Index(s.order, entry.hash); idx >= 0 && idx != len(s.order)-1 {
 			s.order = append(append(s.order[:idx], s.order[idx+1:]...), entry.hash)
@@ -647,6 +684,12 @@ func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, ser
 	defer s.reloadMu.Unlock()
 
 	s.mu.Lock()
+	if revKey != "" {
+		if _, deferred := s.deferredRotations[revKey]; deferred {
+			s.mu.Unlock()
+			return nil
+		}
+	}
 	if s.isRevisionEntryConfirmedLocked(revKey, entry) {
 		if idx := slices.Index(s.order, entry.hash); idx >= 0 && idx != len(s.order)-1 {
 			s.order = append(append(s.order[:idx], s.order[idx+1:]...), entry.hash)

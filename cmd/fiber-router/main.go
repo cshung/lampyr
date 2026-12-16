@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -249,8 +250,8 @@ func main() {
 			} else {
 				handoffTLS = store
 				callerGrants.LoadClientCert = store.ConfirmedClientCertificate
-				router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string) {
-					store.TriggerEnsureRevisionTrustedAsync(namespace+"/"+revision, serverPubCertPEM)
+				router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate) {
+					store.ObserveClonedHandoffFiber(namespace+"/"+revision, serverPubCertPEM, callerCert)
 				}
 			}
 		}
