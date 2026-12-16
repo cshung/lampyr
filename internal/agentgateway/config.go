@@ -694,8 +694,11 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		routeMetaContext := map[string]any{
 			"id": fmt.Sprintf("%q", rule.ID),
 		}
+		var routeRootFile string
 		if allFiberHandoff {
-			routeMetaContext["tlsGen"] = fmt.Sprintf("%q", opts.Handoff.ID())
+			var routeTLSGen string
+			routeRootFile, routeTLSGen = opts.Handoff.RouteRootAndID(rule.Splits)
+			routeMetaContext["tlsGen"] = fmt.Sprintf("%q", routeTLSGen)
 		}
 		routePolicies := map[string]any{
 			"transformations": map[string]any{
@@ -748,7 +751,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			backendPolicies["backendTLS"] = map[string]any{
 				"cert":         opts.Handoff.CertFile,
 				"key":          opts.Handoff.KeyFile,
-				"root":         opts.Handoff.RootFile,
+				"root":         routeRootFile,
 				"insecureHost": true,
 				"alpn":         []string{},
 			}

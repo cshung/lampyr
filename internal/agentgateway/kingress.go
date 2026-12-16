@@ -539,6 +539,11 @@ func (c *Controller) Sync(ctx context.Context) error {
 	opts := c.Options
 	var stagedHandoffCfg HandoffTLSConfig
 	if c.HandoffTLS != nil {
+		activeRevs := make(map[string]bool, len(revisions))
+		for k := range revisions {
+			activeRevs[k] = true
+		}
+		c.HandoffTLS.RetainRevisions(activeRevs)
 		hcfg, hErr := c.HandoffTLS.RefreshForSync()
 		if hErr != nil {
 			log.Printf("refresh handoff client TLS: %v", hErr)

@@ -513,13 +513,14 @@ func ParseResolvConfSearch(path string) []string {
 	return out
 }
 
-// WriteAgentgatewayResolvConf writes a resolv.conf file pointing primarily at
-// nameserverIP (for example `127.0.0.1`), retaining up to two non-loopback
-// upstream fallback nameservers and `search` directives from srcPath, and
+// WriteAgentgatewayResolvConf writes a resolv.conf file pointing exclusively at
+// nameserverIP (`HandoffDNS`), retaining `search` directives from srcPath and
 // setting `ndots:1` so multi-label `<rk>.fiberd` and `*.svc.cluster.local`
-// names resolve directly without search-suffix queries.
+// names resolve directly without search-suffix queries. Upstream cluster
+// nameservers are omitted because agentgateway's Hickory resolver queries two
+// nameservers concurrently, which would race CoreDNS NXDOMAIN responses
+// against `.fiberd` lookups; `HandoffDNS` forwards all non-`.fiberd` queries.
 func WriteAgentgatewayResolvConf(srcPath, dstPath, nameserverIP string) error {
-	var fallbackNS []string
 	var searchLines []string
 	var extraOpts []string
 	if data, err := os.ReadFile(srcPath); err == nil {
@@ -534,12 +535,6 @@ func WriteAgentgatewayResolvConf(srcPath, dstPath, nameserverIP string) error {
 				continue
 			}
 			switch fields[0] {
-			case "nameserver":
-				if len(fallbackNS) < 2 {
-					if addr, aErr := netip.ParseAddr(fields[1]); aErr == nil && !addr.IsLoopback() && !addr.IsUnspecified() {
-						fallbackNS = append(fallbackNS, addr.Unmap().String())
-					}
-				}
 			case "search":
 				searchLines = append(searchLines, line)
 			case "options":
@@ -555,11 +550,6 @@ func WriteAgentgatewayResolvConf(srcPath, dstPath, nameserverIP string) error {
 	b.WriteString("nameserver ")
 	b.WriteString(strings.TrimSpace(nameserverIP))
 	b.WriteByte('\n')
-	for _, ns := range fallbackNS {
-		b.WriteString("nameserver ")
-		b.WriteString(ns)
-		b.WriteByte('\n')
-	}
 	for _, line := range searchLines {
 		b.WriteString(line)
 		b.WriteByte('\n')

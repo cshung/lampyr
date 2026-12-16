@@ -335,17 +335,19 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		}
 		fiberTarget = routingKey + handoff.Suffix + ":" + portStr
 		if s.HandoffTLS != nil {
-			rootConfirmed := serverCertPEM == "" || s.HandoffTLS.GenerationCoversRoot(matchedTLSGen, serverCertPEM)
+			splitKey := split.Namespace + "/" + split.Revision
+			rootConfirmed := s.HandoffTLS.GenerationPinsServerKey(matchedTLSGen, splitKey, lease.ServerKeySHA256, serverCertPEM)
 			callerConfirmed := s.HandoffTLS.GenerationCoversCallerCert(matchedTLSGen, lease.CallerCert)
 			if !rootConfirmed || !callerConfirmed {
 				if s.HandoffTLS.HasBridge() && s.HandoffDNS != nil {
-					if !s.HandoffTLS.IsTrustedConfirmed(serverCertPEM) {
-						s.HandoffTLS.TriggerEnsureTrustedAsync(serverCertPEM)
+					if !rootConfirmed && serverCertPEM != "" {
+						s.HandoffTLS.TriggerEnsureRevisionTrustedAsync(splitKey, lease.ServerKeySHA256, serverCertPEM)
 					}
 					if !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
 						s.HandoffTLS.TriggerSyncClientCertAsync()
 					}
-					brKey, brHost, brPort, brErr := s.HandoffTLS.IssueBridgeTicket(
+					brKey, brHost, brPort, brErr := s.HandoffTLS.IssueBridgeTicketForRoute(
+						matchedTLSGen,
 						endpointHostPort,
 						routingKey,
 						lease.ServerKeySHA256,
@@ -369,7 +371,11 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 						}
 					}
 					if !rootConfirmed {
-						if tlsErr := s.HandoffTLS.EnsureTrusted(reqCtx, serverCertPEM); tlsErr != nil {
+						if serverCertPEM == "" {
+							recordedStatus = http.StatusServiceUnavailable
+							return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS certificate unavailable\n", "1"))
+						}
+						if tlsErr := s.HandoffTLS.EnsureRevisionTrusted(reqCtx, splitKey, lease.ServerKeySHA256, serverCertPEM); tlsErr != nil {
 							if reqCtx.Err() != nil {
 								recordedStatus = 499
 								outcome = cancelOutcome(lease)

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"os"
@@ -31,24 +32,28 @@ import (
 )
 
 const (
-	maxRetainedHandoffRoots = 512
-	maxParsedCertCache      = 2048
-	maxBridgeTickets        = 1024
-	minBridgeTicketHold     = 30 * time.Second
-	trustConfirmGrace       = 500 * time.Millisecond
+	maxRetainedHandoffRoots    = 512
+	maxPerRevisionHandoffRoots = 8
+	maxParsedCertCache         = 2048
+	maxRecentClientLeaves      = 8
+	maxBridgeTickets           = 1024
+	minBridgeTicketHold        = 30 * time.Second
+	trustConfirmGrace          = 500 * time.Millisecond
 )
 
 type parsedCertEntry struct {
 	canonical string
 	hash      string
+	keyPin    string
 }
 
 type handoffBridgeTicket struct {
-	endpointHostPort string
-	routingKey       string
-	serverKeySHA256  string
-	callerCert       *tls.Certificate
-	expiresAt        time.Time
+	endpointHostPort  string
+	routingKey        string
+	serverKeySHA256   string
+	downstreamLeafDER []byte
+	callerCert        *tls.Certificate
+	expiresAt         time.Time
 }
 
 // HandoffBridgeDialFunc dials a verified HANDOFF Fiber over TLS 1.3 mTLS.
@@ -58,18 +63,19 @@ type HandoffBridgeDialFunc func(
 	callerCert *tls.Certificate,
 ) (net.Conn, error)
 
-// HandoffTLSConfig names the client mTLS keypair and server root bundle files
-// rendered onto agentgateway's `backendTLS` policy for HANDOFF routes.
+// HandoffTLSConfig names the client mTLS keypair, bootstrap bridge root, and
+// per-Revision grant root files rendered onto agentgateway's `backendTLS`
+// policy for HANDOFF routes.
 type HandoffTLSConfig struct {
-	CertFile   string
-	KeyFile    string
-	RootFile   string
-	DNSEnabled bool
+	CertFile      string
+	KeyFile       string
+	RootFile      string
+	RevisionRoots map[string]string
+	DNSEnabled    bool
 }
 
 // ID returns the compact content-addressed identifier (`<certBase>|<rootBase>`)
-// embedded in a route's `lampyr.route` metadataContext so ExtProcServer can
-// verify the exact backendTLS bundle compiled into the matched route.
+// for the bootstrap root bundle.
 func (c HandoffTLSConfig) ID() string {
 	if c.CertFile == "" || c.RootFile == "" {
 		return ""
@@ -77,8 +83,42 @@ func (c HandoffTLSConfig) ID() string {
 	return filepath.Base(c.CertFile) + "|" + filepath.Base(c.RootFile)
 }
 
+// RouteRootAndID selects the single-grant `backendTLS.root` bundle when every
+// Fiber split in `splits` shares the same materialized grant certificate, and
+// falls back to `c.RootFile` (the bootstrap bridge-only root) otherwise so no
+// backend ever trusts multiple grants' server keys simultaneously.
+func (c HandoffTLSConfig) RouteRootAndID(splits []WeightedSplit) (rootFile, tlsGen string) {
+	var singleGrantRoot string
+	sawFiberSplit := false
+	for _, split := range splits {
+		if split.ServiceHost != "" {
+			continue
+		}
+		revRoot := c.RevisionRoots[split.Namespace+"/"+split.Revision]
+		if revRoot == "" {
+			singleGrantRoot = ""
+			break
+		}
+		if !sawFiberSplit {
+			singleGrantRoot = revRoot
+			sawFiberSplit = true
+		} else if revRoot != singleGrantRoot {
+			singleGrantRoot = ""
+			break
+		}
+	}
+	chosenRoot := singleGrantRoot
+	if chosenRoot == "" {
+		chosenRoot = c.RootFile
+	}
+	if c.CertFile == "" || chosenRoot == "" {
+		return chosenRoot, ""
+	}
+	return chosenRoot, filepath.Base(c.CertFile) + "|" + filepath.Base(chosenRoot)
+}
+
 // HandoffTLSStore materializes the gateway's client mTLS keypair (`0600`) and
-// active grant `*.fiberd` server certificates into content-addressed files in a
+// per-grant `*.fiberd` server certificates into content-addressed files in a
 // directory shared with agentgateway, invoking OnReload when a newly discovered
 // server certificate or rotated client leaf must be loaded before upstream dial.
 type HandoffTLSStore struct {
@@ -91,26 +131,33 @@ type HandoffTLSStore struct {
 	bgCancel   context.CancelFunc
 	OnReload   func(context.Context) error
 
-	mu               sync.RWMutex
-	reloadMu         sync.Mutex
-	closed           bool
-	clientSyncFlight bool
-	certPath         string
-	keyPath          string
-	rootPath         string
-	confirmedCert    string
-	confirmedKey     string
-	confirmedRoot    string
-	clientLeafDER    []byte
-	confirmedLeafDER []byte
-	confirmedLeafAt  time.Time
-	order            []string                   // LRU hash order (oldest -> most recent)
-	pems             map[string]string          // content hash -> trimmed PEM
-	confirmedAt      map[string]time.Time       // content hash -> time confirmed in agentgateway
-	rootBundles      map[string]map[string]bool // root file basename -> included cert hashes
-	certLeaves       map[string][]byte          // cert file basename -> client leaf DER
-	inflight         map[string]bool            // content hash -> async EnsureTrusted running
-	pemCache         map[string]parsedCertEntry // raw PEM -> parsed canonical + hash
+	mu                     sync.RWMutex
+	reloadMu               sync.Mutex
+	closed                 bool
+	clientSyncFlight       bool
+	certPath               string
+	keyPath                string
+	rootPath               string
+	confirmedCert          string
+	confirmedKey           string
+	confirmedRoot          string
+	clientLeafDER          []byte
+	confirmedLeafDER       []byte
+	confirmedLeafAt        time.Time
+	order                  []string                   // LRU hash order (oldest -> most recent)
+	pems                   map[string]string          // content hash -> trimmed PEM
+	pemPins                map[string]string          // content hash -> serverKeySHA256
+	confirmedAt            map[string]time.Time       // content hash -> time confirmed in agentgateway
+	confirmedPins          map[string]bool            // serverKeySHA256 -> confirmed (for revKey=="" callers)
+	grantRootPins          map[string]map[string]bool // grant-<tag>.pem -> included serverKeySHA256 pins
+	revisionEntries        map[string][]parsedCertEntry
+	revisionRoots          map[string]string          // "ns/rev" -> .../grant-<tag>.pem
+	confirmedRevisionRoots map[string]string          // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
+	rootBundles            map[string]map[string]bool // root file basename -> included cert hashes
+	certLeaves             map[string][]byte          // cert file basename -> client leaf DER (recent ring)
+	recentCertOrder        []string                   // bounded FIFO order of certLeaves keys
+	inflight               map[string]bool            // async EnsureRevisionTrusted key -> running
+	pemCache               map[string]parsedCertEntry // raw PEM -> parsed canonical + hash + keyPin
 
 	bridgeMu    sync.Mutex
 	bridgeLis   net.Listener
@@ -123,7 +170,7 @@ type HandoffTLSStore struct {
 }
 
 // NewHandoffTLSStore initializes `dir` with content-addressed client keypair
-// (`0600`) and server roots bundle files from `srcCertFile` and `srcKeyFile`.
+// (`0600`) and bootstrap bridge root bundle files from `srcCertFile` and `srcKeyFile`.
 func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("handoff TLS directory is required")
@@ -134,20 +181,26 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &HandoffTLSStore{
-		dir:         dir,
-		srcCert:     srcCertFile,
-		srcKey:      srcKeyFile,
-		anchorPEM:   anchorPEM,
-		bridgeCert:  bridgeCert,
-		bgCtx:       bgCtx,
-		bgCancel:    bgCancel,
-		pems:        make(map[string]string),
-		confirmedAt: make(map[string]time.Time),
-		rootBundles: make(map[string]map[string]bool),
-		certLeaves:  make(map[string][]byte),
-		inflight:    make(map[string]bool),
-		pemCache:    make(map[string]parsedCertEntry),
-		tickets:     make(map[string]handoffBridgeTicket),
+		dir:                    dir,
+		srcCert:                srcCertFile,
+		srcKey:                 srcKeyFile,
+		anchorPEM:              anchorPEM,
+		bridgeCert:             bridgeCert,
+		bgCtx:                  bgCtx,
+		bgCancel:               bgCancel,
+		pems:                   make(map[string]string),
+		pemPins:                make(map[string]string),
+		confirmedAt:            make(map[string]time.Time),
+		confirmedPins:          make(map[string]bool),
+		grantRootPins:          make(map[string]map[string]bool),
+		revisionEntries:        make(map[string][]parsedCertEntry),
+		revisionRoots:          make(map[string]string),
+		confirmedRevisionRoots: make(map[string]string),
+		rootBundles:            make(map[string]map[string]bool),
+		certLeaves:             make(map[string][]byte),
+		inflight:               make(map[string]bool),
+		pemCache:               make(map[string]parsedCertEntry),
+		tickets:                make(map[string]handoffBridgeTicket),
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		bgCancel()
@@ -157,7 +210,7 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 		bgCancel()
 		return nil, err
 	}
-	if err := s.writeRootsBundleLocked(); err != nil {
+	if err := s.writeBootstrapRootLocked(); err != nil {
 		bgCancel()
 		return nil, err
 	}
@@ -169,6 +222,15 @@ func NewHandoffTLSStore(dir, srcCertFile, srcKeyFile string) (*HandoffTLSStore, 
 	return s, nil
 }
 
+func (s *HandoffTLSStore) configLocked() HandoffTLSConfig {
+	return HandoffTLSConfig{
+		CertFile:      s.certPath,
+		KeyFile:       s.keyPath,
+		RootFile:      s.rootPath,
+		RevisionRoots: maps.Clone(s.revisionRoots),
+	}
+}
+
 // Config returns the current content-addressed file paths to pass to
 // ConfigOptions.Handoff.
 func (s *HandoffTLSStore) Config() HandoffTLSConfig {
@@ -177,10 +239,23 @@ func (s *HandoffTLSStore) Config() HandoffTLSConfig {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return HandoffTLSConfig{
-		CertFile: s.certPath,
-		KeyFile:  s.keyPath,
-		RootFile: s.rootPath,
+	return s.configLocked()
+}
+
+// RetainRevisions drops `RevisionRoots` bindings for Revisions that are no
+// longer active or retained so their per-Revision grant root files can be
+// pruned once the next generation confirms.
+func (s *HandoffTLSStore) RetainRevisions(active map[string]bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for revKey := range s.revisionRoots {
+		if !active[revKey] {
+			delete(s.revisionRoots, revKey)
+			delete(s.revisionEntries, revKey)
+		}
 	}
 }
 
@@ -194,27 +269,22 @@ func (s *HandoffTLSStore) RefreshForSync() (HandoffTLSConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.refreshClientPairLocked()
-	cfg := HandoffTLSConfig{
-		CertFile: s.certPath,
-		KeyFile:  s.keyPath,
-		RootFile: s.rootPath,
-	}
-	return cfg, err
+	return s.configLocked(), err
 }
 
 // MarkGenerationConfirmed records `cfg` as active in agentgateway and atomically
 // prunes retired content-addressed files from `dir` under `s.mu` so concurrent
-// EnsureTrusted/RefreshForSync writes are never removed.
+// EnsureRevisionTrusted/RefreshForSync writes are never removed.
 func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cfg.CertFile != "" {
+	if cfg.CertFile != "" && cfg.CertFile == s.certPath {
 		prevCert := s.confirmedCert
 		s.confirmedCert = cfg.CertFile
-		if cfg.CertFile == s.certPath && !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER) {
+		if !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER) {
 			s.confirmedLeafDER = append([]byte(nil), s.clientLeafDER...)
 			if prevCert == "" {
 				s.confirmedLeafAt = time.Now().Add(-time.Hour)
@@ -223,11 +293,20 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 			}
 		}
 	}
-	if cfg.KeyFile != "" {
+	if cfg.KeyFile != "" && cfg.KeyFile == s.keyPath {
 		s.confirmedKey = cfg.KeyFile
 	}
-	if cfg.RootFile != "" {
+	if cfg.RootFile != "" && cfg.RootFile == s.rootPath {
 		s.confirmedRoot = cfg.RootFile
+	}
+	if cfg.RevisionRoots != nil {
+		nextConfirmed := make(map[string]string, len(cfg.RevisionRoots))
+		for revKey, grantPath := range cfg.RevisionRoots {
+			if cur, ok := s.revisionRoots[revKey]; ok && cur != "" {
+				nextConfirmed[revKey] = grantPath
+			}
+		}
+		s.confirmedRevisionRoots = nextConfirmed
 	}
 	keep := map[string]bool{
 		filepath.Base(s.certPath):      true,
@@ -237,13 +316,52 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 		filepath.Base(s.confirmedKey):  true,
 		filepath.Base(s.confirmedRoot): true,
 	}
+	for _, grantPath := range s.revisionRoots {
+		if grantPath != "" {
+			keep[filepath.Base(grantPath)] = true
+		}
+	}
+	for _, grantPath := range s.confirmedRevisionRoots {
+		if grantPath != "" {
+			keep[filepath.Base(grantPath)] = true
+		}
+	}
 	for rb := range s.rootBundles {
 		if !keep[rb] {
 			delete(s.rootBundles, rb)
 		}
 	}
+	for rb := range s.grantRootPins {
+		if !keep[rb] {
+			delete(s.grantRootPins, rb)
+		}
+	}
+	keepPins := make(map[string]bool, len(s.pemPins))
+	for _, pins := range s.grantRootPins {
+		for pin := range pins {
+			keepPins[pin] = true
+		}
+	}
+	for _, pin := range s.pemPins {
+		keepPins[pin] = true
+	}
+	for pin := range s.confirmedPins {
+		if !keepPins[pin] {
+			delete(s.confirmedPins, pin)
+		}
+	}
+	keepLeaves := make(map[string]bool, len(s.recentCertOrder)+2)
+	if s.certPath != "" {
+		keepLeaves[filepath.Base(s.certPath)] = true
+	}
+	if s.confirmedCert != "" {
+		keepLeaves[filepath.Base(s.confirmedCert)] = true
+	}
+	for _, cb := range s.recentCertOrder {
+		keepLeaves[cb] = true
+	}
 	for cb := range s.certLeaves {
-		if !keep[cb] {
+		if !keepLeaves[cb] {
 			delete(s.certLeaves, cb)
 		}
 	}
@@ -339,7 +457,7 @@ func (s *HandoffTLSStore) SyncClientCert(ctx context.Context) error {
 	s.mu.Lock()
 	changed, err := s.refreshClientPairLocked()
 	needsConfirm := changed || s.confirmedCert != s.certPath || !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER)
-	cfg := HandoffTLSConfig{CertFile: s.certPath, KeyFile: s.keyPath, RootFile: s.rootPath}
+	cfg := s.configLocked()
 	onReload := s.OnReload
 	s.mu.Unlock()
 	if err != nil || !needsConfirm {
@@ -361,11 +479,11 @@ func (s *HandoffTLSStore) resolveCertEntry(serverCertPEM string) (parsedCertEntr
 	if ok {
 		return cached, nil
 	}
-	canonical, hash, err := normalizeCertPEM(serverCertPEM)
+	canonical, hash, keyPin, err := normalizeCertPEM(serverCertPEM)
 	if err != nil {
 		return parsedCertEntry{}, err
 	}
-	entry := parsedCertEntry{canonical: canonical, hash: hash}
+	entry := parsedCertEntry{canonical: canonical, hash: hash, keyPin: keyPin}
 	s.mu.Lock()
 	if len(s.pemCache) >= maxParsedCertCache {
 		clear(s.pemCache)
@@ -375,15 +493,27 @@ func (s *HandoffTLSStore) resolveCertEntry(serverCertPEM string) (parsedCertEntr
 	return entry, nil
 }
 
-// GenerationCoversRoot reports whether the backendTLS bundle compiled into a
+// GenerationPinsServerKey reports whether the backendTLS bundle compiled into a
 // matched route (`matchedTLSGen` = `<certBase>|<rootBase>`, or empty in direct
-// unit tests) contains `serverCertPEM`.
-func (s *HandoffTLSStore) GenerationCoversRoot(matchedTLSGen, serverCertPEM string) bool {
-	if s == nil || serverCertPEM == "" {
+// unit tests) exclusively pins `serverKeySHA256` (and `serverCertPEM` when
+// non-empty).
+func (s *HandoffTLSStore) GenerationPinsServerKey(matchedTLSGen, revKey, serverKeySHA256, serverCertPEM string) bool {
+	if s == nil {
 		return true
 	}
-	entry, err := s.resolveCertEntry(serverCertPEM)
-	if err != nil {
+	if serverCertPEM != "" {
+		entry, err := s.resolveCertEntry(serverCertPEM)
+		if err != nil {
+			return false
+		}
+		if serverKeySHA256 != "" && entry.keyPin != serverKeySHA256 {
+			return false
+		}
+		if serverKeySHA256 == "" {
+			serverKeySHA256 = entry.keyPin
+		}
+	}
+	if serverKeySHA256 == "" {
 		return false
 	}
 	if matchedTLSGen != "" {
@@ -392,14 +522,29 @@ func (s *HandoffTLSStore) GenerationCoversRoot(matchedTLSGen, serverCertPEM stri
 			return false
 		}
 		s.mu.RLock()
-		covered := s.rootBundles[rootBase][entry.hash]
+		pinned := s.grantRootPins[rootBase][serverKeySHA256]
 		s.mu.RUnlock()
-		return covered
+		return pinned
 	}
 	s.mu.RLock()
-	_, ok := s.confirmedAt[entry.hash]
+	var confirmed bool
+	if revKey != "" {
+		confirmed = s.grantRootPins[filepath.Base(s.confirmedRevisionRoots[revKey])][serverKeySHA256]
+	} else {
+		confirmed = s.confirmedPins[serverKeySHA256]
+	}
 	s.mu.RUnlock()
-	return ok
+	return confirmed
+}
+
+// GenerationCoversRoot reports whether the backendTLS bundle compiled into a
+// matched route (`matchedTLSGen` = `<certBase>|<rootBase>`, or empty in direct
+// unit tests) exclusively pins `serverCertPEM`'s public key.
+func (s *HandoffTLSStore) GenerationCoversRoot(matchedTLSGen, serverCertPEM string) bool {
+	if s == nil || serverCertPEM == "" {
+		return true
+	}
+	return s.GenerationPinsServerKey(matchedTLSGen, "", "", serverCertPEM)
 }
 
 // GenerationCoversCallerCert reports whether the client leaf compiled into a
@@ -461,23 +606,40 @@ func (s *HandoffTLSStore) IsTrustedConfirmedAt(serverCertPEM string, reqArrived 
 }
 
 // TriggerEnsureTrustedAsync starts a singleflight background EnsureTrusted
-// reload for `serverCertPEM` so cold requests on a newly discovered Home Pod
-// can complete immediately via the bootstrap TLS bridge while agentgateway
-// loads the updated root bundle for all subsequent requests.
+// reload for `serverCertPEM`.
 func (s *HandoffTLSStore) TriggerEnsureTrustedAsync(serverCertPEM string) {
-	if s == nil {
+	s.TriggerEnsureRevisionTrustedAsync("", "", serverCertPEM)
+}
+
+// TriggerEnsureRevisionTrustedAsync starts a singleflight background
+// EnsureRevisionTrusted reload for `(revKey, serverKeySHA256, serverCertPEM)`
+// so cold requests on a newly discovered Home Pod complete immediately via the
+// bootstrap TLS bridge while agentgateway loads that Revision's isolated grant
+// root bundle for all subsequent zero-loopback requests.
+func (s *HandoffTLSStore) TriggerEnsureRevisionTrustedAsync(revKey, serverKeySHA256, serverCertPEM string) {
+	if s == nil || serverCertPEM == "" {
 		return
 	}
 	entry, err := s.resolveCertEntry(serverCertPEM)
 	if err != nil {
 		return
 	}
+	if serverKeySHA256 != "" && entry.keyPin != serverKeySHA256 {
+		return
+	}
+	flightKey := revKey + "|" + entry.keyPin
 	s.mu.Lock()
-	if _, confirmed := s.confirmedAt[entry.hash]; confirmed || s.closed || s.inflight[entry.hash] || s.bgCtx.Err() != nil {
+	var alreadyConfirmed bool
+	if revKey != "" {
+		alreadyConfirmed = s.grantRootPins[filepath.Base(s.confirmedRevisionRoots[revKey])][entry.keyPin]
+	} else {
+		alreadyConfirmed = s.confirmedPins[entry.keyPin]
+	}
+	if alreadyConfirmed || s.closed || s.inflight[flightKey] || s.bgCtx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
-	s.inflight[entry.hash] = true
+	s.inflight[flightKey] = true
 	s.bgWG.Add(1)
 	s.mu.Unlock()
 
@@ -485,12 +647,12 @@ func (s *HandoffTLSStore) TriggerEnsureTrustedAsync(serverCertPEM string) {
 		defer s.bgWG.Done()
 		defer func() {
 			s.mu.Lock()
-			delete(s.inflight, entry.hash)
+			delete(s.inflight, flightKey)
 			s.mu.Unlock()
 		}()
 		ctx, cancel := context.WithTimeout(s.bgCtx, 15*time.Second)
 		defer cancel()
-		_ = s.EnsureTrusted(ctx, serverCertPEM)
+		_ = s.EnsureRevisionTrusted(ctx, revKey, serverKeySHA256, serverCertPEM)
 	}()
 }
 
@@ -574,9 +736,40 @@ func (s *HandoffTLSStore) Close() error {
 	return err
 }
 
+// IssueBridgeTicketForRoute registers a one-shot SNI routing key on the
+// bootstrap TLS bridge for a request matched on `matchedTLSGen`, binding the
+// matched generation's downstream client leaf separately from the upstream
+// Fiber `callerCert`.
+func (s *HandoffTLSStore) IssueBridgeTicketForRoute(
+	matchedTLSGen, endpointHostPort, routingKey, serverKeySHA256 string,
+	callerCert *tls.Certificate,
+	until time.Time,
+) (bridgeKey, bridgeHost, bridgePort string, err error) {
+	var downstreamLeaf []byte
+	if matchedTLSGen != "" {
+		if certBase, _, ok := strings.Cut(matchedTLSGen, "|"); ok && certBase != "" {
+			s.mu.RLock()
+			if leaf, exists := s.certLeaves[certBase]; exists {
+				downstreamLeaf = append([]byte(nil), leaf...)
+			}
+			s.mu.RUnlock()
+		}
+	}
+	return s.issueBridgeTicketInternal(downstreamLeaf, endpointHostPort, routingKey, serverKeySHA256, callerCert, until)
+}
+
 // IssueBridgeTicket registers a one-shot SNI routing key on the bootstrap TLS
 // bridge forwarding to `endpointHostPort` with pinned `serverKeySHA256`.
 func (s *HandoffTLSStore) IssueBridgeTicket(
+	endpointHostPort, routingKey, serverKeySHA256 string,
+	callerCert *tls.Certificate,
+	until time.Time,
+) (bridgeKey, bridgeHost, bridgePort string, err error) {
+	return s.issueBridgeTicketInternal(nil, endpointHostPort, routingKey, serverKeySHA256, callerCert, until)
+}
+
+func (s *HandoffTLSStore) issueBridgeTicketInternal(
+	downstreamLeafDER []byte,
 	endpointHostPort, routingKey, serverKeySHA256 string,
 	callerCert *tls.Certificate,
 	until time.Time,
@@ -607,11 +800,12 @@ func (s *HandoffTLSStore) IssueBridgeTicket(
 		return "", "", "", errors.New("handoff TLS bridge ticket table is full")
 	}
 	s.tickets[bridgeKey] = handoffBridgeTicket{
-		endpointHostPort: endpointHostPort,
-		routingKey:       routingKey,
-		serverKeySHA256:  serverKeySHA256,
-		callerCert:       callerCert,
-		expiresAt:        until,
+		endpointHostPort:  endpointHostPort,
+		routingKey:        routingKey,
+		serverKeySHA256:   serverKeySHA256,
+		downstreamLeafDER: downstreamLeafDER,
+		callerCert:        callerCert,
+		expiresAt:         until,
 	}
 	return bridgeKey, s.bridgeHost, s.bridgePort, nil
 }
@@ -662,6 +856,10 @@ func (s *HandoffTLSStore) serveBridge(lis net.Listener, dial HandoffBridgeDialFu
 				VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 					if len(rawCerts) == 0 {
 						return errors.New("missing client certificate")
+					}
+					if hasTicket && len(matchedTicket.downstreamLeafDER) > 0 &&
+						bytes.Equal(rawCerts[0], matchedTicket.downstreamLeafDER) {
+						return nil
 					}
 					s.mu.RLock()
 					matchesStore := bytes.Equal(rawCerts[0], s.confirmedLeafDER) || bytes.Equal(rawCerts[0], s.clientLeafDER)
@@ -751,10 +949,24 @@ func nonLoopbackIP() (string, error) {
 	return "", errors.New("no non-loopback interface address found for handoff TLS bridge")
 }
 
-// EnsureTrusted ensures `serverCertPEM` is present in the active roots bundle
-// and confirmed loaded by agentgateway before ExtProc releases the request to
-// dial upstream.
+// EnsureTrusted ensures `serverCertPEM` is materialized in an isolated grant
+// root bundle and confirmed loaded by agentgateway.
 func (s *HandoffTLSStore) EnsureTrusted(ctx context.Context, serverCertPEM string) error {
+	return s.EnsureRevisionTrusted(ctx, "", "", serverCertPEM)
+}
+
+func (s *HandoffTLSStore) isRevisionEntryConfirmedLocked(revKey string, entry parsedCertEntry) bool {
+	if revKey != "" {
+		return s.grantRootPins[filepath.Base(s.confirmedRevisionRoots[revKey])][entry.keyPin]
+	}
+	return s.confirmedPins[entry.keyPin]
+}
+
+// EnsureRevisionTrusted materializes an isolated per-Revision grant root
+// bundle (`grant-<tag>.pem`, holding only the bootstrap bridge anchor and
+// `revKey`'s active Home Pod server certificates), verifies `serverKeySHA256`,
+// and waits for `OnReload` confirmation before returning.
+func (s *HandoffTLSStore) EnsureRevisionTrusted(ctx context.Context, revKey, serverKeySHA256, serverCertPEM string) error {
 	if s == nil {
 		return nil
 	}
@@ -762,10 +974,12 @@ func (s *HandoffTLSStore) EnsureTrusted(ctx context.Context, serverCertPEM strin
 	if err != nil {
 		return err
 	}
+	if serverKeySHA256 != "" && entry.keyPin != serverKeySHA256 {
+		return fmt.Errorf("handoff server certificate pin %s does not match expected %s", entry.keyPin, serverKeySHA256)
+	}
 
 	s.mu.Lock()
-	if _, already := s.confirmedAt[entry.hash]; already {
-		// Touch LRU position on hit.
+	if s.isRevisionEntryConfirmedLocked(revKey, entry) {
 		if idx := slices.Index(s.order, entry.hash); idx >= 0 && idx != len(s.order)-1 {
 			s.order = append(append(s.order[:idx], s.order[idx+1:]...), entry.hash)
 		}
@@ -778,7 +992,7 @@ func (s *HandoffTLSStore) EnsureTrusted(ctx context.Context, serverCertPEM strin
 	defer s.reloadMu.Unlock()
 
 	s.mu.Lock()
-	if _, already := s.confirmedAt[entry.hash]; already {
+	if s.isRevisionEntryConfirmedLocked(revKey, entry) {
 		if idx := slices.Index(s.order, entry.hash); idx >= 0 && idx != len(s.order)-1 {
 			s.order = append(append(s.order[:idx], s.order[idx+1:]...), entry.hash)
 		}
@@ -793,15 +1007,40 @@ func (s *HandoffTLSStore) EnsureTrusted(ctx context.Context, serverCertPEM strin
 		if len(s.order) >= maxRetainedHandoffRoots {
 			oldest := s.order[0]
 			s.order = s.order[1:]
+			oldPin := s.pemPins[oldest]
 			delete(s.pems, oldest)
+			delete(s.pemPins, oldest)
 			delete(s.confirmedAt, oldest)
+			if oldPin != "" {
+				stillUsed := false
+				for _, pins := range s.grantRootPins {
+					if pins[oldPin] {
+						stillUsed = true
+						break
+					}
+				}
+				if !stillUsed {
+					for _, p := range s.pemPins {
+						if p == oldPin {
+							stillUsed = true
+							break
+						}
+					}
+				}
+				if !stillUsed {
+					delete(s.confirmedPins, oldPin)
+				}
+			}
 		}
 		s.order = append(s.order, entry.hash)
 		s.pems[entry.hash] = entry.canonical
+		s.pemPins[entry.hash] = entry.keyPin
 	}
-	writeErr := s.writeRootsBundleLocked()
-	cfg := HandoffTLSConfig{CertFile: s.certPath, KeyFile: s.keyPath, RootFile: s.rootPath}
-	toConfirm := append([]string(nil), s.order...)
+	grantPath, writeErr := s.writeRevisionRootLocked(revKey, entry)
+	if writeErr == nil && revKey != "" {
+		s.revisionRoots[revKey] = grantPath
+	}
+	cfg := s.configLocked()
 	onReload := s.OnReload
 	s.mu.Unlock()
 	if writeErr != nil {
@@ -817,12 +1056,15 @@ func (s *HandoffTLSStore) EnsureTrusted(ctx context.Context, serverCertPEM strin
 	}
 
 	s.mu.Lock()
-	for _, h := range toConfirm {
-		if _, stillPresent := s.pems[h]; stillPresent {
-			if _, had := s.confirmedAt[h]; !had {
-				s.confirmedAt[h] = confirmStamp
-			}
+	if _, stillPresent := s.pems[entry.hash]; stillPresent {
+		if _, had := s.confirmedAt[entry.hash]; !had {
+			s.confirmedAt[entry.hash] = confirmStamp
 		}
+		s.confirmedPins[entry.keyPin] = true
+	}
+	if revKey != "" && s.revisionRoots[revKey] == grantPath {
+		s.confirmedRevisionRoots[revKey] = grantPath
+		s.confirmedPins[entry.keyPin] = true
 	}
 	s.mu.Unlock()
 	s.MarkGenerationConfirmed(cfg)
@@ -863,54 +1105,89 @@ func (s *HandoffTLSStore) refreshClientPairLocked() (bool, error) {
 	if s.certLeaves == nil {
 		s.certLeaves = make(map[string][]byte)
 	}
-	s.certLeaves[filepath.Base(nextCert)] = append([]byte(nil), pair.Certificate[0]...)
+	certBase := filepath.Base(nextCert)
+	s.certLeaves[certBase] = append([]byte(nil), pair.Certificate[0]...)
+	if idx := slices.Index(s.recentCertOrder, certBase); idx >= 0 {
+		s.recentCertOrder = append(append(s.recentCertOrder[:idx], s.recentCertOrder[idx+1:]...), certBase)
+	} else {
+		for len(s.recentCertOrder) >= maxRecentClientLeaves {
+			evict := s.recentCertOrder[0]
+			s.recentCertOrder = s.recentCertOrder[1:]
+			if evict != filepath.Base(s.confirmedCert) {
+				delete(s.certLeaves, evict)
+			}
+		}
+		s.recentCertOrder = append(s.recentCertOrder, certBase)
+	}
 	return leafChanged, nil
 }
 
-func (s *HandoffTLSStore) writeRootsBundleLocked() error {
-	bundle := s.renderBundleLocked()
-	sum := sha256.Sum256([]byte(bundle))
+func (s *HandoffTLSStore) writeBootstrapRootLocked() error {
+	sum := sha256.Sum256([]byte(s.anchorPEM))
 	tag := hex.EncodeToString(sum[:8])
 	nextRoot := filepath.Join(s.dir, "roots-"+tag+".pem")
-	if _, err := writeAtomicMode(nextRoot, []byte(bundle), 0o644, 0o755); err != nil {
-		return fmt.Errorf("write handoff roots bundle: %w", err)
+	if _, err := writeAtomicMode(nextRoot, []byte(s.anchorPEM), 0o644, 0o755); err != nil {
+		return fmt.Errorf("write handoff bootstrap root: %w", err)
 	}
 	s.rootPath = nextRoot
-	if s.rootBundles == nil {
-		s.rootBundles = make(map[string]map[string]bool)
-	}
-	members := make(map[string]bool, len(s.order))
-	for _, h := range s.order {
-		if _, ok := s.pems[h]; ok {
-			members[h] = true
-		}
-	}
-	s.rootBundles[filepath.Base(nextRoot)] = members
 	return nil
 }
 
-func (s *HandoffTLSStore) renderBundleLocked() string {
+func (s *HandoffTLSStore) writeRevisionRootLocked(revKey string, entry parsedCertEntry) (string, error) {
+	entries := []parsedCertEntry{entry}
+	if revKey != "" {
+		cur := s.revisionEntries[revKey]
+		found := false
+		for i, existing := range cur {
+			if existing.keyPin == entry.keyPin {
+				cur = append(append(cur[:i], cur[i+1:]...), entry)
+				found = true
+				break
+			}
+		}
+		if !found {
+			if len(cur) >= maxPerRevisionHandoffRoots {
+				cur = cur[1:]
+			}
+			cur = append(cur, entry)
+		}
+		s.revisionEntries[revKey] = cur
+		entries = cur
+	}
 	var b strings.Builder
 	b.WriteString(s.anchorPEM)
-	for _, h := range s.order {
-		if pemStr, ok := s.pems[h]; ok {
-			b.WriteString(pemStr)
-		}
+	pins := make(map[string]bool, len(entries))
+	hashes := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		b.WriteString(e.canonical)
+		pins[e.keyPin] = true
+		hashes[e.hash] = true
 	}
-	return b.String()
+	bundle := b.String()
+	sum := sha256.Sum256([]byte(bundle))
+	tag := hex.EncodeToString(sum[:8])
+	grantRoot := filepath.Join(s.dir, "grant-"+tag+".pem")
+	if _, err := writeAtomicMode(grantRoot, []byte(bundle), 0o644, 0o755); err != nil {
+		return "", fmt.Errorf("write handoff grant root: %w", err)
+	}
+	base := filepath.Base(grantRoot)
+	s.grantRootPins[base] = pins
+	s.rootBundles[base] = hashes
+	return grantRoot, nil
 }
 
-func normalizeCertPEM(raw string) (string, string, error) {
+func normalizeCertPEM(raw string) (string, string, string, error) {
 	block, _ := pem.Decode([]byte(raw))
 	if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 {
-		return "", "", errors.New("handoff server certificate PEM is invalid")
+		return "", "", "", errors.New("handoff server certificate PEM is invalid")
 	}
-	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		return "", "", fmt.Errorf("parse handoff server certificate: %w", err)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", "", "", fmt.Errorf("parse handoff server certificate: %w", err)
 	}
 	canonical := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes}))
 	sum := sha256.Sum256(block.Bytes)
-	return canonical, hex.EncodeToString(sum[:16]), nil
+	return canonical, hex.EncodeToString(sum[:16]), handoff.KeyPin(cert.RawSubjectPublicKeyInfo), nil
 }
 
 func generateBridgeIdentity() (string, tls.Certificate, error) {

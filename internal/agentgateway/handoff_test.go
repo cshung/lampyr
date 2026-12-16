@@ -4,6 +4,7 @@
 package agentgateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -294,10 +295,10 @@ func TestHandoffDNSUDPAndTCPAndUpstreamForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(rewritten), "nameserver 127.0.0.1\n") ||
-		!strings.Contains(string(rewritten), "nameserver 10.96.0.10\n") ||
+		strings.Contains(string(rewritten), "10.96.0.10") ||
 		!strings.Contains(string(rewritten), "search lampyr-system.svc.cluster.local") ||
 		!strings.Contains(string(rewritten), "options ndots:1 timeout:2\n") {
-		t.Fatalf("unexpected rewritten resolv.conf:\n%s", rewritten)
+		t.Fatalf("unexpected rewritten resolv.conf (must omit upstream nameserver so Hickory does not race NXDOMAIN):\n%s", rewritten)
 	}
 }
 
@@ -1126,3 +1127,188 @@ func TestExtProcValidatesMatchedRouteTLSGenInsteadOfWallClock(t *testing.T) {
 		t.Fatalf("request on stale route tlsGen=%q bypassed bridge with direct target %q", oldTLSGen, gotTarget)
 	}
 }
+
+func TestHandoffBridgeAcceptsPreviousRouteDownstreamLeafAndIsolatesPerGrantRoot(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := t.TempDir()
+	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	cert2, key2, pair2 := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+	srcCert := filepath.Join(certDir, "tls.crt")
+	srcKey := filepath.Join(certDir, "tls.key")
+	_ = os.WriteFile(srcCert, cert1, 0o600)
+	_ = os.WriteFile(srcKey, key1, 0o600)
+
+	store, err := NewHandoffTLSStore(filepath.Join(certDir, "handoff-tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var reloads atomic.Int32
+	store.OnReload = func(context.Context) error {
+		reloads.Add(1)
+		return nil
+	}
+
+	var upstreamSawLeaf2 atomic.Bool
+	if err := store.StartBridge("127.0.0.1:0", func(
+		_ context.Context,
+		_, _, _ string,
+		callerCert *tls.Certificate,
+	) (net.Conn, error) {
+		if callerCert != nil && len(callerCert.Certificate) > 0 && bytes.Equal(callerCert.Certificate[0], pair2.Certificate[0]) {
+			upstreamSawLeaf2.Store(true)
+		}
+		a, b := net.Pipe()
+		go func() {
+			defer b.Close()
+			buf := make([]byte, 4)
+			_, _ = b.Read(buf)
+			_, _ = b.Write([]byte("pong"))
+		}()
+		return a, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTLSGen := store.Config().ID()
+
+	// Rotate client leaf to v2 and confirm it in the store: both clientLeafDER
+	// and confirmedLeafDER are now v2, while a request already matched to
+	// oldTLSGen in agentgateway still presents downstream leaf v1 to the bridge!
+	_ = os.WriteFile(srcCert, cert2, 0o600)
+	_ = os.WriteFile(srcKey, key2, 0o600)
+	if err := store.SyncClientCert(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	srvA, pinA := newTestGrantServerIdentity(t, 11, "grant-a")
+	srvA2, pinA2 := newTestGrantServerIdentity(t, 12, "grant-a")
+	srvB, pinB := newTestGrantServerIdentity(t, 22, "grant-b")
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA, string(srvA.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA2, string(srvA2.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-b", pinB, string(srvB.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+	reloadsAfterSetup := reloads.Load()
+	// Alternating between two Home Pods of the SAME Revision (pinA, pinA2) must
+	// NOT trigger any reload churn, while still keeping Grant B isolated out!
+	for range 4 {
+		if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA, string(srvA.CertPEM)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA2, string(srvA2.CertPEM)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := reloads.Load(); got != reloadsAfterSetup {
+		t.Fatalf("multi-Home-Pod Revision triggered %d extra reloads, want 0", got-reloadsAfterSetup)
+	}
+
+	brKey, brHost, brPort, err := store.IssueBridgeTicketForRoute(
+		oldTLSGen,
+		"10.244.0.9:8485",
+		"rk000000000000000000000001",
+		pinA,
+		&pair2,
+		time.Now().Add(time.Minute),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootBytes, err := os.ReadFile(store.Config().RootFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(rootBytes)
+	downConn, err := tls.Dial("tcp", net.JoinHostPort(brHost, brPort), &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		ServerName:   brKey + handoff.Suffix,
+		RootCAs:      roots,
+		Certificates: []tls.Certificate{pair1},
+	})
+	if err != nil {
+		t.Fatalf("bridge rejected previous generation downstream leaf v1: %v", err)
+	}
+	_, _ = downConn.Write([]byte("ping"))
+	reply := make([]byte, 4)
+	if _, err := downConn.Read(reply); err != nil || string(reply) != "pong" {
+		_ = downConn.Close()
+		t.Fatalf("bridge splice reply = %q, err = %v", reply, err)
+	}
+	_ = downConn.Close()
+	if !upstreamSawLeaf2.Load() {
+		t.Fatal("bridge did not dial upstream Fiber with renewed callerCert v2")
+	}
+
+	// Verify RenderConfig isolates each Revision's backendTLS.root to ONLY its
+	// own grant certificate so Grant B's key cannot impersonate Grant A's Fiber.
+	hcfg := store.Config()
+	hcfg.DNSEnabled = true
+	renderedBytes, err := RenderConfig(ConfigOptions{
+		AdminAddr:       "127.0.0.1:15000",
+		StatsAddr:       "0.0.0.0:15020",
+		ReadinessAddr:   "0.0.0.0:15021",
+		HTTPPort:        8080,
+		InternalPort:    8081,
+		ExtProcAddr:     "127.0.0.1:18080",
+		WebSocketAddr:   "127.0.0.1:18081",
+		RouterProbeAddr: "127.0.0.1:18090",
+		Handoff:         &hcfg,
+	}, []RouteRule{{
+		ID:         "route-rev-a",
+		External:   true,
+		Hostnames:  []string{"a.default.localhost"},
+		PathPrefix: "/",
+		Splits: []WeightedSplit{{
+			Namespace: "default",
+			Revision:  "rev-a",
+			Handoff:   true,
+			Percent:   100,
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(renderedBytes, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var revARootPath string
+	for _, rawRoute := range doc["routes"].([]any) {
+		rm := rawRoute.(map[string]any)
+		if rm["name"] == "route-rev-a" {
+			bm := rm["backends"].([]any)[0].(map[string]any)
+			btls := bm["policies"].(map[string]any)["backendTLS"].(map[string]any)
+			revARootPath = btls["root"].(string)
+		}
+	}
+	if revARootPath == "" {
+		t.Fatalf("missing backendTLS.root on route-rev-a:\n%s", renderedBytes)
+	}
+	revARootPEM, err := os.ReadFile(revARootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revAPool := x509.NewCertPool()
+	revAPool.AppendCertsFromPEM(revARootPEM)
+	certB, err := x509.ParseCertificate(srvB.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := certB.Verify(x509.VerifyOptions{
+		DNSName: "rogue" + handoff.Suffix,
+		Roots:   revAPool,
+	}); err == nil {
+		t.Fatal("route-rev-a backendTLS.root trusted Grant B's certificate (cross-grant impersonation)")
+	}
+}
+

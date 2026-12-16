@@ -146,8 +146,22 @@ func main() {
 			}
 		}
 		if cfg.initResolv != "" {
-			if err := agentgateway.WriteAgentgatewayResolvConf("/etc/resolv.conf", cfg.initResolv, "127.0.0.1"); err != nil {
-				log.Fatal(err)
+			if cfg.handoffDNSListen == "" {
+				raw, err := os.ReadFile("/etc/resolv.conf")
+				if err != nil {
+					log.Fatal(err)
+				}
+				if _, err := agentgateway.WriteAtomic(cfg.initResolv, raw); err != nil {
+					log.Fatal(err)
+				}
+			} else {
+				nsHost := "127.0.0.1"
+				if h, _, splitErr := net.SplitHostPort(cfg.handoffDNSListen); splitErr == nil && h != "" {
+					nsHost = h
+				}
+				if err := agentgateway.WriteAgentgatewayResolvConf("/etc/resolv.conf", cfg.initResolv, nsHost); err != nil {
+					log.Fatal(err)
+				}
 			}
 		}
 		return
@@ -220,10 +234,12 @@ func main() {
 			}
 			dns := agentgateway.NewHandoffDNS(upstreams, agentgateway.ParseResolvConfSearch("/etc/resolv.conf")...)
 			if err := dns.Start(cfg.handoffDNSListen); err != nil {
-				log.Printf("zero-loopback HANDOFF disabled (DNS listener): %v", err)
-			} else {
-				handoffDNS = dns
+				wsLis.Close()
+				extLis.Close()
+				router.Close()
+				log.Fatalf("handoff DNS listener: %v", err)
 			}
+			handoffDNS = dns
 		}
 		var handoffTLS *agentgateway.HandoffTLSStore
 		if handoffDNS != nil {
