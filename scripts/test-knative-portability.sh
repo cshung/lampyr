@@ -60,6 +60,28 @@ retry_knative_webhook() {
     done
 }
 
+download_knative_manifest() {
+    local url=$1
+    local output=$2
+    local staging
+    staging=$(mktemp "${output}.XXXXXX")
+    if ! curl --fail --silent --show-error --location \
+        --retry "${LAMPYR_CURL_RETRIES:-5}" \
+        --retry-delay "${LAMPYR_CURL_RETRY_DELAY:-2}" \
+        --retry-max-time "${LAMPYR_CURL_RETRY_MAX_TIME:-180}" \
+        --retry-all-errors \
+        --connect-timeout 20 \
+        --max-time "${LAMPYR_CURL_MAX_TIME:-90}" \
+        --speed-limit 1024 \
+        --speed-time "${LAMPYR_CURL_SPEED_TIME:-30}" \
+        --output "$staging" \
+        "$url"; then
+        rm -f -- "$staging"
+        return 1
+    fi
+    mv -- "$staging" "$output"
+}
+
 if [[ "${LAMPYR_PORTABILITY_SOURCE_ONLY:-0}" == 1 ]]; then
     return 0
 fi
@@ -412,14 +434,18 @@ if ! docker inspect "$registry" |
 fi
 configure_registry "$vanilla_cluster-control-plane"
 vanilla_context="kind-$vanilla_cluster"
-kubectl --context "$vanilla_context" apply -f \
-    https://github.com/knative/serving/releases/download/knative-v1.23.0/serving-crds.yaml
+download_knative_manifest \
+    https://github.com/knative/serving/releases/download/knative-v1.23.0/serving-crds.yaml \
+    "$work/serving-crds.yaml"
+kubectl --context "$vanilla_context" apply -f "$work/serving-crds.yaml"
 kubectl --context "$vanilla_context" wait \
     --for=condition=Established \
     crd/services.serving.knative.dev \
     --timeout=180s
-kubectl --context "$vanilla_context" apply -f \
-    https://github.com/knative/serving/releases/download/knative-v1.23.0/serving-core.yaml
+download_knative_manifest \
+    https://github.com/knative/serving/releases/download/knative-v1.23.0/serving-core.yaml \
+    "$work/serving-core.yaml"
+kubectl --context "$vanilla_context" apply -f "$work/serving-core.yaml"
 if ! kubectl --context "$vanilla_context" -n knative-serving wait \
     --for=condition=Available deployment --all --timeout=300s; then
     # Say why, since the cluster is deleted on the way out.
@@ -428,8 +454,10 @@ if ! kubectl --context "$vanilla_context" -n knative-serving wait \
     kubectl --context "$vanilla_context" get events -A --sort-by=.lastTimestamp >&2 || true
     exit 1
 fi
-kubectl --context "$vanilla_context" apply -f \
-    https://github.com/knative/net-kourier/releases/download/knative-v1.23.0/kourier.yaml
+download_knative_manifest \
+    https://github.com/knative/net-kourier/releases/download/knative-v1.23.0/kourier.yaml \
+    "$work/kourier.yaml"
+kubectl --context "$vanilla_context" apply -f "$work/kourier.yaml"
 retry_knative_webhook kubectl --context "$vanilla_context" -n knative-serving patch \
     configmap config-network \
     --type merge \

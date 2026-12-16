@@ -4,8 +4,11 @@
 import os
 from pathlib import Path
 import signal
+import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -169,6 +172,83 @@ class KnativePortabilityWebhookRetryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 124)
             self.assertLess(time.monotonic() - started, 4)
             self.assertNotIn("unexpected late success", result.stdout)
+
+    def test_download_knative_manifest_retries_transient_504_and_tcp_reset(self):
+        attempts = 0
+        stop = threading.Event()
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.settimeout(0.2)
+        server.bind(("127.0.0.1", 0))
+        server.listen(8)
+        port = server.getsockname()[1]
+
+        def serve():
+            nonlocal attempts
+            while not stop.is_set() and attempts < 3:
+                try:
+                    conn, _ = server.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    attempts += 1
+                    conn.recv(1024)
+                    if attempts == 1:
+                        conn.sendall(
+                            b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    elif attempts == 2:
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\nstale-partial"
+                        )
+                        conn.setsockopt(
+                            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                        )
+                    else:
+                        body = b"apiVersion: v1\nkind: Namespace\n"
+                        conn.sendall(
+                            f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                            + body
+                        )
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "manifest.yaml"
+                url = f"http://127.0.0.1:{port}/serving-core.yaml"
+                command = (
+                    f'LAMPYR_PORTABILITY_SOURCE_ONLY=1 source "{SCRIPT}"; '
+                    f'download_knative_manifest "{url}" "{output}"'
+                )
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", command],
+                    env={
+                        **os.environ,
+                        "HOME": directory,
+                        "CURL_HOME": directory,
+                        "NO_PROXY": "*",
+                        "no_proxy": "*",
+                        "LAMPYR_CURL_RETRIES": "3",
+                        "LAMPYR_CURL_RETRY_DELAY": "1",
+                        "LAMPYR_CURL_RETRY_MAX_TIME": "15",
+                        "LAMPYR_CURL_MAX_TIME": "5",
+                        "LAMPYR_CURL_SPEED_TIME": "5",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertEqual(attempts, 3)
+                self.assertEqual(output.read_text(), "apiVersion: v1\nkind: Namespace\n")
+        finally:
+            stop.set()
+            server.close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

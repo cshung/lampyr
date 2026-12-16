@@ -35,7 +35,10 @@ release-asset repository commit version asset checksum output:
     work=$(mktemp -d "$(dirname "$output")/.upstream-asset.XXXXXX"); \
     trap 'rm -rf -- "$work"' EXIT; \
     download="$work/$asset"; \
-    curl --fail --silent --show-error --location --output "$download" \
+    curl --fail --silent --show-error --location \
+      --retry 5 --retry-delay 2 --retry-max-time 900 --retry-all-errors \
+      --connect-timeout 20 --max-time 600 --speed-limit 1024 --speed-time 30 \
+      --output "$download" \
       "https://github.com/$repository/releases/download/v$version/$asset"; \
     if command -v sha256sum >/dev/null 2>&1; then \
       actual=$(sha256sum "$download"); \

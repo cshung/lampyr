@@ -146,6 +146,7 @@ test-preview-release: test-preview-images release-version-check test-release-gat
     python3 "{{repo-root}}/scripts/tests/test_preview_workflow.py"
     python3 "{{repo-root}}/scripts/tests/test_release_version.py"
     python3 "{{repo-root}}/scripts/tests/test_cluster_inputs.py"
+    bash -n "{{repo-root}}/scripts/apt-install.sh"
     bash -n "{{repo-root}}/scripts/publish-preview-release.sh"
     bash -n "{{repo-root}}/scripts/publish-version-release.sh"
     bash -n "{{repo-root}}/scripts/require-new-release.sh"
@@ -182,13 +183,21 @@ site-check: site-install
 site-build: site-install
     npm --prefix site run build
 
+# Install Debian/Ubuntu packages with retries across transient mirror failures.
+[positional-arguments]
+install-apt *packages:
+    "{{repo-root}}/scripts/apt-install.sh" "$@"
+
 # Install the pinned Kind release into /usr/local/bin after verifying its checksum.
 install-kind:
     [ "$(uname -sm)" = "Linux x86_64" ] || { echo "install-kind supports linux-amd64 only" >&2; exit 1; }; \
     dir=$(mktemp -d); \
     trap 'rm -rf "$dir"' EXIT; \
     for asset in kind-linux-amd64 kind-linux-amd64.sha256sum; do \
-        curl --fail --location --output "$dir/$asset" \
+        curl --fail --silent --show-error --location \
+            --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
+            --connect-timeout 20 --max-time 90 --speed-limit 1024 --speed-time 30 \
+            --output "$dir/$asset" \
             "https://kind.sigs.k8s.io/dl/{{kind-version}}/$asset"; \
     done; \
     (cd "$dir" && sha256sum --check kind-linux-amd64.sha256sum); \
@@ -201,7 +210,10 @@ install-mm:
     [ "$(uname -sm)" = "Linux x86_64" ] || { echo "install-mm supports linux-amd64 only" >&2; exit 1; }; \
     dir=$(mktemp -d); \
     trap 'rm -rf "$dir"' EXIT; \
-    curl --fail --silent --show-error --location --output "$dir/mm.tar.gz" \
+    curl --fail --silent --show-error --location \
+        --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
+        --connect-timeout 20 --max-time 90 --speed-limit 1024 --speed-time 30 \
+        --output "$dir/mm.tar.gz" \
         https://github.com/jsturtevant/markmason/releases/download/v0.5.0/markmason-v0.5.0-x86_64-unknown-linux-gnu.tar.gz; \
     echo "f625336764be2fdc85500b4ed516560c634dff0d099cd4eeabdf2790f1655869  $dir/mm.tar.gz" | sha256sum --check; \
     mkdir -p "{{repo-root}}/build/tools"; \
@@ -215,7 +227,10 @@ install-oha:
     mkdir -p "{{repo-root}}/build/tools"; \
     temporary=$(mktemp "{{repo-root}}/build/tools/oha.XXXXXXXX"); \
     trap 'rm -f "$temporary"' EXIT; \
-    curl --fail --silent --show-error --location --output "$temporary" \
+    curl --fail --silent --show-error --location \
+        --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
+        --connect-timeout 20 --max-time 90 --speed-limit 1024 --speed-time 30 \
+        --output "$temporary" \
         "https://github.com/hatoo/oha/releases/download/v{{oha-version}}/oha-linux-amd64"; \
     echo "85c6eb98066b8c8bd513b2dd96fafd8f9863249ea653606bae1ca2e3a75c43d2  $temporary" | sha256sum --check; \
     chmod 0755 "$temporary"; \
@@ -282,6 +297,7 @@ check-action-versions:
 # Run focused unit tests for Lampyr.
 test-unit: router_e2e::test-unit
     python3 "{{repo-root}}/scripts/tests/test_a_bot_queue.py"
+    python3 "{{repo-root}}/scripts/tests/test_apt_install.py"
     python3 "{{repo-root}}/scripts/tests/test_ci_changes.py"
     python3 "{{repo-root}}/scripts/tests/test_knative_portability.py"
     python3 "{{repo-root}}/scripts/tests/test_serving_controller_manifest.py"

@@ -11,7 +11,10 @@ install-oras:
     [ "$(uname -sm)" = "Linux x86_64" ] || { echo "install-oras supports linux-amd64 only" >&2; exit 1; }; \
     dir=$(mktemp -d); \
     trap 'rm -rf "$dir"' EXIT; \
-    curl --fail --silent --show-error --location --output "$dir/oras.tar.gz" \
+    curl --fail --silent --show-error --location \
+        --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
+        --connect-timeout 20 --max-time 90 --speed-limit 1024 --speed-time 30 \
+        --output "$dir/oras.tar.gz" \
         "https://github.com/oras-project/oras/releases/download/v{{oras-version}}/oras_{{oras-version}}_linux_amd64.tar.gz"; \
     echo "{{oras-sha256}}  $dir/oras.tar.gz" | sha256sum --check; \
     mkdir -p "{{project-root}}/../build/tools"; \

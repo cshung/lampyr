@@ -21,7 +21,10 @@ build arch="x86_64":
     flock 9
     temporary=$(mktemp "{{ project-root }}/build/.kernel.XXXXXX")
     trap 'rm -f "$temporary"' EXIT
-    curl --fail --silent --show-error --location --output "$temporary" \
+    curl --fail --silent --show-error --location \
+        --retry 5 --retry-delay 2 --retry-max-time 180 --retry-all-errors \
+        --connect-timeout 20 --max-time 90 --speed-limit 1024 --speed-time 30 \
+        --output "$temporary" \
         "https://raw.githubusercontent.com/hyperlight-dev/hyperlight-unikraft/{{ revision }}/kernel/elfloader_hyperlight-{{ arch }}"
     echo "{{ kernel-sha256 }}  $temporary" | sha256sum --check
     install -m 0644 "$temporary" "$destination"
