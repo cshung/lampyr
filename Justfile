@@ -281,6 +281,7 @@ check-action-versions:
 
 # Run focused unit tests for Lampyr.
 test-unit: router_e2e::test-unit
+    python3 "{{repo-root}}/scripts/tests/test_a_bot_queue.py"
     python3 "{{repo-root}}/scripts/tests/test_ci_changes.py"
     python3 "{{repo-root}}/scripts/tests/test_serving_controller_manifest.py"
     python3 "{{repo-root}}/scripts/tests/test_scale_test.py"

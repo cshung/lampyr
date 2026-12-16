@@ -1,0 +1,8 @@
+{
+  "maintenance": {
+    "disabled_jobs": [
+      "apply_safe_outputs",
+      "label_apply_safe_outputs"
+    ]
+  }
+}
