@@ -68,6 +68,11 @@ var (
 		Version:  "v1",
 		Resource: "configmaps",
 	}
+	capacityGrantGVR = schema.GroupVersionResource{
+		Group:    "fiberd.io",
+		Version:  "v1alpha1",
+		Resource: "capacitygrants",
+	}
 )
 
 type defaultTLSState struct {
@@ -146,6 +151,7 @@ type Controller struct {
 	liveReferenced     map[string]bool
 	liveRevisions      map[string]fiberdintegration.RevisionRoute
 	latestRevisionUIDs map[string]string
+	forbiddenGrantUIDs map[string]bool
 	pendingGens        []stagedGeneration
 }
 
@@ -231,8 +237,8 @@ func (c *Controller) buildClusterRevisions(
 		uidStr := string(rev.UID)
 		previouslyReady := uidStr != "" && c.readyUIDs[key] == uidStr
 		resCond := rev.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable)
-		metadataPending := resCond != nil && resCond.IsUnknown() && resCond.Reason == "RouterMetadataPending"
-		readyNow := rev.IsReady() || (previouslyReady && metadataPending)
+		rolloutPending := resCond != nil && resCond.IsUnknown()
+		readyNow := rev.IsReady() || (previouslyReady && rolloutPending)
 		if readyNow && uidStr != "" {
 			nextReadyUIDs[key] = uidStr
 		}
@@ -278,6 +284,7 @@ func (c *Controller) buildClusterRevisions(
 		if isActive {
 			snap.active[key] = true
 		}
+		isHandoff := c.isRevisionHandoff(ctx, &rev, readyNow || isActive || referenced[key])
 		activeCopy := isActive
 		route := fiberdintegration.RevisionRoute{
 			Kind:                 "revision",
@@ -288,6 +295,7 @@ func (c *Controller) buildClusterRevisions(
 			ContainerConcurrency: ccPtr,
 			TargetConcurrency:    targetPtr,
 			H2C:                  rev.GetProtocol() == networking.ProtocolH2C,
+			Handoff:              isHandoff,
 			Unready:              !readyNow,
 			ActiveState:          &activeCopy,
 			Timeout:              (time.Duration(timeoutSeconds) * time.Second).String(),
@@ -299,7 +307,59 @@ func (c *Controller) buildClusterRevisions(
 		snap.routes[key] = route
 	}
 	c.readyUIDs = nextReadyUIDs
+	if len(c.forbiddenGrantUIDs) > 0 {
+		seenUIDs := make(map[string]bool, len(snap.uids))
+		for _, uid := range snap.uids {
+			if uid != "" {
+				seenUIDs[uid] = true
+			}
+		}
+		for uid := range c.forbiddenGrantUIDs {
+			if !seenUIDs[uid] {
+				delete(c.forbiddenGrantUIDs, uid)
+			}
+		}
+	}
 	return snap, nil
+}
+
+func (c *Controller) isRevisionHandoff(ctx context.Context, rev *servingv1.Revision, checkGrant bool) bool {
+	switch strings.ToLower(strings.TrimSpace(rev.Annotations["lampyr.dev/endpoint-mode"])) {
+	case "handoff":
+		return true
+	case "direct":
+		return false
+	}
+	if !checkGrant || c.API == nil {
+		return false
+	}
+	key := rev.Namespace + "/" + rev.Name
+	uid := string(rev.UID)
+	if uid != "" && c.forbiddenGrantUIDs[uid] {
+		return false
+	}
+	raw, err := c.API.Resource(capacityGrantGVR).Namespace(rev.Namespace).Get(ctx, rev.Name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		if apierrors.IsForbidden(err) {
+			if uid != "" {
+				if c.forbiddenGrantUIDs == nil {
+					c.forbiddenGrantUIDs = make(map[string]bool)
+				}
+				c.forbiddenGrantUIDs[uid] = true
+			}
+			return false
+		}
+		log.Printf("get CapacityGrant %s for endpointMode: %v", key, err)
+		if prev, hadPrev := c.liveRevisions[key]; hadPrev && (prev.UID == "" || prev.UID == uid) {
+			return prev.Handoff
+		}
+		return false
+	}
+	mode, _, _ := unstructured.NestedString(raw.Object, "spec", "endpointMode")
+	return strings.EqualFold(strings.TrimSpace(mode), "handoff")
 }
 
 func collectReferencedServices(items []unstructured.Unstructured) map[string]bool {
@@ -564,6 +624,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 				Revision:  rev.Revision,
 				H2C:       revH2C,
 				Reuse:     rev.Execution.Mode == project.ExecutionReuse,
+				Handoff:   rev.Handoff,
 				Percent:   100,
 			}},
 			Timeout: timeout,
@@ -1109,6 +1170,7 @@ func (c *Controller) extractIngressRules(
 				knativePortH2C := split.ServicePort.IntVal == 81 || isH2CPortName(split.ServicePort.StrVal)
 				var splitH2C bool
 				var splitReuse bool
+				var splitHandoff bool
 				key := ns + "/" + revName
 				_, hasKnativeRevHeader := split.AppendHeaders["Knative-Serving-Revision"]
 				if !hasKnativeRevHeader {
@@ -1135,6 +1197,7 @@ func (c *Controller) extractIngressRules(
 						splitH2C = true
 					}
 					splitReuse = rev.Execution.Mode == project.ExecutionReuse
+					splitHandoff = rev.Handoff
 					if !rev.Routed || (c.SyncRevisions && !readyRevs[key]) {
 						targetsReady = false
 					}
@@ -1168,6 +1231,7 @@ func (c *Controller) extractIngressRules(
 					ServiceHost:   serviceHost,
 					H2C:           splitH2C,
 					Reuse:         splitReuse,
+					Handoff:       splitHandoff,
 					Percent:       percent,
 					AppendHeaders: split.AppendHeaders,
 				})

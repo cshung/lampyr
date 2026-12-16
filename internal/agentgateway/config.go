@@ -41,6 +41,7 @@ type WeightedSplit struct {
 	ServiceHost   string
 	H2C           bool
 	Reuse         bool
+	Handoff       bool
 	Percent       int
 	AppendHeaders map[string]string
 }
@@ -202,6 +203,9 @@ func StableRouteID(kind, namespace, name string, rule RouteRule) string {
 	writeSortedMap(h, "a", rule.Append)
 	for _, split := range rule.Splits {
 		_, _ = fmt.Fprintf(h, "s:%s\x00%s\x00%s\x00%t\x00%t:%d\x00", split.Namespace, split.Revision, split.ServiceHost, split.H2C, split.Reuse, split.Percent)
+		if split.Handoff {
+			_, _ = fmt.Fprint(h, "ho:1\x00")
+		}
 		writeSortedMap(h, "sa", split.AppendHeaders)
 	}
 	sum := hex.EncodeToString(h.Sum(nil))[:20]
@@ -619,6 +623,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		hasH1 := false
 		hasH2C := false
 		hasReuse := false
+		hasHandoffSplit := false
 		for _, split := range rule.Splits {
 			if split.H2C {
 				hasH2C = true
@@ -628,8 +633,11 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			if split.Reuse {
 				hasReuse = true
 			}
+			if split.ServiceHost == "" && split.Handoff {
+				hasHandoffSplit = true
+			}
 		}
-		useLocalProxy := (hasH1 && hasH2C) || (hasService && hasFiber) || hasReuse
+		useLocalProxy := (hasH1 && hasH2C) || (hasService && hasFiber) || hasReuse || hasHandoffSplit
 
 		if useLocalProxy {
 			// Routes mixing HTTP/1.1 + h2c splits, mixing Service + Fiber splits,

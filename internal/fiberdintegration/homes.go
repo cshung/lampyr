@@ -886,6 +886,69 @@ func (grants *CallerGrants) connectionLeafStale(connection *homeConnection) bool
 	return !bytes.Equal(presented.Certificate[0], current.Certificate[0])
 }
 
+type localCertAuthInfo struct {
+	credentials.AuthInfo
+	localCert *tls.Certificate
+}
+
+type clientCertTrackingCreds struct {
+	base            *tls.Config
+	latestPresented *atomic.Pointer[tls.Certificate]
+}
+
+func newClientCertTrackingCreds(base *tls.Config, latest *atomic.Pointer[tls.Certificate]) credentials.TransportCredentials {
+	return &clientCertTrackingCreds{base: base.Clone(), latestPresented: latest}
+}
+
+func (c *clientCertTrackingCreds) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	cfg := c.base.Clone()
+	var handshakeCert *tls.Certificate
+	if baseGet := cfg.GetClientCertificate; baseGet != nil {
+		cfg.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := baseGet(info)
+			if err != nil {
+				return nil, err
+			}
+			if cert != nil {
+				copied := *cert
+				handshakeCert = &copied
+				if c.latestPresented != nil {
+					c.latestPresented.Store(&copied)
+				}
+			}
+			return cert, nil
+		}
+	} else if len(cfg.Certificates) > 0 {
+		copied := cfg.Certificates[0]
+		handshakeCert = &copied
+		if c.latestPresented != nil {
+			c.latestPresented.Store(&copied)
+		}
+	}
+	conn, authInfo, err := credentials.NewTLS(cfg).ClientHandshake(ctx, authority, rawConn)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, localCertAuthInfo{AuthInfo: authInfo, localCert: handshakeCert}, nil
+}
+
+func (c *clientCertTrackingCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	return credentials.NewTLS(c.base).ServerHandshake(rawConn)
+}
+
+func (c *clientCertTrackingCreds) Info() credentials.ProtocolInfo {
+	return credentials.NewTLS(c.base).Info()
+}
+
+func (c *clientCertTrackingCreds) Clone() credentials.TransportCredentials {
+	return &clientCertTrackingCreds{base: c.base.Clone(), latestPresented: c.latestPresented}
+}
+
+func (c *clientCertTrackingCreds) OverrideServerName(serverNameOverride string) error {
+	c.base.ServerName = serverNameOverride
+	return nil
+}
+
 // dialTLS dials a grant Pod by its IP, verifying the name its certificate
 // carries instead, since the Pod's certificate names only its Service.
 func (grants *CallerGrants) dialTLS(_ context.Context, address, serverName string) (FiberClient, error) {
@@ -896,21 +959,7 @@ func (grants *CallerGrants) dialTLS(_ context.Context, address, serverName strin
 	config = config.Clone()
 	config.ServerName = serverName
 	var presented atomic.Pointer[tls.Certificate]
-	baseGetCert := config.GetClientCertificate
-	if baseGetCert != nil {
-		config.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			cert, err := baseGetCert(info)
-			if err != nil {
-				return nil, err
-			}
-			if cert != nil {
-				copied := *cert
-				presented.Store(&copied)
-			}
-			return cert, nil
-		}
-	}
-	return dialHomeWithCert(address, credentials.NewTLS(config), &presented)
+	return dialHomeWithCert(address, newClientCertTrackingCreds(config, &presented), &presented)
 }
 
 // homeDialTimeout bounds the TCP connect to a grant Pod, after which a
@@ -1058,7 +1107,9 @@ func makeHomeUnaryInterceptor(presented *atomic.Pointer[tls.Certificate], sawHan
 					if sawHandoff != nil {
 						sawHandoff.Store(true)
 					}
-					if presented != nil {
+					if info, ok := reached.AuthInfo.(localCertAuthInfo); ok && info.localCert != nil {
+						RecordCloneCallerCert(ctx, info.localCert)
+					} else if presented != nil {
 						if cert := presented.Load(); cert != nil {
 							RecordCloneCallerCert(ctx, cert)
 						}

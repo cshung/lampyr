@@ -6,6 +6,7 @@ package agentgateway
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -662,9 +663,16 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	canIdleVerify := !isWSUpgrade && !hasCustomTransport && lease.Cached()
 	origBody := request.Body
 
-	serveAttempt := func(hostPort, fiberID, cloneKind string, cloneMS int64, idleOnly bool) bool {
+	serveAttempt := func(
+		hostPort, fiberID, cloneKind string,
+		cloneMS int64,
+		routingKey, serverKeySHA256 string,
+		callerCert *tls.Certificate,
+		idleOnly bool,
+	) bool {
 		needsReverify := false
 		attemptCtx := fiberdintegration.WithFiberPoolContext(proxyBaseCtx, fiberID, idleOnly)
+		attemptCtx = fiberdintegration.WithFiberHandoffCertContext(attemptCtx, routingKey, serverKeySHA256, callerCert)
 		proxyReq := request.WithContext(attemptCtx)
 		if hasCustomTransport {
 			otel.GetTextMapPropagator().Inject(lease.Context(), propagation.HeaderCarrier(proxyReq.Header))
@@ -750,7 +758,16 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		return needsReverify
 	}
 
-	if serveAttempt(lease.EndpointHostPort, lease.FiberID, lease.CloneKind, lease.CloneMS, canIdleVerify) {
+	if serveAttempt(
+		lease.EndpointHostPort,
+		lease.FiberID,
+		lease.CloneKind,
+		lease.CloneMS,
+		lease.RoutingKey,
+		lease.ServerKeySHA256,
+		lease.CallerCert,
+		canIdleVerify,
+	) {
 		revSnap, revFail := lease.Reverify(proxyBaseCtx)
 		if revFail != nil {
 			reverifyFailed = true
@@ -764,7 +781,16 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			http.Error(w, strings.TrimSuffix(revFail.Body, "\n"), revFail.Status)
 			return
 		}
-		serveAttempt(revSnap.EndpointHostPort, revSnap.FiberID, revSnap.CloneKind, revSnap.CloneMS, false)
+		serveAttempt(
+			revSnap.EndpointHostPort,
+			revSnap.FiberID,
+			revSnap.CloneKind,
+			revSnap.CloneMS,
+			revSnap.RoutingKey,
+			revSnap.ServerKeySHA256,
+			revSnap.CallerCert,
+			false,
+		)
 	}
 }
 

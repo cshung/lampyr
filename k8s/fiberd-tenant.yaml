@@ -89,5 +89,7 @@ spec:
         - protocol: TCP
           port: 8484
         - protocol: TCP
+          port: 8485
+        - protocol: TCP
           port: 30000
           endPort: 32767

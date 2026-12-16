@@ -90,6 +90,7 @@ type RevisionRoute struct {
 	ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
 	TargetConcurrency    *float64                `json:"targetConcurrency,omitempty"`
 	H2C                  bool                    `json:"h2c,omitempty"`
+	Handoff              bool                    `json:"handoff,omitempty"`
 	Unready              bool                    `json:"-"`
 	ActiveState          *bool                   `json:"-"`
 	Timeout              string                  `json:"timeout"`
@@ -107,6 +108,7 @@ func (revision RevisionRoute) Version() string {
 		Revision             string                  `json:"revision"`
 		Execution            project.ExecutionPolicy `json:"execution"`
 		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+		Handoff              bool                    `json:"handoff,omitempty"`
 		Timeout              string                  `json:"timeout"`
 		Routed               bool                    `json:"routed"`
 	}{
@@ -115,6 +117,7 @@ func (revision RevisionRoute) Version() string {
 		Revision:             revision.Revision,
 		Execution:            revision.Execution,
 		ContainerConcurrency: revision.ContainerConcurrency,
+		Handoff:              revision.Handoff,
 		Timeout:              revision.Timeout,
 		Routed:               routed,
 	})

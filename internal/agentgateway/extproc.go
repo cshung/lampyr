@@ -276,6 +276,12 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		lease.Finish(recordedStatus, outcome)
 	}()
 
+	if lease.IsHandoff() {
+		recordedStatus = http.StatusServiceUnavailable
+		outcome = fiberdintegration.LeaseDestroySlot
+		return stream.Send(immediateError(http.StatusServiceUnavailable, "Revision endpoint mode rollout in progress\n", "1"))
+	}
+
 	sender := newExtProcSender(stream)
 	defer close(sender.stop)
 	deadlineTimer := time.NewTimer(max(time.Until(effectiveDeadline), 0))
