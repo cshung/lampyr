@@ -41,11 +41,33 @@ type WebSocketHandler struct {
 	h1Def   http.RoundTripper
 	h2cOnce sync.Once
 	h2cDef  http.RoundTripper
+	buffers proxyBufferPool
 
 	drainMu  sync.Mutex
 	stopping bool
 	inFlight int
 	drained  chan struct{}
+}
+
+// Keep ReverseProxy's default copy size, but share scratch space across requests.
+type proxyBuffer [32 * 1024]byte
+
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	buf, _ := p.pool.Get().(*proxyBuffer)
+	if buf == nil {
+		buf = new(proxyBuffer)
+	}
+	return buf[:]
+}
+
+func (p *proxyBufferPool) Put(buf []byte) {
+	// The next response may belong to a different workload.
+	clear(buf)
+	p.pool.Put((*proxyBuffer)(buf))
 }
 
 // StopAccepting causes subsequent requests to fail with 503 while existing
@@ -424,6 +446,7 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	traceCtx := otel.GetTextMapPropagator().Extract(request.Context(), propagation.HeaderCarrier(request.Header))
 	if split.ServiceHost != "" {
 		svcProxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: split.ServiceHost})
+		svcProxy.BufferPool = &h.buffers
 		if (split.H2C || rule.H2C) && !isWSUpgrade {
 			svcProxy.Transport = h.h2cTransport()
 		} else {
@@ -657,6 +680,7 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 
 		target := &url.URL{Scheme: "http", Host: hostPort}
 		proxy := httputil.NewSingleHostReverseProxy(target)
+		proxy.BufferPool = &h.buffers
 		if useH2C {
 			proxy.Transport = h.h2cTransport()
 		} else {
