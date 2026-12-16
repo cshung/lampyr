@@ -190,9 +190,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	router, err := fiberdintegration.NewRouter(&fiberdintegration.CallerGrants{
+	callerGrants := &fiberdintegration.CallerGrants{
 		API: client, Issuer: issuerURL, CertFile: callerCertFile, KeyFile: callerKeyFile, CAFile: fiberdCAFile,
-	}, cfg.routes)
+	}
+	router, err := fiberdintegration.NewRouter(callerGrants, cfg.routes)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -245,11 +246,12 @@ func main() {
 		if handoffDNS != nil {
 			if store, err := agentgateway.NewHandoffTLSStore(handoffTLSDir, callerCertFile, callerKeyFile); err != nil {
 				log.Printf("zero-loopback HANDOFF disabled (TLS store): %v", err)
-			} else if err := store.StartBridge("", router.DialFiberWithCert); err != nil {
-				log.Printf("zero-loopback HANDOFF disabled (TLS bridge): %v", err)
-				_ = store.Close()
 			} else {
 				handoffTLS = store
+				callerGrants.CertFiles = store.ConfirmedCertFiles
+				router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string) {
+					store.TriggerEnsureRevisionTrustedAsync(namespace+"/"+revision, serverPubCertPEM)
+				}
 			}
 		}
 		probeAddr := cfg.listen

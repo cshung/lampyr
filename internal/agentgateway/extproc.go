@@ -278,16 +278,15 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	if failure != nil {
 		return stream.Send(immediateError(failure.Status, failure.Body, failure.RetryAfter))
 	}
-	if lease.IsHandoff() && s.HandoffTLS != nil && !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
-		if !s.HandoffTLS.HasBridge() {
-			_ = s.HandoffTLS.SyncClientCert(reqCtx)
-		} else {
-			s.HandoffTLS.TriggerSyncClientCertAsync()
-		}
+	if lease.IsHandoff() && s.HandoffTLS != nil {
 		if !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
-			// Upgrade one warm reuse slot pinned to a pre-rotation leaf; if
-			// another slot is still on the previous leaf, the in-Pod TLS bridge
-			// below dials it with lease.CallerCert until rotation completes.
+			if matchedTLSGen == "" {
+				_ = s.HandoffTLS.SyncClientCert(reqCtx)
+			} else {
+				s.HandoffTLS.TriggerSyncClientCertAsync()
+			}
+		}
+		if !s.HandoffTLS.MatchesConfirmedClientLeaf(lease.CallerCert) {
 			lease.EvictForRotation()
 			lease, failure = acquireOnce()
 			if failure != nil {
@@ -319,7 +318,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	if lease.IsHandoff() {
 		routingKey := lease.RoutingKey
 		endpointHostPort := lease.EndpointHostPort
-		serverCertPEM := lease.ServerCertPEM
+		serverPubCertPEM := lease.ServerPubCertPEM
 		hostIP, portStr, splitErr := net.SplitHostPort(endpointHostPort)
 		if splitErr != nil || hostIP == "" || portStr == "" {
 			recordedStatus = http.StatusBadGateway
@@ -336,54 +335,43 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		fiberTarget = routingKey + handoff.Suffix + ":" + portStr
 		if s.HandoffTLS != nil {
 			splitKey := split.Namespace + "/" + split.Revision
-			rootConfirmed := s.HandoffTLS.GenerationPinsServerKey(matchedTLSGen, splitKey, lease.ServerKeySHA256, serverCertPEM)
+			pubCertConfirmed := s.HandoffTLS.GenerationCoversPubCert(matchedTLSGen, splitKey, serverPubCertPEM)
 			callerConfirmed := s.HandoffTLS.GenerationCoversCallerCert(matchedTLSGen, lease.CallerCert)
-			if !rootConfirmed || !callerConfirmed {
-				if s.HandoffTLS.HasBridge() && s.HandoffDNS != nil {
-					if !rootConfirmed && serverCertPEM != "" {
-						s.HandoffTLS.TriggerEnsureRevisionTrustedAsync(splitKey, lease.ServerKeySHA256, serverCertPEM)
+			if !pubCertConfirmed || !callerConfirmed {
+				if matchedTLSGen != "" {
+					if !pubCertConfirmed && serverPubCertPEM != "" {
+						s.HandoffTLS.TriggerEnsureRevisionTrustedAsync(splitKey, serverPubCertPEM)
 					}
 					if !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
 						s.HandoffTLS.TriggerSyncClientCertAsync()
 					}
-					brKey, brHost, brPort, brErr := s.HandoffTLS.IssueBridgeTicketForRoute(
-						matchedTLSGen,
-						endpointHostPort,
-						routingKey,
-						lease.ServerKeySHA256,
-						lease.CallerCert,
-						effectiveDeadline,
-					)
-					if brErr != nil {
+					recordedStatus = http.StatusServiceUnavailable
+					if split.Reuse {
+						outcome = fiberdintegration.LeaseOK
+					} else {
+						outcome = fiberdintegration.LeaseDestroySlot
+					}
+					return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS reload in progress\n", "1"))
+				}
+				if !callerConfirmed {
+					if syncErr := s.HandoffTLS.SyncClientCert(reqCtx); syncErr != nil {
 						recordedStatus = http.StatusServiceUnavailable
-						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS bridge busy\n", "1"))
+						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff client TLS sync pending\n", "1"))
 					}
-					if dnsErr := s.HandoffDNS.Register(brKey, brHost, effectiveDeadline); dnsErr != nil {
+				}
+				if !pubCertConfirmed {
+					if serverPubCertPEM == "" {
 						recordedStatus = http.StatusServiceUnavailable
-						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff DNS registration failed\n", "1"))
+						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS public certificate unavailable\n", "1"))
 					}
-					fiberTarget = brKey + handoff.Suffix + ":" + brPort
-				} else {
-					if !callerConfirmed {
-						if syncErr := s.HandoffTLS.SyncClientCert(reqCtx); syncErr != nil {
-							recordedStatus = http.StatusServiceUnavailable
-							return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff client TLS sync pending\n", "1"))
+					if tlsErr := s.HandoffTLS.EnsureRevisionTrusted(reqCtx, splitKey, serverPubCertPEM); tlsErr != nil {
+						if reqCtx.Err() != nil {
+							recordedStatus = 499
+							outcome = cancelOutcome(lease)
+							return reqCtx.Err()
 						}
-					}
-					if !rootConfirmed {
-						if serverCertPEM == "" {
-							recordedStatus = http.StatusServiceUnavailable
-							return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS certificate unavailable\n", "1"))
-						}
-						if tlsErr := s.HandoffTLS.EnsureRevisionTrusted(reqCtx, splitKey, lease.ServerKeySHA256, serverCertPEM); tlsErr != nil {
-							if reqCtx.Err() != nil {
-								recordedStatus = 499
-								outcome = cancelOutcome(lease)
-								return reqCtx.Err()
-							}
-							recordedStatus = http.StatusServiceUnavailable
-							return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS trust reload pending\n", "1"))
-						}
+						recordedStatus = http.StatusServiceUnavailable
+						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS trust reload pending\n", "1"))
 					}
 				}
 			}

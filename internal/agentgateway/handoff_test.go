@@ -365,33 +365,39 @@ func TestHandoffTLSStoreMaterializeReloadAndBoundedEviction(t *testing.T) {
 		t.Fatalf("cached EnsureTrusted invoked OnReload: got %d", got)
 	}
 
-	// Concurrent MarkGenerationConfirmed vs EnsureTrusted must never delete active rootPath
+	// Concurrent MarkGenerationConfirmed vs EnsureRevisionTrusted must never
+	// delete an active per-Revision grant-*.pem file, and must keep 0600 mode.
 	var cwg sync.WaitGroup
 	for g := 0; g < 16; g++ {
 		idx := g
 		cwg.Go(func() {
 			srvC, _ := newTestGrantServerIdentity(t, byte(50+idx), fmt.Sprintf("conc-grant-%d", idx))
-			_ = store.EnsureTrusted(context.Background(), string(srvC.CertPEM))
+			_ = store.EnsureRevisionTrusted(context.Background(), "default/conc-rev", string(srvC.CertPEM))
 			store.MarkGenerationConfirmed(store.Config())
 		})
 	}
 	cwg.Wait()
 	activeCfg := store.Config()
-	if _, err := os.Stat(activeCfg.RootFile); err != nil {
-		t.Fatalf("active RootFile %s deleted during concurrent prune: %v", activeCfg.RootFile, err)
+	revRoot := activeCfg.RevisionRoots["default/conc-rev"]
+	st, err := os.Stat(revRoot)
+	if err != nil {
+		t.Fatalf("active RevisionRoot %s deleted during concurrent prune: %v", revRoot, err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("active RevisionRoot %s mode = %o, want 0600", revRoot, st.Mode().Perm())
 	}
 	entries, err := os.ReadDir(outDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootFiles := 0
+	grantFiles := 0
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "roots-") {
-			rootFiles++
+		if strings.HasPrefix(e.Name(), "grant-") {
+			grantFiles++
 		}
 	}
-	if rootFiles != 1 {
-		t.Fatalf("retained roots-*.pem files = %d, want 1 after confirmation", rootFiles)
+	if grantFiles != 1 {
+		t.Fatalf("retained grant-*.pem files = %d, want 1 after confirmation", grantFiles)
 	}
 }
 
@@ -514,18 +520,18 @@ func TestRenderConfigHandoffBackendTLSAndMixedSplitFallback(t *testing.T) {
 }
 
 type handoffFakeFiberClient struct {
-	mu            sync.Mutex
-	endpoint      string
-	serverCertPEM string
-	serverPin     string
-	callerCert    *tls.Certificate
-	sessions      map[string]string
-	fiberSession  map[string]string
-	clones        int
-	attaches      int
-	forgets       int
-	running       int
-	seq           uint64
+	mu               sync.Mutex
+	endpoint         string
+	serverPubCertPEM string
+	serverPin        string
+	callerCert       *tls.Certificate
+	sessions         map[string]string
+	fiberSession     map[string]string
+	clones           int
+	attaches         int
+	forgets          int
+	running          int
+	seq              uint64
 }
 
 func (c *handoffFakeFiberClient) WatchSnapshot(grantUID string) (consumer.Status, bool) {
@@ -541,7 +547,7 @@ func (c *handoffFakeFiberClient) WatchSnapshot(grantUID string) (consumer.Status
 func (c *handoffFakeFiberClient) Clone(ctx context.Context, _, session string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	fiberdintegration.RecordCloneServerCertPEM(ctx, c.serverCertPEM)
+	fiberdintegration.RecordCloneServerPubCertPEM(ctx, c.serverPubCertPEM)
 	fiberdintegration.RecordCloneCallerCert(ctx, c.callerCert)
 	if c.sessions == nil {
 		c.sessions = make(map[string]string)
@@ -652,10 +658,10 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 
 	srvID, srvPin := newTestGrantServerIdentity(t, 42, "grant-handoff-1")
 	fc := &handoffFakeFiberClient{
-		endpoint:      "10.244.2.19:8485",
-		serverCertPEM: string(srvID.CertPEM),
-		serverPin:     srvPin,
-		callerCert:    &pair1,
+		endpoint:         "10.244.2.19:8485",
+		serverPubCertPEM: string(srvID.CertPEM),
+		serverPin:        srvPin,
+		callerCert:       &pair1,
 	}
 
 	routesDir := t.TempDir()
@@ -930,6 +936,7 @@ func TestControllerDetectsHandoffFromCapacityGrant(t *testing.T) {
 		GenerationProbeURL: "http://" + probeLis.Addr().String(),
 		Now:                func() time.Time { return now },
 	}
+	tlsStore.OnReload = ctrl.ReloadHandoffTLS
 	if err := ctrl.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -938,12 +945,27 @@ func TestControllerDetectsHandoffFromCapacityGrant(t *testing.T) {
 	if !ok || !gotRev.Handoff {
 		t.Fatalf("reconciled RevisionRoute = %#v, want Handoff=true", gotRev)
 	}
+	// Before the first Clone reveals ServerPubCertPEM, the cold Revision routes
+	// via the 127.0.0.1 local proxy without any synthetic bootstrap certificate;
+	// once EnsureRevisionTrusted confirms ServerPubCertPEM, RenderConfig promotes
+	// the route to zero-loopback backendTLS.
+	coldRendered, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(coldRendered), "backendTLS:") {
+		t.Fatalf("cold Revision without confirmed ServerPubCertPEM rendered backendTLS prematurely:\n%s", coldRendered)
+	}
+	grantSrvID, _ := newTestGrantServerIdentity(t, 77, "grant-app-handoff")
+	if err := tlsStore.EnsureRevisionTrusted(context.Background(), "default/app-handoff-00001", string(grantSrvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
 	rendered, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(rendered), "backendTLS:") || !strings.Contains(string(rendered), "insecureHost: true") {
-		t.Fatalf("expected backendTLS in rendered config:\n%s", rendered)
+		t.Fatalf("expected backendTLS in rendered config after ServerPubCertPEM confirmed:\n%s", rendered)
 	}
 
 	// Flipping CapacityGrant spec.endpointMode in place (without changing Revision UID)
@@ -1018,29 +1040,26 @@ func TestExtProcValidatesMatchedRouteTLSGenInsteadOfWallClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tlsStore.StartBridge("127.0.0.1:0", func(context.Context, string, string, string, *tls.Certificate) (net.Conn, error) {
-		return nil, errors.New("unused")
-	}); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { _ = tlsStore.Close() })
 	tlsStore.OnReload = func(context.Context) error { return nil }
 
-	oldTLSGen := tlsStore.Config().ID()
-
-	srvID, srvPin := newTestGrantServerIdentity(t, 99, "grant-stale-gen")
-	if err := tlsStore.EnsureTrusted(context.Background(), string(srvID.CertPEM)); err != nil {
+	srvOld, _ := newTestGrantServerIdentity(t, 98, "grant-old")
+	if err := tlsStore.EnsureRevisionTrusted(context.Background(), "default/other-rev", string(srvOld.CertPEM)); err != nil {
 		t.Fatal(err)
 	}
-	// Wait past the old 500ms wall-clock grace window!
-	time.Sleep(550 * time.Millisecond)
+	_, oldTLSGen := tlsStore.Config().RouteRootAndID([]WeightedSplit{{Namespace: "default", Revision: "other-rev", Handoff: true}})
+
+	srvID, srvPin := newTestGrantServerIdentity(t, 99, "grant-stale-gen")
+	if err := tlsStore.EnsureRevisionTrusted(context.Background(), "default/stale-gen-rev", string(srvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
 
 	dns := NewHandoffDNS(nil)
 	fc := &handoffFakeFiberClient{
-		endpoint:      "10.244.3.10:8485",
-		serverCertPEM: string(srvID.CertPEM),
-		serverPin:     srvPin,
-		callerCert:    &pair1,
+		endpoint:         "10.244.3.10:8485",
+		serverPubCertPEM: string(srvID.CertPEM),
+		serverPin:        srvPin,
+		callerCert:       &pair1,
 	}
 	routesDir := t.TempDir()
 	rev := fiberdintegration.RevisionRoute{
@@ -1099,7 +1118,9 @@ func TestExtProcValidatesMatchedRouteTLSGenInsteadOfWallClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a request that matched oldTLSGen BEFORE reload and reached Process >550ms later.
+	// Simulate a request matched to a route whose tlsGen does NOT cover srvID.CertPEM:
+	// ExtProc must refuse direct dial (503 Retry-After: 1) rather than letting
+	// agentgateway dial against a mismatched RootCertStore.
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "stale-gen-route", "tlsGen": oldTLSGen})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
 		MetadataContext: &corev3.Metadata{
@@ -1121,14 +1142,14 @@ func TestExtProcValidatesMatchedRouteTLSGenInsteadOfWallClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotTarget := resp.GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
 	_ = stream.CloseSend()
-	if !strings.HasPrefix(gotTarget, "br") {
-		t.Fatalf("request on stale route tlsGen=%q bypassed bridge with direct target %q", oldTLSGen, gotTarget)
+	imm := resp.GetImmediateResponse()
+	if imm == nil || imm.GetStatus().GetCode() != 503 {
+		t.Fatalf("request on mismatched route tlsGen=%q did not return 503 reload response: %+v", oldTLSGen, resp)
 	}
 }
 
-func TestHandoffBridgeAcceptsPreviousRouteDownstreamLeafAndIsolatesPerGrantRoot(t *testing.T) {
+func TestHandoffPerRevisionPubCertIsolationAndConfirmedCertSequencing(t *testing.T) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -1146,64 +1167,59 @@ func TestHandoffBridgeAcceptsPreviousRouteDownstreamLeafAndIsolatesPerGrantRoot(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+
+	// 1. ConfirmedCertFiles must keep returning leaf v1 even after v2 is written
+	// to disk until SyncClientCert confirms reload in agentgateway!
+	_ = os.WriteFile(srcCert, cert2, 0o600)
+	_ = os.WriteFile(srcKey, key2, 0o600)
+	cfBefore, kfBefore := store.ConfirmedCertFiles()
+	loadedBefore, err := tls.LoadX509KeyPair(cfBefore, kfBefore)
+	if err != nil || !bytes.Equal(loadedBefore.Certificate[0], pair1.Certificate[0]) {
+		t.Fatalf("ConfirmedCertFiles switched to v2 before agentgateway confirmation")
+	}
+	// RefreshForSync updates clientLeafDER on disk while keeping confirmedLeafDER
+	// on v1 so warm reuse slots are NOT evicted while v2 awaits confirmation!
+	if _, err := store.RefreshForSync(); err != nil {
+		t.Fatal(err)
+	}
+	if !store.MatchesConfirmedClientLeaf(&pair1) || store.MatchesDiskClientLeaf(&pair1) {
+		t.Fatal("expected pair1 to match confirmed leaf (no eviction) while differing from unconfirmed disk leaf")
+	}
+
 	var reloads atomic.Int32
 	store.OnReload = func(context.Context) error {
 		reloads.Add(1)
 		return nil
 	}
-
-	var upstreamSawLeaf2 atomic.Bool
-	if err := store.StartBridge("127.0.0.1:0", func(
-		_ context.Context,
-		_, _, _ string,
-		callerCert *tls.Certificate,
-	) (net.Conn, error) {
-		if callerCert != nil && len(callerCert.Certificate) > 0 && bytes.Equal(callerCert.Certificate[0], pair2.Certificate[0]) {
-			upstreamSawLeaf2.Store(true)
-		}
-		a, b := net.Pipe()
-		go func() {
-			defer b.Close()
-			buf := make([]byte, 4)
-			_, _ = b.Read(buf)
-			_, _ = b.Write([]byte("pong"))
-		}()
-		return a, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	oldTLSGen := store.Config().ID()
-
-	// Rotate client leaf to v2 and confirm it in the store: both clientLeafDER
-	// and confirmedLeafDER are now v2, while a request already matched to
-	// oldTLSGen in agentgateway still presents downstream leaf v1 to the bridge!
-	_ = os.WriteFile(srcCert, cert2, 0o600)
-	_ = os.WriteFile(srcKey, key2, 0o600)
 	if err := store.SyncClientCert(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	cfAfter, kfAfter := store.ConfirmedCertFiles()
+	loadedAfter, err := tls.LoadX509KeyPair(cfAfter, kfAfter)
+	if err != nil || !bytes.Equal(loadedAfter.Certificate[0], pair2.Certificate[0]) {
+		t.Fatalf("ConfirmedCertFiles did not advance to v2 after SyncClientCert confirmation")
+	}
 
-	srvA, pinA := newTestGrantServerIdentity(t, 11, "grant-a")
-	srvA2, pinA2 := newTestGrantServerIdentity(t, 12, "grant-a")
-	srvB, pinB := newTestGrantServerIdentity(t, 22, "grant-b")
-	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA, string(srvA.CertPEM)); err != nil {
+	// 2. Multi-Home-Pod stability + strict cross-Revision public cert isolation
+	// (no generated bridge anchor in grant-<tag>.pem!).
+	srvA, _ := newTestGrantServerIdentity(t, 11, "grant-a")
+	srvA2, _ := newTestGrantServerIdentity(t, 12, "grant-a")
+	srvB, _ := newTestGrantServerIdentity(t, 22, "grant-b")
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", string(srvA.CertPEM)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA2, string(srvA2.CertPEM)); err != nil {
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", string(srvA2.CertPEM)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-b", pinB, string(srvB.CertPEM)); err != nil {
+	if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-b", string(srvB.CertPEM)); err != nil {
 		t.Fatal(err)
 	}
 	reloadsAfterSetup := reloads.Load()
-	// Alternating between two Home Pods of the SAME Revision (pinA, pinA2) must
-	// NOT trigger any reload churn, while still keeping Grant B isolated out!
 	for range 4 {
-		if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA, string(srvA.CertPEM)); err != nil {
+		if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", string(srvA.CertPEM)); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", pinA2, string(srvA2.CertPEM)); err != nil {
+		if err := store.EnsureRevisionTrusted(context.Background(), "default/rev-a", string(srvA2.CertPEM)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1211,46 +1227,6 @@ func TestHandoffBridgeAcceptsPreviousRouteDownstreamLeafAndIsolatesPerGrantRoot(
 		t.Fatalf("multi-Home-Pod Revision triggered %d extra reloads, want 0", got-reloadsAfterSetup)
 	}
 
-	brKey, brHost, brPort, err := store.IssueBridgeTicketForRoute(
-		oldTLSGen,
-		"10.244.0.9:8485",
-		"rk000000000000000000000001",
-		pinA,
-		&pair2,
-		time.Now().Add(time.Minute),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	rootBytes, err := os.ReadFile(store.Config().RootFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(rootBytes)
-	downConn, err := tls.Dial("tcp", net.JoinHostPort(brHost, brPort), &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		ServerName:   brKey + handoff.Suffix,
-		RootCAs:      roots,
-		Certificates: []tls.Certificate{pair1},
-	})
-	if err != nil {
-		t.Fatalf("bridge rejected previous generation downstream leaf v1: %v", err)
-	}
-	_, _ = downConn.Write([]byte("ping"))
-	reply := make([]byte, 4)
-	if _, err := downConn.Read(reply); err != nil || string(reply) != "pong" {
-		_ = downConn.Close()
-		t.Fatalf("bridge splice reply = %q, err = %v", reply, err)
-	}
-	_ = downConn.Close()
-	if !upstreamSawLeaf2.Load() {
-		t.Fatal("bridge did not dial upstream Fiber with renewed callerCert v2")
-	}
-
-	// Verify RenderConfig isolates each Revision's backendTLS.root to ONLY its
-	// own grant certificate so Grant B's key cannot impersonate Grant A's Fiber.
 	hcfg := store.Config()
 	hcfg.DNSEnabled = true
 	renderedBytes, err := RenderConfig(ConfigOptions{
@@ -1297,6 +1273,20 @@ func TestHandoffBridgeAcceptsPreviousRouteDownstreamLeafAndIsolatesPerGrantRoot(
 	revARootPEM, err := os.ReadFile(revARootPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Verify grant-<tag>.pem contains ONLY srvA and srvA2 (2 certificates, no synthetic bridge CA!).
+	rest := revARootPEM
+	certCount := 0
+	for {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		certCount++
+	}
+	if certCount != 2 {
+		t.Fatalf("route-rev-a grant root contained %d certificates, want exactly 2 (no synthetic anchor)", certCount)
 	}
 	revAPool := x509.NewCertPool()
 	revAPool.AppendCertsFromPEM(revARootPEM)

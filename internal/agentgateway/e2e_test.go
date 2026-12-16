@@ -1023,7 +1023,7 @@ func (h *e2eHandoffHome) WatchSnapshot(grantUID string) (consumer.Status, bool) 
 func (h *e2eHandoffHome) Clone(ctx context.Context, _, session string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	fiberdintegration.RecordCloneServerCertPEM(ctx, string(h.id.CertPEM))
+	fiberdintegration.RecordCloneServerPubCertPEM(ctx, string(h.id.CertPEM))
 	fiberdintegration.RecordCloneCallerCert(ctx, h.callerCert)
 	if session != "" {
 		if existingID, ok := h.sessions[session]; ok {
@@ -1246,10 +1246,10 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tlsStore.StartBridge(hostIP+":0", router.DialFiberWithCert); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { _ = tlsStore.Close() })
+	router.OnHandoffPubCert = func(namespace, revision, serverPubCertPEM string) {
+		tlsStore.TriggerEnsureRevisionTrustedAsync(namespace+"/"+revision, serverPubCertPEM)
+	}
 
 	extProcLis, err := net.Listen("tcp", hostIP+":0")
 	if err != nil {
@@ -1357,7 +1357,11 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 			GenerationProbeURL: fmt.Sprintf("http://127.0.0.1:%d", internalPort),
 			ProbeWaitTimeout:   10 * time.Second,
 		}
-		return ctrl.waitAgentgatewayReady(ctx, gen)
+		if err := ctrl.waitAgentgatewayReady(ctx, gen); err != nil {
+			return err
+		}
+		tlsStore.MarkGenerationConfirmed(hcfg)
+		return nil
 	}
 	if err := writeAndProbe(context.Background(), false); err != nil {
 		t.Fatal(err)
@@ -1379,7 +1383,18 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	go func() { _ = grpcSrv.Serve(extProcLis) }()
 	t.Cleanup(grpcSrv.Stop)
 
-	wsSrv := &http.Server{Handler: &WebSocketHandler{Router: router, Table: table}}
+	var localProxyHits atomic.Int64
+	wsProtocols := new(http.Protocols)
+	wsProtocols.SetHTTP1(true)
+	wsProtocols.SetUnencryptedHTTP2(true)
+	baseWSHandler := &WebSocketHandler{Router: router, Table: table}
+	wsSrv := &http.Server{
+		Protocols: wsProtocols,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			localProxyHits.Add(1)
+			baseWSHandler.ServeHTTP(w, r)
+		}),
+	}
 	go func() { _ = wsSrv.Serve(wsLis) }()
 	t.Cleanup(func() { _ = wsSrv.Close() })
 
@@ -1459,6 +1474,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	// and verify subsequent requests bypass the bridge completely (zero-loopback)
 	// while preserving the downstream Host header!
 	for i := 1; i <= 3; i++ {
+		localBefore := localProxyHits.Load()
 		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/hello", httpPort), nil)
 		req.Host = "fresh-ho.default.localhost"
 		resp, err := http.DefaultClient.Do(req)
@@ -1475,19 +1491,42 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 		}
 		if i == 1 {
 			confirmDeadline := time.Now().Add(5 * time.Second)
-			for !tlsStore.IsTrustedConfirmed(string(home1.id.CertPEM)) {
+			for !tlsStore.IsRevisionTrustedConfirmed("default/fresh-handoff", string(home1.id.CertPEM)) {
 				if time.Now().After(confirmDeadline) {
-					t.Fatal("timed out waiting for async home1 trust confirmation")
+					t.Fatal("timed out waiting for async fresh-handoff trust confirmation")
 				}
 				time.Sleep(25 * time.Millisecond)
 			}
+		} else if gotLocalDelta := localProxyHits.Load() - localBefore; gotLocalDelta != 0 {
+			t.Fatalf("warm fresh HANDOFF #%d hit local proxy %d times, want 0 (zero-loopback)", i, gotLocalDelta)
 		}
 	}
 
-	// 2. Zero-loopback reuse HANDOFF: 5 sequential requests reuse the SAME direct
-	// agentgateway -> Home Pod TLS 1.3 splice (`connReq` increments 1..5 on the
-	// same fiber) with ZERO bridge hops and ZERO Clone(ATTACH) RPCs!
-	bridgeBeforeReuse := tlsStore.BridgeConns.Load()
+	// 2. Cold bootstrap + warm zero-loopback reuse HANDOFF: Request #0 warms
+	// `default/reuse-handoff` via local proxy and confirms its grant-<tag>.pem,
+	// then 5 sequential requests reuse the SAME direct agentgateway -> Home Pod
+	// TLS 1.3 splice (`connReq` increments 1..5 on the same fiber) with ZERO
+	// local-proxy hops and ZERO Clone(ATTACH) RPCs!
+	warmReuseReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/reuse-bootstrap", httpPort), nil)
+	warmReuseReq.Host = "reuse-ho.default.localhost"
+	warmReuseResp, err := http.DefaultClient.Do(warmReuseReq)
+	if err != nil {
+		t.Fatalf("reuse HANDOFF bootstrap GET: %v", err)
+	}
+	_, _ = io.ReadAll(warmReuseResp.Body)
+	_ = warmReuseResp.Body.Close()
+	if warmReuseResp.StatusCode != http.StatusOK {
+		t.Fatalf("reuse HANDOFF bootstrap status = %d, want 200", warmReuseResp.StatusCode)
+	}
+	reuseConfirmDeadline := time.Now().Add(5 * time.Second)
+	for !tlsStore.IsRevisionTrustedConfirmed("default/reuse-handoff", string(home1.id.CertPEM)) {
+		if time.Now().After(reuseConfirmDeadline) {
+			t.Fatal("timed out waiting for async reuse-handoff trust confirmation")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	localBeforeReuse := localProxyHits.Load()
 	home1.mu.Lock()
 	clonesBeforeReuse := home1.clones
 	attachesBeforeReuse := home1.attaches
@@ -1508,21 +1547,21 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 			t.Fatalf("reuse HANDOFF #%d = %d %s, want %s and preserved Host", i, resp.StatusCode, body, wantConnReq)
 		}
 	}
-	if gotBridgeDelta := tlsStore.BridgeConns.Load() - bridgeBeforeReuse; gotBridgeDelta != 0 {
-		t.Fatalf("warm reuse HANDOFF used %d bridge connections, want 0 (direct zero-loopback)", gotBridgeDelta)
+	if gotLocalDelta := localProxyHits.Load() - localBeforeReuse; gotLocalDelta != 0 {
+		t.Fatalf("warm reuse HANDOFF used %d local-proxy requests, want 0 (direct zero-loopback)", gotLocalDelta)
 	}
 	home1.mu.Lock()
 	clonesDelta := home1.clones - clonesBeforeReuse
 	attachesDelta := home1.attaches - attachesBeforeReuse
 	home1.mu.Unlock()
-	if clonesDelta != 1 || attachesDelta != 0 {
-		t.Fatalf("reuse HANDOFF clonesDelta=%d attachesDelta=%d, want 1 and 0", clonesDelta, attachesDelta)
+	if clonesDelta != 0 || attachesDelta != 0 {
+		t.Fatalf("warm reuse HANDOFF clonesDelta=%d attachesDelta=%d, want 0 and 0", clonesDelta, attachesDelta)
 	}
 
 	// 3. Cold + warm zero-loopback h2c HANDOFF to a SECOND Home Pod (`home2` with
-	// distinct `*.fiberd` Ed25519 identity): Request #1 succeeds immediately while
-	// triggering async reload, and Request #2 runs zero-loopback direct HTTP/2
-	// prior-knowledge + trailers inside raw TLS 1.3 splice (empty ALPN)!
+	// distinct `*.fiberd` Ed25519 identity): Request #1 succeeds over local proxy
+	// while triggering async reload, and Request #2 runs zero-loopback direct
+	// HTTP/2 prior-knowledge + trailers inside raw TLS 1.3 splice (empty ALPN)!
 	h2cProtocols := new(http.Protocols)
 	h2cProtocols.SetUnencryptedHTTP2(true)
 	h2cClient := &http.Client{
@@ -1530,7 +1569,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 		Timeout:   5 * time.Second,
 	}
 	for attempt := 1; attempt <= 2; attempt++ {
-		bridgeBeforeH2C := tlsStore.BridgeConns.Load()
+		localBeforeH2C := localProxyHits.Load()
 		grpcReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/pkg.Handoff/Echo", internalPort), http.NoBody)
 		grpcReq.Host = "h2c-ho.default.svc.cluster.local"
 		grpcReq.Header.Set("Content-Type", "application/grpc")
@@ -1548,14 +1587,14 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 		}
 		if attempt == 1 {
 			confirmDeadline := time.Now().Add(5 * time.Second)
-			for !tlsStore.IsTrustedConfirmed(string(home2.id.CertPEM)) {
+			for !tlsStore.IsRevisionTrustedConfirmed("default/h2c-handoff", string(home2.id.CertPEM)) {
 				if time.Now().After(confirmDeadline) {
-					t.Fatal("timed out waiting for async home2 trust confirmation")
+					t.Fatal("timed out waiting for async h2c-handoff trust confirmation")
 				}
 				time.Sleep(25 * time.Millisecond)
 			}
-		} else if gotBridgeDelta := tlsStore.BridgeConns.Load() - bridgeBeforeH2C; gotBridgeDelta != 0 {
-			t.Fatalf("warm h2c HANDOFF used %d bridge connections, want 0 (direct zero-loopback)", gotBridgeDelta)
+		} else if gotLocalDelta := localProxyHits.Load() - localBeforeH2C; gotLocalDelta != 0 {
+			t.Fatalf("warm h2c HANDOFF used %d local-proxy requests, want 0 (direct zero-loopback)", gotLocalDelta)
 		}
 	}
 

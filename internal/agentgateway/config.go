@@ -643,24 +643,24 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				}
 			}
 		}
-		handoffTLSReady := opts.Handoff != nil &&
+		var routeRootFile, routeTLSGen string
+		if opts.Handoff != nil &&
 			opts.Handoff.DNSEnabled &&
 			opts.Handoff.CertFile != "" &&
-			opts.Handoff.KeyFile != "" &&
-			opts.Handoff.RootFile != ""
-		allFiberHandoff := hasHandoffSplit && !hasDirectFiberSplit && !hasService && handoffTLSReady
-		hasMixedEndpointMode := hasHandoffSplit && (!handoffTLSReady || hasDirectFiberSplit)
-		// HANDOFF routes isolate agentgateway's connection pool by per-Fiber
-		// `<routing_key>.fiberd` SNI, so reuse Revisions run zero-loopback on
-		// ext_proc as well; only direct reuse, mixed H1+H2C, mixed Service+Fiber,
-		// or mixed direct+handoff splits use WebSocketHandler's local proxy.
+			opts.Handoff.KeyFile != "" {
+			routeRootFile, routeTLSGen = opts.Handoff.RouteRootAndID(rule.Splits)
+		}
+		allFiberHandoff := hasHandoffSplit && !hasDirectFiberSplit && !hasService && routeRootFile != ""
+		hasMixedEndpointMode := hasHandoffSplit && (!allFiberHandoff || hasDirectFiberSplit)
+		// HANDOFF routes with a confirmed per-Revision public certificate bundle
+		// isolate agentgateway's connection pool by per-Fiber `<routing_key>.fiberd`
+		// SNI and run zero-loopback on ext_proc; cold HANDOFF Revisions (before
+		// their first Clone reveals ServerPubCertPEM), multi-grant canary splits,
+		// direct reuse, mixed H1+H2C, and mixed Service+Fiber routes forward
+		// through WebSocketHandler's 127.0.0.1 local proxy.
 		useLocalProxy := (hasH1 && hasH2C) || (hasService && hasFiber) || hasMixedEndpointMode || (hasReuse && !allFiberHandoff)
 
 		if useLocalProxy {
-			// Routes mixing HTTP/1.1 + h2c splits, mixing Service + Fiber splits,
-			// or targeting reuse Revisions forward through WebSocketHandler's local
-			// proxy so per-split protocol selection and FiberID-keyed idle-only
-			// connection pooling + Reverify on pool miss are enforced.
 			mixedPolicies := map[string]any{
 				"requestHeaderModifier": map[string]any{
 					"set": map[string]string{
@@ -673,15 +673,26 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 					"authority": map[string]any{"full": rule.RewriteHost},
 				}
 			}
+			localHTTPPolicy := map[string]any{}
+			if rule.Timeout > 0 {
+				localHTTPPolicy["requestTimeout"] = rule.Timeout.String()
+			}
+			if rule.H2C || (hasH2C && !hasH1) {
+				localHTTPPolicy["version"] = "HTTP/2.0"
+			}
+			mixedBackend := map[string]any{
+				"weight": 1,
+				"host":   opts.WebSocketAddr,
+			}
+			if len(localHTTPPolicy) > 0 {
+				mixedBackend["policies"] = map[string]any{"http": localHTTPPolicy}
+			}
 			mixedRoute := map[string]any{
 				"name":     routeName,
 				"gateways": attached,
 				"matches":  httpMatches,
 				"policies": mixedPolicies,
-				"backends": []any{map[string]any{
-					"weight": 1,
-					"host":   opts.WebSocketAddr,
-				}},
+				"backends": []any{mixedBackend},
 			}
 			routes = appendRouteForHostsWithInternalExact(routes, mixedRoute, rule.Hostnames, internalExtraExact[ruleIdx], hasInternalTLS)
 			continue
@@ -694,10 +705,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		routeMetaContext := map[string]any{
 			"id": fmt.Sprintf("%q", rule.ID),
 		}
-		var routeRootFile string
 		if allFiberHandoff {
-			var routeTLSGen string
-			routeRootFile, routeTLSGen = opts.Handoff.RouteRootAndID(rule.Splits)
 			routeMetaContext["tlsGen"] = fmt.Sprintf("%q", routeTLSGen)
 		}
 		routePolicies := map[string]any{
