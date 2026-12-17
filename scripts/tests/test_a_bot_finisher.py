@@ -99,6 +99,34 @@ class FinisherTests(unittest.TestCase):
     def test_api_errors_are_not_reported_as_an_empty_queue(self):
         self.run_selector(api_error=True, error="API unavailable")
 
+    def test_publication_allows_only_the_root_readme_exception(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
+        )
+        step = next(s for s in lock["jobs"]["safe_outputs"]["steps"]
+                    if s.get("id") == "process_safe_outputs")
+        config = json.loads(step["env"]["GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"])[
+            "push_to_pull_request_branch"]
+        self.assertEqual(config.get("protected_files_path_exclude"), ["README.md"])
+        self.assertEqual(config["protected_files_policy"], "blocked")
+        self.assertTrue(config["protect_top_level_dot_folders"])
+        self.assertTrue({"README.md", "go.mod", "AGENTS.md"} <= set(config["protected_files"]))
+
+    def test_native_failure_issues_use_default_footers(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
+        )
+        conclusion = lock["jobs"]["conclusion"]
+        step = next(s for s in conclusion["steps"] if s.get("name") == "Handle agent failure")
+        env = {**lock.get("env", {}), **conclusion.get("env", {}), **step.get("env", {})}
+        self.assertEqual(env["GH_AW_FAILURE_REPORT_AS_ISSUE"], "true")
+        self.assertEqual(env["GH_AW_CODE_PUSH_FAILURE_COUNT"],
+                         "${{ needs.safe_outputs.outputs.code_push_failure_count }}")
+        messages = json.loads(env.get("GH_AW_SAFE_OUTPUT_MESSAGES", "{}"))
+        for kind in ("agentFailureIssue", "agentFailureComment"):
+            with self.subTest(kind=kind):
+                self.assertNotIn(kind, messages)
+
     def test_publication_cannot_use_an_extra_ci_trigger_token(self):
         lock = yaml.safe_load(
             (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()

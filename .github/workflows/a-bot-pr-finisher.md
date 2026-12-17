@@ -101,17 +101,21 @@ jobs:
     needs: [preflight]
 safe-outputs:
   github-token: ${{ secrets.GITHUB_TOKEN }}
-  report-issues: false
+  report-failure-as-issue: true
   report-incomplete: false
   report-missing-tool: false
   report-missing-data: false
+  threat-detection:
+    report-as-issue: false
   push-to-pull-request-branch:
     target: ${{ needs.preflight.outputs.pr_number }}
     github-token-for-extra-empty-commit: none
     required-author: app/github-actions
     required-title-prefix: "[a-bot] "
     required-labels: [a-bot-fix, automation]
-    protected-files: blocked
+    protected-files:
+      policy: blocked
+      exclude: ["/README.md"]
     fallback-as-pull-request: false
     signed-commits: true
     max: 1
