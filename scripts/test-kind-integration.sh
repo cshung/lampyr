@@ -691,6 +691,7 @@ print(fiberd_grants.router_fibers_busy(sys.argv[2], sys.argv[3]))
       --url "$url" \
       --requests 100 \
       --concurrency 1 \
+      --wait-for-serving \
       --output "$release_results/latency.json"
     python3 "$repo_root/scripts/release-gate.py" \
       --context "$context" \

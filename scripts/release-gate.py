@@ -56,7 +56,11 @@ def service_pods(context, service):
     return len(output.splitlines()) if output else 0
 
 
-def request_once(parsed, expected):
+class RevisionUnready(RuntimeError):
+    pass
+
+
+def request_once(parsed, expected, timeout=10):
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
@@ -64,7 +68,7 @@ def request_once(parsed, expected):
     connection = http.client.HTTPSConnection(
         parsed.hostname,
         parsed.port or 443,
-        timeout=10,
+        timeout=timeout,
         context=context,
     )
     connection.request("GET", parsed.path or "/")
@@ -74,6 +78,8 @@ def request_once(parsed, expected):
     body = first + response.read()
     clone_ms = response.getheader("X-Fiberd-Clone-Ms")
     connection.close()
+    if response.status == 503 and body == b"Knative Revision is not ready\n":
+        raise RevisionUnready(f"HTTP {response.status}: {body!r}")
     if response.status != 200:
         raise RuntimeError(f"HTTP {response.status}: {body[:200]!r}")
     text = body.decode()
@@ -82,6 +88,19 @@ def request_once(parsed, expected):
     if clone_ms is None:
         raise RuntimeError("response missing X-Fiberd-Clone-Ms")
     return ttfb_ms, int(clone_ms)
+
+
+def wait_for_serving(parsed, expected, timeout=30):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            request_once(parsed, expected, timeout=min(10, remaining))
+            return
+        except RevisionUnready as error:
+            last_error = error
+        time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+    raise RuntimeError(f"revision did not start serving after scaling: {last_error}") from last_error
 
 
 def percentile(values, percent):
@@ -127,6 +146,8 @@ def main():
     parser.add_argument("--p95-ms", type=float, default=250)
     parser.add_argument("--expected", default="")
     parser.add_argument("--output", default="")
+    parser.add_argument("--wait-for-serving", action="store_true",
+                        help="wait for routing to settle before measuring requests")
     args = parser.parse_args()
 
     parsed = urllib.parse.urlparse(args.url)
@@ -143,6 +164,8 @@ def main():
         "json",
     ))
     revision = active_revision(service)
+    if args.wait_for_serving:
+        wait_for_serving(parsed, args.expected)
     grant = fiberd_grants.grant(args.context, revision)
     home = fiberd_grants.home_pod(args.context, grant)
     before = wait_idle(args.context, args.service, revision, home, 120)

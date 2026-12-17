@@ -1508,6 +1508,41 @@ class ReleaseGateTests(unittest.TestCase):
         cls.gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.gate)
 
+    def test_post_scale_probe_retries_only_the_router_readiness_response(self):
+        def response(status, body):
+            result = Mock(status=status)
+            result.read.side_effect = [body[:1], body[1:]]
+            result.getheader.return_value = "12"
+            return result
+
+        with (
+            patch.object(self.gate.http.client, "HTTPSConnection") as connect,
+            patch.object(self.gate.time, "sleep"),
+        ):
+            parsed = self.gate.urllib.parse.urlparse("https://hello.localhost/test")
+            connect.return_value.getresponse.side_effect = [
+                response(503, b"Knative Revision is not ready\n"),
+                response(200, b"ok"),
+                response(503, b"other"),
+            ]
+            self.gate.wait_for_serving(parsed, "ok")
+            self.assertEqual(connect.call_count, 2)
+
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                self.gate.wait_for_serving(parsed, "ok")
+            self.assertEqual(connect.call_count, 3)
+
+    def test_post_scale_probe_fails_at_deadline(self):
+        with (
+            patch.object(self.gate, "request_once",
+                         side_effect=self.gate.RevisionUnready("HTTP 503")) as request,
+            patch.object(self.gate.time, "monotonic", side_effect=[0, 0, 0.5, 1]),
+            patch.object(self.gate.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "did not start serving"):
+                self.gate.wait_for_serving(None, "", timeout=1)
+            request.assert_called_once_with(None, "", timeout=1)
+
     def test_active_revision_uses_resolved_traffic(self):
         service = {"status": {"traffic": [
             {"revisionName": "demo-00001", "percent": 50, "tag": "blue"},
