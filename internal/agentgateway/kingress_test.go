@@ -1050,6 +1050,108 @@ func TestControllerNeverRestoresSupersededRevisionUID(t *testing.T) {
 	}
 }
 
+func TestControllerPrunesRevisionUIDHistoryAfterConfirmedGeneration(t *testing.T) {
+	fc := &fakeFiberClient{endpoint: "10.244.0.10:30001"}
+	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	one := int64(1)
+	newRevision := func(name, uid string) *unstructured.Unstructured {
+		rev := &servingv1.Revision{
+			TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels:    map[string]string{"serving.knative.dev/routingState": "active"},
+				Annotations: map[string]string{
+					"lampyr.dev/fiberd-template": "reg.example/app@sha256:" + strings.Repeat("d", 64),
+					"lampyr.dev/execution-mode":  project.ExecutionFresh,
+				},
+			},
+			Spec: servingv1.RevisionSpec{
+				ContainerConcurrency: &one,
+				PodSpec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name: "user-container",
+				}}},
+			},
+		}
+		rev.Status.InitializeConditions()
+		rev.Status.MarkResourcesAvailableTrue()
+		rev.Status.MarkContainerHealthyTrue()
+		rev.Status.MarkActiveTrue()
+		m, convErr := runtime.DefaultUnstructuredConverter.ToUnstructured(rev)
+		if convErr != nil {
+			t.Fatal(convErr)
+		}
+		obj := &unstructured.Unstructured{Object: m}
+		obj.Object["metadata"].(map[string]any)["uid"] = uid
+		return obj
+	}
+	api := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+		},
+		newRevision("gone-00001", "uid-gone"),
+		newRevision("kept-00001", "uid-kept"),
+	)
+	var rejectProbe bool
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if rejectProbe {
+			http.Error(w, "hold", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probe.Close)
+	controller := &Controller{
+		API:                api,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      true,
+		ConfigPath:         filepath.Join(t.TempDir(), "config.yaml"),
+		CertsDir:           filepath.Join(t.TempDir(), "certs"),
+		GenerationProbeURL: probe.URL,
+		ProbeWaitTimeout:   30 * time.Millisecond,
+	}
+	if err := controller.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := controller.latestRevisionUIDs; len(got) != 2 || got["default/gone-00001"] != "uid-gone" || got["default/kept-00001"] != "uid-kept" {
+		t.Fatalf("confirmed history = %v, want both live Revisions", got)
+	}
+
+	if err := api.Resource(revisionGVR).Namespace("default").Delete(
+		context.Background(),
+		"gone-00001",
+		metav1.DeleteOptions{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	rejectProbe = true
+	if err := controller.Sync(context.Background()); err == nil {
+		t.Fatal("deletion generation unexpectedly acknowledged")
+	}
+	if _, ok := controller.latestRevisionUIDs["default/gone-00001"]; !ok {
+		t.Fatal("unconfirmed generation pruned UID history; superseded UIDs must be retained while a probe fails")
+	}
+
+	rejectProbe = false
+	if err := controller.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := controller.latestRevisionUIDs["default/gone-00001"]; ok {
+		t.Fatalf("UID history retained deleted Revision after confirmed generation: %v", controller.latestRevisionUIDs)
+	}
+	if got := controller.latestRevisionUIDs["default/kept-00001"]; got != "uid-kept" {
+		t.Fatalf("UID history for live Revision = %q, want uid-kept", got)
+	}
+}
+
 func TestControllerFollowUpReviewFixes(t *testing.T) {
 	fc := &fakeFiberClient{endpoint: "10.244.0.10:30001"}
 	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")

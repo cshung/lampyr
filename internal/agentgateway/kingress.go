@@ -665,6 +665,15 @@ func (c *Controller) Sync(ctx context.Context) error {
 		c.Router.SetRevisions(finalRoutes)
 		c.liveReferenced = finalRouted
 		c.liveRevisions = cloneRevisionMap(finalRoutes)
+		// Superseded UIDs are only needed while a generation is unconfirmed,
+		// so reset the history to the confirmed Revision snapshot.
+		confirmedUIDs := make(map[string]string, len(revSnap.uids))
+		for key, uid := range revSnap.uids {
+			if uid != "" {
+				confirmedUIDs[key] = uid
+			}
+		}
+		c.latestRevisionUIDs = confirmedUIDs
 	}
 	c.Table.Replace(rules)
 	c.pruneStaleCertDirs(activeCertDirs)
