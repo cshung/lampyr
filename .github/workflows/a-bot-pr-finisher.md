@@ -35,6 +35,10 @@ checkout:
 tools:
   github:
     toolsets: [default, actions]
+    allowed-repos: public
+    min-integrity: approved
+    trusted-users: ["copilot-pull-request-reviewer", "copilot-pull-request-reviewer[bot]"]
+  bash: ["test"]
 steps:
   - name: Attach the selected PR branch at its pinned revision
     env:
@@ -115,7 +119,7 @@ safe-outputs:
     required-labels: [a-bot-fix, automation]
     protected-files:
       policy: blocked
-      exclude: ["/README.md"]
+      exclude: ["/README.md", "/tests/router-e2e/README.md"]
     fallback-as-pull-request: false
     signed-commits: true
     max: 1

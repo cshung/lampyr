@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import unittest
 
@@ -99,7 +100,37 @@ class FinisherTests(unittest.TestCase):
     def test_api_errors_are_not_reported_as_an_empty_queue(self):
         self.run_selector(api_error=True, error="API unavailable")
 
-    def test_publication_allows_only_the_root_readme_exception(self):
+    def test_compiled_permissions_allow_the_guarded_fixup_command(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
+        )
+        run = next(s["run"] for s in lock["jobs"]["agent"]["steps"]
+                   if "copilot_harness.cjs" in s.get("run", ""))
+        command = next(token for token in shlex.split(run, comments=True)
+                       if "copilot_harness.cjs" in token)
+        args = shlex.split(command, comments=True)
+        allowed = {value for flag, value in zip(args, args[1:]) if flag == "--allow-tool"}
+        self.assertIn("shell(test)", allowed)
+        self.assertIn("shell(git commit:*)", allowed)
+        self.assertNotIn("shell(*)", allowed)
+        self.assertNotIn("--allow-all-tools", args)
+
+    def test_native_integrity_filter_trusts_copilot_review_identities(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
+        )
+        steps = lock["jobs"]["agent"]["steps"]
+        parser = next(s for s in steps if s.get("id") == "parse-guard-vars")
+        self.assertEqual(set(parser["env"]["GH_AW_TRUSTED_USERS_EXTRA"].split(",")), {
+            "copilot-pull-request-reviewer", "copilot-pull-request-reviewer[bot]",
+        })
+        gateway = next(s for s in steps if s.get("id") == "start-mcp-gateway")
+        policy = " ".join(gateway["run"].split())
+        self.assertIn('"min-integrity": "approved"', policy)
+        self.assertIn('"repos": "public"', policy)
+        self.assertIn('"trusted-users": ${GH_AW_GUARD_TRUSTED_USERS}', policy)
+
+    def test_publication_allows_only_the_requested_readme_exceptions(self):
         lock = yaml.safe_load(
             (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
         )
@@ -107,7 +138,8 @@ class FinisherTests(unittest.TestCase):
                     if s.get("id") == "process_safe_outputs")
         config = json.loads(step["env"]["GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"])[
             "push_to_pull_request_branch"]
-        self.assertEqual(config.get("protected_files_path_exclude"), ["README.md"])
+        self.assertEqual(config.get("protected_files_path_exclude"),
+                         ["README.md", "tests/router-e2e/README.md"])
         self.assertEqual(config["protected_files_policy"], "blocked")
         self.assertTrue(config["protect_top_level_dot_folders"])
         self.assertTrue({"README.md", "go.mod", "AGENTS.md"} <= set(config["protected_files"]))
