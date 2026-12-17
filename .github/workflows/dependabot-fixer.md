@@ -149,6 +149,7 @@ safe-outputs:
       - "templates/services/**"
       - "docs/examples/**"
       - "cli/tests/fixtures/adapter-template-versions.json"
+      - "scripts/tests/test_preview_workflow.py"
       - "site/**"
       - "go.mod"
       - "go.sum"
@@ -203,6 +204,16 @@ isolation and security boundaries.
 
 Inspect `git diff origin/main...HEAD`. Fix the dependency update and its
 required co-moving files, not unrelated failures.
+
+### GitHub Actions pins
+
+If a Dependabot update to `.github/workflows/release.yml` fails
+`test_actions_are_pinned_and_checkouts_drop_credentials` on a `PINS` SHA
+mismatch, update only the affected `PINS` values in
+`scripts/tests/test_preview_workflow.py` to match the pins already on the PR.
+Confirm all uses of each affected action in the release workflow agree.
+Run `python3 scripts/tests/test_preview_workflow.py` before and after the
+change. Do not edit the workflows or change the assertions or expected counts.
 
 ### Service templates and generated examples
 

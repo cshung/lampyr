@@ -177,7 +177,8 @@ class DependabotFixerTests(unittest.TestCase):
         self.assertEqual(config["required_author"], "app/dependabot")
         self.assertEqual(config["required_labels"], ["dependencies"])
         self.assertEqual(config["protected_files_policy"], "allowed")
-        self.assertTrue(config["allowed_files"])
+        self.assertIn("scripts/tests/test_preview_workflow.py", config["allowed_files"])
+        self.assertFalse(config.get("allow_workflows", False))
         env = {**lock.get("env", {}), **publisher.get("env", {}), **step.get("env", {})}
         self.assertFalse(env.get("GH_AW_CI_TRIGGER_TOKEN"))
 
