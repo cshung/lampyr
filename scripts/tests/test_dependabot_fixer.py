@@ -148,6 +148,18 @@ class DependabotFixerTests(unittest.TestCase):
                 self.data["error"] = endpoint
                 self.run_selector(error="API unavailable")
 
+    def test_native_github_policy_allows_ci_logs_without_private_reads_or_writes(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/dependabot-fixer.lock.yml").read_text()
+        )
+        gateway = next(s for s in lock["jobs"]["agent"]["steps"]
+                       if s.get("id") == "start-mcp-gateway")
+        policy = " ".join(gateway["run"].split())
+        self.assertIn('"min-integrity": "none"', policy)
+        self.assertIn('"repos": "public"', policy)
+        self.assertIn('"GITHUB_READ_ONLY": "1"', policy)
+        self.assertNotIn('"forcePublicRepos": false', policy)
+
     def test_native_publication_replaces_custom_publish_and_checkpoint_jobs(self):
         lock = yaml.safe_load(
             (ROOT / ".github/workflows/dependabot-fixer.lock.yml").read_text()

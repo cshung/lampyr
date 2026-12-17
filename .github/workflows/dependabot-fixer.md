@@ -46,6 +46,9 @@ network:
 tools:
   github:
     toolsets: [default, actions]
+    allowed-repos: public
+    # CI logs have none integrity: https://github.github.com/gh-aw/reference/integrity/
+    min-integrity: none
   bash: ["bash", "build/ly", "node", "npm", "npx", "cp", "rm", "mkdir", "mktemp", "diff", "sha256sum", "jq"]
 steps:
   - name: Attach the selected PR branch at its pinned revision
