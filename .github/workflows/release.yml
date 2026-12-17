@@ -413,6 +413,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SUFFIX: ${{ needs.version.outputs.suffix }}
         run: |
+          just download-go-modules .
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             just package-release "$GITHUB_REF_NAME" "$PWD/build/providers-linux"
           else
@@ -600,6 +601,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/require-new-release.sh "$GITHUB_REF_NAME"
+
+      - name: Download Go modules
+        if: matrix.image != 'hluk-helper' && matrix.image != 'azure-node-setup'
+        run: just download-go-modules .
 
       - name: Prepare ${{ matrix.image }} image context
         run: just ${{ matrix.prepare }}

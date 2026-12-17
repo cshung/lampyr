@@ -105,7 +105,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       - name: Validate runtime asset builds
-        run: just build
+        run: just download-go-modules . build
 
   rust-cli:
     needs: changes
@@ -373,7 +373,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       - name: Check the Azure provider without cloud credentials
-        run: just azure::test-unit
+        run: just download-go-modules . azure::test-unit
 
       - name: Build the Azure node setup image
         run: just azure::node-setup-image
@@ -404,7 +404,7 @@ jobs:
           just install-apt cpio
           sudo chmod 0666 /dev/kvm
       - name: Test the Azure guest without cloud credentials
-        run: just azure::test
+        run: just download-go-modules . azure::test
 
   kind-provider:
     needs: changes
@@ -565,7 +565,7 @@ jobs:
           LAMPYR_CI_RUNTIME_ONLY: ${{ matrix.runtime_only }}
           LAMPYR_CI_LIFECYCLE_ONLY: ${{ matrix.lifecycle_only }}
           LAMPYR_CLUSTER_INPUTS: ${{ github.workspace }}/build/cluster-inputs
-        run: just test-k3d-integration
+        run: just download-go-modules . test-k3d-integration
 
   k3d-provider-integration:
     needs: changes
@@ -657,7 +657,7 @@ jobs:
         run: just install-apt python3-yaml
 
       - name: Vet
-        run: just lint-go
+        run: just download-go-modules . lint-go
 
       - name: Run unit tests
         run: just test-unit
@@ -666,7 +666,9 @@ jobs:
         run: just test-cli
 
       - name: Check generated examples
-        run: just examples-check
+        run: |
+          just download-go-modules templates/services/go/adapter
+          just examples-check
 
       - name: Check preview release tooling
         run: just test-preview-release
@@ -729,7 +731,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       - name: Build runtime assets
-        run: just build
+        run: just download-go-modules . build
 
       - name: Enable KVM
         run: |
@@ -771,7 +773,7 @@ jobs:
           key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/Cargo.lock', 'cli/Cargo.toml', 'cli/rust-toolchain.toml') }}
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
       - name: Build the CLI and runtime assets
-        run: just setup-hluk build-ly
+        run: just download-go-modules . setup-hluk build-ly
       - name: Enable KVM
         run: sudo chmod 0666 /dev/kvm
       - name: Run VM handler contracts
@@ -897,7 +899,7 @@ jobs:
           name: lampyr-ci-cache
 
       - name: Build runtime assets
-        run: just build
+        run: just download-go-modules . build
 
       - name: Warm the Kind provider rootfs build cache
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -1046,7 +1048,7 @@ jobs:
           name: lampyr-ci-cache
 
       - name: Build runtime assets
-        run: just build
+        run: just download-go-modules . build
 
       - name: Prepare the Kind provider artifact
         if: steps.kind-provider-artifact.outputs.cache-hit != 'true'
@@ -1178,7 +1180,7 @@ jobs:
         env:
           BUILDX_BUILDER: lampyr-ci-cache
           LAMPYR_CLUSTER_INPUTS: ${{ github.workspace }}/build/cluster-inputs
-        run: just test-knative-portability
+        run: just download-go-modules . test-knative-portability
 
   kind-existing-cluster:
     needs: [cluster-inputs]
@@ -1225,7 +1227,7 @@ jobs:
           name: lampyr-ci-cache
 
       - name: Build runtime assets
-        run: just build
+        run: just download-go-modules . build
 
       - name: Warm the Fiberd build cache
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -1385,7 +1387,7 @@ jobs:
       - name: Build the CLI and container inputs
         timeout-minutes: 10
         run: |
-          just build-ly setup-hluk build-fiberd build-control-plane
+          just download-go-modules . build-ly setup-hluk build-fiberd build-control-plane
           build/ly doctor
           echo "$PWD/build" >> "$GITHUB_PATH"
 
@@ -1586,7 +1588,7 @@ jobs:
         with:
           name: lampyr-walkthrough-cache
       - name: Build the CLI and container inputs
-        run: just build-ly setup-hluk build-fiberd build-control-plane
+        run: just download-go-modules . build-ly setup-hluk build-fiberd build-control-plane
       - name: Download the cluster suites' controller inputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
