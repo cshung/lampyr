@@ -23,66 +23,94 @@ loopback ports. The URL printed by `ly deploy` is local to this machine.
 
 ## Install from a checkout
 
-A release's platform installs fiberd-k8s-controller and the images its grant
-Pods run by default, but a checkout has none to install, so prepare them
-first. Mirror the preview's images to a registry the k3d nodes can pull
-from (see [Preview images](contributing.md#preview-images)):
-`just preview-mirror-images` writes their `controllerManifest`, `grantImage`
-and `helperImage` to `build/preview-kind.yaml`, whose keys the k3d provider
-takes too. `just template-tools` verifies and extracts the Fiberd release tools that
-`ly build` and `ly deploy` run. Then, from the checkout, create a Workspace
-and enter it before running cluster commands:
+A release's platform already includes fiberd-k8s-controller and the images its
+grant Pods run. A checkout does not, so mirror them first, then build and
+install once. The provider reads one `--provider-config` file and rejects a
+changed registry port on reinstall, so choose your ports before the first
+install.
 
-```bash
-repo_root="$PWD"
-just preview-mirror-images destination=REGISTRY/lampyr
-just build-ly k3d::build cli::runtime-images template-tools
-export PATH="$repo_root/build:$PATH"
-ly scaffold workspace k3d-demo
-cd k3d-demo
-ly cluster install --provider k3d --name lampyr-k3d \
-  --provider-config "$repo_root/build/preview-kind.yaml" --allow-docker
-ly cluster health --context k3d-lampyr-k3d
-```
+### Prerequisites
 
-`just use-cluster-inputs` does not work for k3d: it serves built images from
-a registry that only the Kind provider shares, so k3d nodes cannot pull them.
+- `gh` authenticated to github.com, plus `docker` with Buildx and `jq`. The
+  mirror step reads the preview release and pushes images through Docker.
+- A registry the k3d nodes can pull from, written here as `REGISTRY/lampyr`.
 
-The provider imports prebuilt runtime images into K3s; installation never
-builds or publishes images. `build/preview-kind.yaml` also names the
-preview's `fiberdImage` and `routerImage`, which the provider runs in place
-of the ones `just cli::runtime-images` built; delete those two lines to run
-the built ones, or change them to select other prepared images.
+### Steps
 
-The provider creates an installation-owned `registry:2` container on
-`127.0.0.1:5002`, configures K3s/containerd to pull through it, and records
-it as the registry mirror through which the serving controller points grant
-Pods at fiberd templates. Unlike Kind, this provider does not adopt a shared
-registry. If that port is already occupied, choose a free port. An install
-takes one `--provider-config` file, so start it from a copy of
-`build/preview-kind.yaml` to keep the controller inputs:
+1. Mirror the preview images. This writes `build/preview-kind.yaml` with the
+   controller manifest, `grantImage`, `helperImage`, `fiberdImage`, and
+   `routerImage`. See [Preview images](contributing.md#preview-images).
 
-```bash
-cp "$repo_root/build/preview-kind.yaml" k3d.yaml
-```
+   ```bash
+   repo_root="$PWD"
+   just preview-mirror-images destination=REGISTRY/lampyr
+   ```
 
-```yaml
-# k3d.yaml, below the copied lines
-registryPort: 5502
-httpPort: 18080
-httpsPort: 18443
-```
+2. Build `ly`, the k3d provider, the runtime images, and the Fiberd tools, then
+   put `ly` on your `PATH`.
 
-```bash
-ly cluster install --provider k3d --name lampyr-k3d \
-  --provider-config k3d.yaml --allow-docker
-```
+   ```bash
+   just build-ly k3d::build cli::runtime-images template-tools
+   export PATH="$repo_root/build:$PATH"
+   ```
 
-Omit `httpPort` and `httpsPort` (or use zero) for dynamically assigned ports.
-Cluster names must be DNS labels of at most 32 characters.
+   `template-tools` extracts the Fiberd release tools that `ly build` and
+   `ly deploy` run.
 
-Add `--eventing` to install the shared Knative Eventing substrate. Azure Event
-Grid infrastructure still requires the Azure provider.
+3. Copy the mirror file and set your ports in the copy. The defaults are a
+   local registry on `127.0.0.1:5002` and dynamically assigned HTTP and HTTPS
+   ports.
+
+   ```bash
+   cp "$repo_root/build/preview-kind.yaml" "$repo_root/build/k3d.yaml"
+   ```
+
+   Keep the copied lines, and add these keys:
+
+   ```yaml
+   # build/k3d.yaml
+   registryPort: 5002   # any free port on 127.0.0.1
+   httpPort: 0          # 0 assigns a free loopback port
+   httpsPort: 0         # 0 assigns a free loopback port
+   ```
+
+   To fix the ingress ports, set them to values such as `httpPort: 18080` and
+   `httpsPort: 18443`.
+
+4. Create a Workspace, enter it, and install the platform:
+
+   ```bash
+   ly scaffold workspace k3d-demo
+   cd k3d-demo
+   ly cluster install --provider k3d --name lampyr-k3d \
+     --provider-config "$repo_root/build/k3d.yaml" --allow-docker
+   ```
+
+   Cluster names must be DNS labels of at most 32 characters. Add `--eventing`
+   to install the shared Knative Eventing substrate. Azure Event Grid
+   infrastructure still requires the Azure provider.
+
+5. Check that the platform is healthy:
+
+   ```bash
+   ly cluster health --context k3d-lampyr-k3d
+   ```
+
+   A healthy platform prints JSON that includes `"healthy":true`.
+
+`just use-cluster-inputs` does not work for k3d. It serves built images from a
+registry that only the Kind provider shares, so k3d nodes cannot pull them.
+
+Installation never builds or publishes images. It imports the prebuilt runtime
+images into K3s. The `fiberdImage` and `routerImage` lines in `build/k3d.yaml`
+select the preview images instead of the ones `just cli::runtime-images` built.
+Delete those lines to use the built images, or change them to select other
+prepared images.
+
+The provider creates an installation-owned `registry:2` container on the
+registry port. It configures K3s to pull through that registry and records it
+as the mirror that grant Pods use for fiberd templates. Unlike Kind, this
+provider does not adopt a shared registry.
 
 ## Deploy the examples
 
