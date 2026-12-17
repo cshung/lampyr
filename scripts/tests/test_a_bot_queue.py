@@ -56,6 +56,16 @@ const github = {
       }
     },
     pulls: { list: method("pulls.list") },
+    actions: {
+      listJobsForWorkflowRun: method("actions.listJobsForWorkflowRun"),
+      listWorkflowRuns: async params => {
+        calls.push({ endpoint: "actions.listWorkflowRuns", ...params });
+        if (data.error === "actions.listWorkflowRuns") throw new Error("API unavailable");
+        const runs = (data.runs ?? []).filter(r =>
+          r.head_sha === params.head_sha && r.path === `.github/workflows/${params.workflow_id}`);
+        return { data: { workflow_runs: runs.sort((a, b) => b.id - a.id).slice(0, params.per_page) } };
+      }
+    },
     repos: {
       getBranch: async params => {
         calls.push({ endpoint: "repos.getBranch", ...params });
@@ -76,6 +86,7 @@ const github = {
             params.head === `${pr.head.repo.owner.login}:${pr.head.ref}`));
       case "issues.listForRepo": return data.issues;
       case "issues.listComments": return data.comments ?? [];
+      case "actions.listJobsForWorkflowRun": return (data.jobs ?? {})[params.run_id] ?? [];
       default: throw new Error("Unexpected API");
     }
   }
