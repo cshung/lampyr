@@ -524,7 +524,7 @@ func (r *Reconciler) podControlledByDeployment(
 	cache map[string]*appsv1.ReplicaSet,
 ) (bool, error) {
 	ref := metav1.GetControllerOf(pod)
-	if ref == nil || ref.Kind != "ReplicaSet" || (ref.APIVersion != "apps/v1" && !strings.HasPrefix(ref.APIVersion, "apps/")) {
+	if ref == nil || ref.Kind != "ReplicaSet" || !strings.HasPrefix(ref.APIVersion, "apps/") {
 		return false, nil
 	}
 	var rs *appsv1.ReplicaSet
