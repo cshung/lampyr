@@ -4,6 +4,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Fixed
+
+- A WebSocket client that leaves its write side open after the Fiber relay closes, such as after grant removal, no longer holds the router session and Fiber slot. The router closes the client shortly after the Fiber side ends.
+
 ### Changed
 
 - `ly`, the providers and `lampyr-hluk-helper` use Hyperlight-Unikraft v0.22.1 (hyperlight-host 0.20), and build with Rust 1.95. Templates, deployment snapshots and provider artifacts from earlier releases are refused: rebuild them with `ly build`, rebuild provider artifacts, and reinstall so grant Pods get the new helper image. Provider snapshots use hyperlight-host 0.20's layout (config v6, memory layers only). A serving guest left with nothing to wait on now ends with exit status 1 instead of idling; a server waiting in `accept()` is unaffected.

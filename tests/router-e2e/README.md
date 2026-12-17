@@ -33,11 +33,6 @@ sequenceDiagram
     Note over R,A: Release old address and require route recovery
 ```
 
-These are end-to-end checks, not proof that a particular cache branch ran.
-The separate half-open WebSocket diagnostic records a known slot-cleanup
-problem; it is **not** a passing regression test. See
-[hyperlight-dev/lampyr#107](https://github.com/hyperlight-dev/lampyr/issues/107).
-
 ## Run
 
 With the [Kind prerequisites](../../docs/cluster-kind.md) and prepared CI

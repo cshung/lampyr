@@ -13,6 +13,12 @@ spec.loader.exec_module(runner)
 
 
 class RunnerTest(unittest.TestCase):
+    def test_readme_goes_from_diagram_to_run_instructions(self):
+        readme = Path(__file__).with_name("README.md").read_text()
+        diagram = readme.split("```mermaid\n", 1)[1]
+        after_diagram = diagram.split("```", 1)[1]
+        self.assertTrue(after_diagram.lstrip().startswith("## Run\n"))
+
     def test_fault_recovery_requires_ten_correct_responses(self):
         recovered = [{"status": 200, "instance": "new"}] * 10
         self.assertFalse(runner.recovery_complete(recovered[:9], "old"))

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -109,6 +110,10 @@ type statusRecorder struct {
 	// failed is set when the router saw the request fail: no Fiber, a
 	// proxy error, or a response copy that broke after the headers.
 	failed atomic.Bool
+
+	hijackedMu sync.Mutex
+	hijacked   net.Conn
+	upgradeEOF sync.Once
 }
 
 func (recorder *statusRecorder) WriteHeader(code int) {
@@ -137,6 +142,11 @@ func (recorder *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	connection, buffer, err := http.NewResponseController(recorder.ResponseWriter).Hijack()
 	// Only a hijack that succeeded becomes an upgrade; on failure (an HTTP/2
 	// connection, for one) the proxy's error response is recorded instead.
+	if err == nil {
+		recorder.hijackedMu.Lock()
+		recorder.hijacked = connection
+		recorder.hijackedMu.Unlock()
+	}
 	if err == nil && recorder.code == 0 {
 		recorder.code = http.StatusSwitchingProtocols
 		recorder.switched = true
@@ -147,9 +157,15 @@ func (recorder *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return connection, buffer, err
 }
 
+// upgradeHalfCloseGrace is how long a client may keep its side of an upgraded
+// connection open after the Fiber side reached EOF. The proxy otherwise waits
+// for the client to close, which would hold the router session and slot.
+var upgradeHalfCloseGrace = 250 * time.Millisecond
+
 type observedUpgradeConnection struct {
 	io.ReadWriteCloser
 	failed *atomic.Bool
+	onEOF  func()
 }
 
 func upgradeCopyFailed(err error) bool {
@@ -163,6 +179,9 @@ func (connection *observedUpgradeConnection) Read(data []byte) (int, error) {
 	count, err := connection.ReadWriteCloser.Read(data)
 	if upgradeCopyFailed(err) {
 		connection.failed.Store(true)
+	}
+	if err == io.EOF && connection.onEOF != nil {
+		connection.onEOF()
 	}
 	return count, err
 }
@@ -192,6 +211,7 @@ func (recorder *statusRecorder) observeUpgrade(body io.ReadWriteCloser) io.ReadW
 	observed := &observedUpgradeConnection{
 		ReadWriteCloser: body,
 		failed:          &recorder.failed,
+		onEOF:           recorder.closeClientAfterUpgradeEOF,
 	}
 	if closeWriter, ok := body.(interface{ CloseWrite() error }); ok {
 		return &observedUpgradeConnectionWithCloseWrite{
@@ -200,6 +220,23 @@ func (recorder *statusRecorder) observeUpgrade(body io.ReadWriteCloser) io.ReadW
 		}
 	}
 	return observed
+}
+
+// closeClientAfterUpgradeEOF ends an upgraded session whose Fiber side hit
+// EOF but whose client has not closed. The proxy has already half-closed the
+// client; closing it after a grace period lets the proxy return and release
+// the Fiber slot.
+func (recorder *statusRecorder) closeClientAfterUpgradeEOF() {
+	recorder.upgradeEOF.Do(func() {
+		time.AfterFunc(upgradeHalfCloseGrace, func() {
+			recorder.hijackedMu.Lock()
+			connection := recorder.hijacked
+			recorder.hijackedMu.Unlock()
+			if connection != nil {
+				connection.Close()
+			}
+		})
+	})
 }
 
 // statusClientClosed marks requests whose client went away, as nginx does.
