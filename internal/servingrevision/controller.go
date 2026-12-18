@@ -9,9 +9,11 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,11 +23,16 @@ import (
 	"github.com/Azure/fiberd/pkg/tlsconf"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/hyperlight-dev/lampyr/internal/project"
+	"github.com/hyperlight-dev/lampyr/internal/sharedhome"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -41,11 +48,14 @@ import (
 	"knative.dev/pkg/logging"
 	"knative.dev/pkg/reconciler"
 	"knative.dev/serving/pkg/apis/autoscaling"
+	"knative.dev/serving/pkg/apis/serving"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
 	asconfig "knative.dev/serving/pkg/autoscaler/config"
 	"knative.dev/serving/pkg/autoscaler/config/autoscalerconfig"
+	configurationinformer "knative.dev/serving/pkg/client/injection/informers/serving/v1/configuration"
 	revisioninformer "knative.dev/serving/pkg/client/injection/informers/serving/v1/revision"
 	revisionreconciler "knative.dev/serving/pkg/client/injection/reconciler/serving/v1/revision"
+	servinglisters "knative.dev/serving/pkg/client/listers/serving/v1"
 )
 
 const (
@@ -57,6 +67,51 @@ const (
 	templateAnnotation     = "lampyr.dev/fiberd-template"
 	endpointModeAnnotation = "lampyr.dev/endpoint-mode"
 	grantSpecAnnotation    = "lampyr.dev/grant-spec"
+	// bindingsAnnotation lists the names of a Revision's service bindings,
+	// which ly deploy writes so the controller can see them: they are
+	// otherwise only in the sealed template, which it does not open.
+	bindingsAnnotation = "lampyr.dev/service-bindings"
+	// homeModeShared is the installation's homeMode that serves every
+	// Revision from one platform-owned shared Home instead of a grant Pod
+	// of its own.
+	homeModeShared = "shared"
+	// The shared Home's defaults, which k8s/fiber-home.yaml deploys.
+	defaultSharedHomeNamespace    = "lampyr-home"
+	defaultSharedHomeName         = "lampyr-home"
+	defaultSharedHomeGrantsSecret = "lampyr-home-grants"
+	// How much of the shared Home one Revision, and one Service's Revisions,
+	// may take. They fit the limits k8s/fiber-home.yaml gives its Pod, and
+	// TestSharedHomeDefaultsFitItsManifest holds them to that:
+	// each Revision's Fibers may use 1.5 GiB of memory (-grant-ceiling), and
+	// its template and parked sessions use disk.
+	defaultSharedHomeMaxRevisions        = 10
+	defaultSharedHomeMaxServiceRevisions = 5
+	defaultSharedHomeParkBudget          = int64(3) << 30
+	// parkedPerFiber is how many write budgets of parked sessions fiberd
+	// lets a grant keep on disk for each Fiber it may run. It has no flag.
+	parkedPerFiber = 4
+	// Why a new Revision has no place on the shared Home.
+	reasonSharedHomeFull         = "SharedHomeFull"
+	reasonSharedHomeServiceLimit = "SharedHomeServiceLimit"
+	// Why a Revision that had a place on the shared Home has none now.
+	reasonSharedHomePlaceGivenUp = "SharedHomePlaceGivenUp"
+	// drainTime is how long a Revision keeps its place on the shared Home
+	// after its last Route, for the requests it still has to finish.
+	drainTime = 30 * time.Second
+	// settleTime is how long a new Revision waits before another gives up its
+	// place for it. Knative makes a Revision active whenever its Service has a
+	// Route, and only then finds that the Route is pinned to another.
+	settleTime = 3 * time.Second
+	// leavingTime is how long a deleted grant may take to go. Past it,
+	// fiberd-k8s-controller is not removing grants, nor then adding any, so
+	// no other Revision gives up its place.
+	leavingTime = time.Minute
+	// placeGivenUpAnnotation, in a Revision's status, says that it gave up its
+	// place on the shared Home. Its conditions may come to say something else.
+	placeGivenUpAnnotation = "lampyr.dev/shared-home-place-given-up"
+	// sharedHomeNameLabel is the label the shared Home's Pods carry, and
+	// so the one its CapacityGrants select them by.
+	sharedHomeNameLabel = "app.kubernetes.io/name"
 	// fiberdPodConditionZygoteReady is the readiness-gate condition fiberd
 	// patches onto a grant Pod once its first template is warm.
 	fiberdPodConditionZygoteReady = corev1.PodConditionType("fiberd.io/zygote-ready")
@@ -108,9 +163,15 @@ const (
 	readyResync    = 30 * time.Second
 )
 
+// bindingName is the form of a project's binding names, as
+// internal/project checks them.
+var bindingName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
 var capacityGrantResource = schema.GroupVersionResource{
 	Group: "fiberd.io", Version: "v1alpha1", Resource: "capacitygrants",
 }
+
+var revisionResource = servingv1.SchemeGroupVersion.WithResource("revisions")
 
 type grantRecoveryState struct {
 	count  int
@@ -123,6 +184,17 @@ type Reconciler struct {
 	impl    *controller.Impl
 	now     func() time.Time
 	podLogs func(ctx context.Context, namespace, name string) (string, error)
+
+	// warmGrants asks which of the grants uids the shared Home with that
+	// server name serves.
+	warmGrants func(ctx context.Context, serverName string, uids ...string) (sharedhome.Warm, error)
+
+	revisions      servinglisters.RevisionLister
+	configurations servinglisters.ConfigurationLister
+
+	// placing is held while a shared Home's grants are counted and one more
+	// is created.
+	placing sync.Mutex
 
 	recoveryMu      sync.Mutex
 	grantRecoveries map[types.UID]grantRecoveryState
@@ -165,8 +237,11 @@ func autoscalerConfigFromContext(ctx context.Context) *autoscalerconfig.Config {
 func NewController(ctx context.Context, watcher configmap.Watcher) *controller.Impl {
 	revisionInformer := revisioninformer.Get(ctx)
 	r := &Reconciler{
-		kube:    client.Get(ctx),
-		dynamic: dynamicclient.Get(ctx),
+		kube:           client.Get(ctx),
+		dynamic:        dynamicclient.Get(ctx),
+		warmGrants:     sharedhome.Router{URL: sharedhome.DefaultRouterURL}.Warm,
+		revisions:      revisionInformer.Lister(),
+		configurations: configurationinformer.Get(ctx).Lister(),
 	}
 	impl := revisionreconciler.NewImpl(ctx, r, func(impl *controller.Impl) controller.Options {
 		store := &autoscalerStore{configmap.NewUntypedStore(
@@ -217,10 +292,50 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revi
 	current, err := grants.Get(ctx, revision.Name, metav1.GetOptions{})
 	switch {
 	case apierrors.IsNotFound(err):
+		if refuseBindings(revision, spec, home) || refuseTemplate(revision, grant, home) {
+			// The installation's homeMode and templateRepository decide
+			// these, and nothing else reconciles the Revision when they
+			// change.
+			r.enqueueAfter(revision, readyResync)
+			return nil
+		}
+		if home.shared != nil {
+			if hadPlace(revision) && revision.GetRoutingState() == servingv1.RoutingStateReserve && !r.latestReady(revision) {
+				// A Route that names it again makes it active, which
+				// reconciles it.
+				markPlaceGivenUp(&revision.Status)
+				return nil
+			}
+			if wasRefusedPlace(revision) && r.superseded(revision) {
+				// Its place goes to the Service's latest. It stays refused,
+				// and looks again in case that one is deleted.
+				r.enqueueAfter(revision, readyResync)
+				return nil
+			}
+			if err := boundParkedSessions(grant, spec, home); err != nil {
+				revision.Status.MarkResourcesAvailableFalse("UnsupportedRevision", err.Error())
+				r.enqueueAfter(revision, readyResync)
+				return nil
+			}
+			// Held until the grant exists, so two new Revisions are not both
+			// given the Home's last place.
+			r.placing.Lock()
+			defer r.placing.Unlock()
+			retry, err := r.findPlace(ctx, revision, home)
+			if err != nil {
+				revision.Status.MarkResourcesAvailableUnknown("CapacityGrantReadFailed", err.Error())
+				return fmt.Errorf("find a place on the shared Home: %w", err)
+			}
+			if retry != 0 {
+				r.enqueueAfter(revision, retry)
+				return nil
+			}
+		}
 		if _, err := grants.Create(ctx, grant, metav1.CreateOptions{}); err != nil {
 			revision.Status.MarkResourcesAvailableFalse("CapacityGrantCreateFailed", err.Error())
 			return fmt.Errorf("create CapacityGrant: %w", err)
 		}
+		delete(revision.Status.Annotations, placeGivenUpAnnotation)
 		revision.Status.MarkResourcesAvailableUnknown("CapacityGrantPending", "CapacityGrant is being admitted")
 		revision.Status.MarkContainerHealthyUnknown("ArtifactPending", "Fiberd is preparing the snapshot artifact")
 		revision.Status.MarkActiveUnknown("CapacityPending", "Fiber capacity is not ready")
@@ -231,9 +346,37 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revi
 		return fmt.Errorf("read CapacityGrant: %w", err)
 	}
 
+	if grantHome(current) != nil && current.GetDeletionTimestamp() != nil {
+		// It gave up its place. If a Route names it again by now, it gets a
+		// new grant once this one is gone.
+		markPlaceGivenUp(&revision.Status)
+		r.enqueueAfter(revision, time.Second)
+		return nil
+	}
+
+	// A grant cannot move between Homes, so it keeps the one it was created
+	// with when the installation's homeMode, or the shared Home's node ID or
+	// grants Secret, changes. New Revisions take the new ones; a running one
+	// goes on serving.
+	if kept := grantHome(current); !sameHome(kept, home.shared) {
+		home.shared = kept
+		if grant, err = desiredCapacityGrant(revision, spec, home); err != nil {
+			revision.Status.MarkResourcesAvailableFalse("UnsupportedRevision", err.Error())
+			return nil
+		}
+	}
+	if refuseBindings(revision, spec, home) {
+		r.enqueueAfter(revision, readyResync)
+		return nil
+	}
 	if err := ensureGrantIdentity(current, grant); err != nil {
 		revision.Status.MarkResourcesAvailableFalse("ImmutableGrantConflict", err.Error())
 		return nil
+	}
+	if home.shared != nil {
+		if err := keepFixedFields(current, grant); err != nil {
+			return fmt.Errorf("read CapacityGrant: %w", err)
+		}
 	}
 	// The controller rolls a new grant Pod for any spec change, so Lampyr
 	// only replaces the spec it wrote and leaves the rollout to it.
@@ -253,6 +396,29 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revi
 		revision.Status.MarkResourcesAvailableUnknown("CapacityGrantUpdating", "CapacityGrant is rolling out")
 		revision.Status.MarkActiveUnknown("CapacityPending", "Fiber capacity is being renewed")
 		r.enqueueAfter(revision, time.Second)
+		return nil
+	}
+	if home.shared != nil {
+		// A shared Home is Lampyr's own Deployment, not one the controller
+		// runs for this grant, so there is no rollout to read and no grant
+		// Pod of this Revision to restart.
+		ready, failed, message := sharedGrantReadiness(current)
+		if ready {
+			ready, message = r.sharedHomeServes(ctx, revision, current)
+		}
+		switch {
+		case failed:
+			revision.Status.MarkResourcesAvailableFalse("CapacityGrantFailed", message)
+			revision.Status.MarkActiveFalse("CapacityGrantFailed", message)
+			r.enqueueAfter(revision, readyResync)
+		case !ready:
+			revision.Status.MarkResourcesAvailableUnknown("CapacityGrantPending", message)
+			revision.Status.MarkContainerHealthyUnknown("ArtifactPending", message)
+			revision.Status.MarkActiveUnknown("CapacityPending", message)
+			r.enqueueAfter(revision, time.Second)
+		default:
+			r.markRevisionReady(revision, spec)
+		}
 		return nil
 	}
 	deployment, err := r.kube.AppsV1().Deployments(revision.Namespace).Get(ctx, grantDeploymentPrefix+revision.Name, metav1.GetOptions{})
@@ -285,16 +451,20 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revi
 		r.enqueueAfter(revision, time.Second)
 		return nil
 	}
+	r.clearGrantRecovery(current.GetUID())
+	r.markRevisionReady(revision, spec)
+	return nil
+}
+
+func (r *Reconciler) markRevisionReady(revision *servingv1.Revision, spec revisionSpec) {
 	revision.Status.ContainerStatuses = []servingv1.ContainerStatus{{
 		Name:        spec.container.Name,
 		ImageDigest: spec.containerImage,
 	}}
-	r.clearGrantRecovery(current.GetUID())
 	revision.Status.MarkResourcesAvailableTrue()
 	revision.Status.MarkContainerHealthyTrue()
 	revision.Status.MarkActiveTrue()
 	r.enqueueAfter(revision, readyResync)
-	return nil
 }
 
 // enqueueAfter reconciles revision again after delay. A Reconciler built
@@ -321,9 +491,109 @@ func (r *Reconciler) enqueueAfter(revision *servingv1.Revision, delay time.Durat
 // grant, so deployment already holds the new template: its own rollout,
 // read as kubectl rollout status does, says whether the new Pod serves.
 func capacityGrantReadiness(grant *unstructured.Unstructured, deployment *appsv1.Deployment) (ready, failed, progressExceeded bool, message string) {
+	found, current := grantConditions(grant)
+	if !current {
+		return false, false, false, "CapacityGrant status is not current"
+	}
+	progressing := found["Progressing"]
+	if progressing["status"] == "False" {
+		exceeded := progressing["reason"] == "ProgressDeadlineExceeded"
+		return false, true, exceeded, "CapacityGrant rollout failed: " + describeCondition(progressing)
+	}
+	if ready, failed, message := grantReady(found); !ready {
+		return false, failed, false, message
+	}
+	if progressing["reason"] != "NewReplicaSetAvailable" {
+		return false, false, false, "CapacityGrant is rolling out: " + describeCondition(progressing)
+	}
+	if deployment == nil {
+		return false, false, false, "CapacityGrant Deployment does not exist yet"
+	}
+	if !deploymentRolledOut(deployment) {
+		return false, false, false, "CapacityGrant Deployment is rolling out its current template"
+	}
+	return true, false, false, ""
+}
+
+// sharedHomeServes reports whether a Pod of the shared Home holds grant
+// warm and is Ready, as callers are only sent to Ready Pods, and if not, why.
+// The grant's own conditions do not say: they end at the grants Secret. When
+// that cannot be told, a Revision that was served is taken to be still, so a
+// router that restarts does not turn every Revision unready, and one that was
+// not yet goes on waiting.
+func (r *Reconciler) sharedHomeServes(ctx context.Context, revision *servingv1.Revision, grant *unstructured.Unstructured) (bool, string) {
+	serverName, _, _ := unstructured.NestedString(grant.Object, "spec", "home", "serverName")
+	uid := string(grant.GetUID())
+	unknown := func(err error) (bool, string) {
+		served := revision.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable).IsTrue()
+		return served, "waiting to hear whether the shared Home serves this Revision: " + err.Error()
+	}
+	warm, err := r.warmGrants(ctx, serverName, uid)
+	if err != nil {
+		return unknown(err)
+	}
+	ready, err := r.readyHomePods(ctx, grant)
+	if err != nil {
+		return unknown(err)
+	}
+	for address, uids := range warm.Homes {
+		if ready[address] && slices.Contains(uids, uid) {
+			return true, ""
+		}
+	}
+	for _, address := range warm.Unheard {
+		if ready[address] {
+			return unknown(fmt.Errorf("the fiber-router does not hear from %s", address))
+		}
+	}
+	if warm.Anywhere(uid) {
+		return false, "the shared Home has warmed this Revision's template, but its Pod is not ready"
+	}
+	return false, "the shared Home is warming this Revision's template"
+}
+
+// readyHomePods returns the addresses of the Pods, of the Home that grant
+// names, that fiberd-k8s-controller sends callers to: Ready, and not being
+// deleted.
+func (r *Reconciler) readyHomePods(ctx context.Context, grant *unstructured.Unstructured) (map[string]bool, error) {
+	namespace, _, _ := unstructured.NestedString(grant.Object, "spec", "home", "grantsSecret", "namespace")
+	selector, _, err := unstructured.NestedStringMap(grant.Object, "spec", "home", "podSelector")
+	if err != nil || namespace == "" || len(selector) == 0 {
+		return nil, errors.New("the CapacityGrant does not say which Pods are the shared Home's")
+	}
+	pods, err := r.kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(selector).String()})
+	if err != nil {
+		return nil, fmt.Errorf("list the shared Home's Pods: %w", err)
+	}
+	ready := map[string]bool{}
+	for _, pod := range pods.Items {
+		for _, condition := range pod.Status.Conditions {
+			if pod.DeletionTimestamp == nil && condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+				ready[pod.Status.PodIP] = true
+			}
+		}
+	}
+	return ready, nil
+}
+
+// sharedGrantReadiness reads a shared-Home grant's conditions. The
+// controller runs nothing for it, so Ready for the current generation is
+// all there is, and means only that the grant is in the Home's grants
+// Secret.
+func sharedGrantReadiness(grant *unstructured.Unstructured) (ready, failed bool, message string) {
+	found, current := grantConditions(grant)
+	if !current {
+		return false, false, "CapacityGrant status is not current"
+	}
+	return grantReady(found)
+}
+
+// grantConditions returns grant's conditions by type, and whether its
+// status describes its current generation.
+func grantConditions(grant *unstructured.Unstructured) (map[string]map[string]any, bool) {
 	observed, _, _ := unstructured.NestedInt64(grant.Object, "status", "observedGeneration")
 	if observed != grant.GetGeneration() {
-		return false, false, false, "CapacityGrant status is not current"
+		return nil, false
 	}
 	conditions, _, _ := unstructured.NestedSlice(grant.Object, "status", "conditions")
 	found := map[string]map[string]any{}
@@ -334,42 +604,361 @@ func capacityGrantReadiness(grant *unstructured.Unstructured, deployment *appsv1
 			}
 		}
 	}
-	describe := func(condition map[string]any) string {
-		if message, _ := condition["message"].(string); message != "" {
-			return message
+	return found, true
+}
+
+// grantReady reads the Ready condition of found.
+func grantReady(found map[string]map[string]any) (ready, failed bool, message string) {
+	if found["Ready"]["status"] == "True" {
+		return true, false, ""
+	}
+	// These reasons block the controller from applying the spec, and no
+	// rollout ends them: InvalidSpec lasts until the spec changes,
+	// Forbidden and the conflicts until a RoleBinding is added or
+	// another owner's object goes, and the Home reasons until the shared
+	// Home's grants Secret takes the grant, which the controller looks for
+	// again every minute. So they are failures, not waits, though the
+	// Revision is read again every readyResync and recovers once the
+	// block clears.
+	switch found["Ready"]["reason"] {
+	case "InvalidSpec", "Forbidden", "DeploymentConflict", "ServiceConflict",
+		"HomeNotFound", "HomeNotAllowed", "HomeNotWritable":
+		return false, true, "CapacityGrant is blocked: " + describeCondition(found["Ready"])
+	}
+	return false, false, "CapacityGrant is not ready: " + describeCondition(found["Ready"])
+}
+
+func describeCondition(condition map[string]any) string {
+	if message, _ := condition["message"].(string); message != "" {
+		return message
+	}
+	reason, _ := condition["reason"].(string)
+	return reason
+}
+
+// grantHome is grant's spec.home, or nil for a grant with a Pod of its own.
+func grantHome(grant *unstructured.Unstructured) map[string]any {
+	home, _, _ := unstructured.NestedMap(grant.Object, "spec", "home")
+	return home
+}
+
+// sameHome reports whether two spec.home values name one Home. Its Pods'
+// labels and server name may change in place; the rest is immutable.
+func sameHome(a, b map[string]any) bool {
+	return (a == nil) == (b == nil) && a["nodeID"] == b["nodeID"] &&
+		equality.Semantic.DeepEqual(a["grantsSecret"], b["grantsSecret"])
+}
+
+// keepFixedFields makes a shared-Home grant's desired spec the one it has,
+// but for what may change under it: the router's key, the Home's Pod labels
+// and server name, and where the Home finds the template. fiberd refuses a
+// grant delivered again under the same UID with any other claim changed, and
+// the CapacityGrant refuses most such changes, so an installation's new
+// endpointMode, or a Revision's new max-scale, would otherwise end a Revision
+// that serves. They apply to the Revisions created after them.
+func keepFixedFields(current, desired *unstructured.Unstructured) error {
+	spec, _, err := unstructured.NestedMap(current.Object, "spec")
+	if err != nil {
+		return err
+	}
+	for _, path := range [][]string{
+		{"callerThumbprint"},
+		{"home", "podSelector"},
+		{"home", "serverName"},
+		{"zygote", "registry"},
+	} {
+		value, _, err := unstructured.NestedFieldCopy(desired.Object, append([]string{"spec"}, path...)...)
+		if err != nil {
+			return err
 		}
-		reason, _ := condition["reason"].(string)
-		return reason
-	}
-	progressing := found["Progressing"]
-	if progressing["status"] == "False" {
-		exceeded := progressing["reason"] == "ProgressDeadlineExceeded"
-		return false, true, exceeded, "CapacityGrant rollout failed: " + describe(progressing)
-	}
-	if found["Ready"]["status"] != "True" {
-		// These reasons block the controller from applying the spec, and no
-		// rollout ends them: InvalidSpec lasts until the spec changes, and
-		// Forbidden and the conflicts until a RoleBinding is added or
-		// another owner's object goes, which the controller looks for
-		// again every minute. So they are failures, not waits, though the
-		// Revision is read again every readyResync and recovers once the
-		// block clears.
-		switch found["Ready"]["reason"] {
-		case "InvalidSpec", "Forbidden", "DeploymentConflict", "ServiceConflict":
-			return false, true, false, "CapacityGrant is blocked: " + describe(found["Ready"])
+		if err := unstructured.SetNestedField(spec, value, path...); err != nil {
+			return err
 		}
-		return false, false, false, "CapacityGrant is not ready: " + describe(found["Ready"])
 	}
-	if progressing["reason"] != "NewReplicaSetAvailable" {
-		return false, false, false, "CapacityGrant is rolling out: " + describe(progressing)
+	// The annotation is a digest of the whole spec Lampyr would write, which
+	// for this grant is the one it has when nothing above changed.
+	digest := current.GetAnnotations()[grantSpecAnnotation]
+	if !equality.Semantic.DeepEqual(spec, current.Object["spec"]) {
+		if digest, err = grantSpecDigest(spec); err != nil {
+			return err
+		}
 	}
-	if deployment == nil {
-		return false, false, false, "CapacityGrant Deployment does not exist yet"
+	desired.Object["spec"] = spec
+	annotations := desired.GetAnnotations()
+	annotations[grantSpecAnnotation] = digest
+	desired.SetAnnotations(annotations)
+	return nil
+}
+
+func grantSpecDigest(spec map[string]any) (string, error) {
+	encoded, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
 	}
-	if !deploymentRolledOut(deployment) {
-		return false, false, false, "CapacityGrant Deployment is rolling out its current template"
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)), nil
+}
+
+// refuseBindings marks a Revision with service bindings unsupported when
+// its grant is on a shared Home, and reports whether it did. A shared
+// Home's Fibers run without egress until a trusted egress adapter enforces
+// bindings per Revision, so a Revision that needs one would only fail every
+// request.
+func refuseBindings(revision *servingv1.Revision, spec revisionSpec, home homeConfig) bool {
+	if home.shared == nil || len(spec.bindings) == 0 {
+		return false
 	}
-	return true, false, false, ""
+	message := fmt.Sprintf("service bindings (%s) are not supported on a shared Home; remove them from the Service or install Lampyr with homeMode dedicated",
+		strings.Join(spec.bindings, ", "))
+	revision.Status.MarkResourcesAvailableFalse("ServiceBindingsUnsupported", message)
+	revision.Status.MarkContainerHealthyFalse("ServiceBindingsUnsupported", message)
+	revision.Status.MarkActiveFalse("ServiceBindingsUnsupported", message)
+	return true
+}
+
+// refuseTemplate marks a new Revision unsupported when its template is not
+// in the shared Home's repository, and reports whether it did. A Home pulls
+// every template from its one -registry by the digest the grant carries, so
+// such a Revision would be admitted and then fail every clone.
+func refuseTemplate(revision *servingv1.Revision, grant *unstructured.Unstructured, home homeConfig) bool {
+	registry, _, _ := unstructured.NestedString(grant.Object, "spec", "zygote", "registry")
+	if home.shared == nil || registry == home.sharedRegistry {
+		return false
+	}
+	message := fmt.Sprintf("the template is in %s, but the shared Home pulls templates only from %s; deploy the Service again with ly deploy",
+		registry, home.sharedRegistry)
+	revision.Status.MarkResourcesAvailableFalse("TemplateRepositoryUnsupported", message)
+	revision.Status.MarkContainerHealthyFalse("TemplateRepositoryUnsupported", message)
+	revision.Status.MarkActiveFalse("TemplateRepositoryUnsupported", message)
+	return true
+}
+
+// findPlace returns 0 where the shared Home has room for a new Revision, and
+// otherwise marks the Revision and returns when to look again. Every Revision
+// on a Home takes memory and disk from the others there, so a Home, and a
+// Service on it, may have only so many. Knative keeps Revisions no Route names
+// for a rollback, and those give up their places, longest without a Route
+// first. Only Revisions with traffic, or yet to have any, make a Home full. A
+// new Revision no Route names, as when its Service's traffic is pinned to
+// another, takes a place that is free and no other's.
+func (r *Reconciler) findPlace(ctx context.Context, revision *servingv1.Revision, home homeConfig) (time.Duration, error) {
+	// Across namespaces: the Home is one, whoever its grants belong to.
+	all := r.dynamic.Resource(capacityGrantResource)
+	grants, err := all.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, err
+	}
+	service := revision.Labels[serving.ServiceLabelKey]
+	var held, ofService []*unstructured.Unstructured
+	for i := range grants.Items {
+		grant := &grants.Items[i]
+		if kept := grantHome(grant); kept == nil || !sameHome(kept, home.shared) {
+			continue
+		}
+		held = append(held, grant)
+		if grant.GetNamespace() == revision.Namespace && grant.GetLabels()[serving.ServiceLabelKey] == service {
+			ofService = append(ofService, grant)
+		}
+	}
+	var reason, message string
+	among := held
+	switch {
+	case int64(len(ofService)) >= home.sharedMaxServiceRevisions:
+		among = ofService
+		reason = reasonSharedHomeServiceLimit
+		message = fmt.Sprintf("Service %s already has %d Revisions in use on the shared Home, the most it may (sharedHomeMaxRevisionsPerService); route to fewer, or delete those it does not need",
+			service, len(ofService))
+	case int64(len(held)) >= home.sharedMaxRevisions:
+		reason = reasonSharedHomeFull
+		message = fmt.Sprintf("the shared Home already has %d Revisions in use, the most it may (sharedHomeMaxRevisions); delete unused Services, or have the operator size the Home for more",
+			len(held))
+	default:
+		return 0, nil
+	}
+
+	leaving, idle, grant := r.idlest(among, held)
+	switch {
+	case idle == nil || revision.GetRoutingState() == servingv1.RoutingStateReserve:
+	case time.Since(revision.CreationTimestamp.Time) < settleTime:
+		leaving = true
+	default:
+		if err := r.takePlace(ctx, idle, grant); err != nil {
+			return 0, err
+		}
+		logging.FromContext(ctx).Infow("An unrouted Revision gives up its place on the shared Home",
+			"revision", idle.Namespace+"/"+idle.Name, "for", revision.Namespace+"/"+revision.Name)
+		leaving = true
+	}
+	if leaving {
+		revision.Status.MarkResourcesAvailableUnknown("SharedHomeMakingRoom", "a Revision without traffic is giving up its place on the shared Home")
+		return time.Second, nil
+	}
+	revision.Status.MarkResourcesAvailableFalse(reason, message)
+	revision.Status.MarkContainerHealthyFalse(reason, message)
+	revision.Status.MarkActiveFalse(reason, message)
+	return readyResync, nil
+}
+
+// idlest returns the Revision that has gone without a Route the longest, of
+// those that hold the grants in among, and its grant. leaving is whether to
+// wait for one instead: a grant is being deleted, or every unrouted Revision
+// lost its Route so recently that it may have requests to finish. While a
+// grant on the Home, of those in onHome, is stuck in deletion, it returns
+// none. A grant whose Revision cannot be read keeps its place, and so does its
+// Configuration's latest Ready Revision: a Route that goes back to following
+// the latest is given that one, but not before it is Ready.
+func (r *Reconciler) idlest(among, onHome []*unstructured.Unstructured) (leaving bool, idle *servingv1.Revision, held *unstructured.Unstructured) {
+	for _, grant := range onHome {
+		if deleted := grant.GetDeletionTimestamp(); deleted != nil && time.Since(deleted.Time) >= leavingTime {
+			return false, nil, nil
+		}
+	}
+	var draining bool
+	for _, grant := range among {
+		if grant.GetDeletionTimestamp() != nil {
+			leaving = true
+			continue
+		}
+		// A grant has its Revision's name.
+		revision, err := r.revisions.Revisions(grant.GetNamespace()).Get(grant.GetName())
+		if err != nil || revision.GetRoutingState() != servingv1.RoutingStateReserve || r.latestReady(revision) {
+			continue
+		}
+		at := revision.GetRoutingStateModified()
+		if time.Since(at) < drainTime {
+			draining = true
+			continue
+		}
+		if idle == nil || at.Before(idle.GetRoutingStateModified()) {
+			idle, held = revision, grant
+		}
+	}
+	if leaving {
+		return true, nil, nil
+	}
+	return idle == nil && draining, idle, held
+}
+
+// takePlace deletes the grant of idle, a Revision no Route names. A Route
+// sends traffic to any Revision that is Ready, so idle stops being Ready
+// first. That write fails if idle has changed since it was read, as it has
+// if a Route names it again.
+func (r *Reconciler) takePlace(ctx context.Context, idle *servingv1.Revision, grant *unstructured.Unstructured) error {
+	idle = idle.DeepCopy()
+	markPlaceGivenUp(&idle.Status)
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(idle)
+	if err != nil {
+		return err
+	}
+	object := &unstructured.Unstructured{Object: content}
+	object.SetGroupVersionKind(servingv1.SchemeGroupVersion.WithKind("Revision"))
+	if _, err := r.dynamic.Resource(revisionResource).Namespace(idle.Namespace).UpdateStatus(ctx, object, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("mark Revision %s as without a place: %w", idle.Name, err)
+	}
+	uid := grant.GetUID()
+	err = r.dynamic.Resource(capacityGrantResource).Namespace(grant.GetNamespace()).Delete(ctx, grant.GetName(),
+		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		return err
+	}
+	// If it was reconciled between the two writes, it is marked Ready again.
+	r.enqueueAfter(idle, 0)
+	return nil
+}
+
+// wasRefusedPlace reports whether the shared Home had no place for revision
+// when it last looked.
+func wasRefusedPlace(revision *servingv1.Revision) bool {
+	condition := revision.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable)
+	return condition != nil && condition.IsFalse() &&
+		(condition.Reason == reasonSharedHomeFull || condition.Reason == reasonSharedHomeServiceLimit)
+}
+
+// superseded reports whether revision waits for a Route and its
+// Configuration has made a later Revision since.
+func (r *Reconciler) superseded(revision *servingv1.Revision) bool {
+	generation, err := strconv.ParseInt(revision.Labels[serving.ConfigurationGenerationLabelKey], 10, 64)
+	if err != nil || revision.GetRoutingState() == servingv1.RoutingStateActive {
+		return false
+	}
+	siblings, err := r.revisions.Revisions(revision.Namespace).List(labels.SelectorFromSet(labels.Set{
+		serving.ConfigurationLabelKey: revision.Labels[serving.ConfigurationLabelKey],
+	}))
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(siblings, func(sibling *servingv1.Revision) bool {
+		later, err := strconv.ParseInt(sibling.Labels[serving.ConfigurationGenerationLabelKey], 10, 64)
+		return err == nil && later > generation
+	})
+}
+
+// latestReady reports whether revision is the one a Route that follows its
+// Configuration's latest is given. Knative keeps naming it when it stops being
+// Ready, as all do while the Home restarts. It is taken to be where the
+// Configuration cannot be read.
+func (r *Reconciler) latestReady(revision *servingv1.Revision) bool {
+	configuration, err := r.configurations.Configurations(revision.Namespace).Get(revision.Labels[serving.ConfigurationLabelKey])
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	return err != nil || configuration.Status.LatestReadyRevisionName == revision.Name
+}
+
+// hadPlace reports whether revision, which has no grant, had one before: it
+// gave its place up, or its status still says it has one.
+func hadPlace(revision *servingv1.Revision) bool {
+	condition := revision.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable)
+	_, givenUp := revision.Status.Annotations[placeGivenUpAnnotation]
+	return givenUp || condition != nil && condition.IsTrue()
+}
+
+// markPlaceGivenUp marks a Revision that gave up its place. It is Unknown,
+// not failed: a Route may name it again.
+func markPlaceGivenUp(status *servingv1.RevisionStatus) {
+	const message = "no Route named the Revision, so it gave up its place on the shared Home; it gets one again when a Route does"
+	if status.Annotations == nil {
+		status.Annotations = map[string]string{}
+	}
+	status.Annotations[placeGivenUpAnnotation] = "true"
+	status.MarkResourcesAvailableUnknown(reasonSharedHomePlaceGivenUp, message)
+	status.MarkContainerHealthyUnknown(reasonSharedHomePlaceGivenUp, message)
+	status.MarkActiveUnknown(reasonSharedHomePlaceGivenUp, message)
+}
+
+// boundParkedSessions lowers a new shared grant's Fiber limit until the
+// sessions fiberd may park for it fit the installation's budget. fiberd parks
+// a session to the Home's disk when its grant runs short of memory, and keeps
+// up to parkedPerFiber write budgets of them for each Fiber the grant may
+// run; past the Pod's ephemeral-storage limit the kubelet evicts the Home,
+// and every Revision with it. Only a reuse Revision has sessions. A fresh
+// one's Fibers are ended instead, so it keeps its limit.
+func boundParkedSessions(grant *unstructured.Unstructured, spec revisionSpec, home homeConfig) error {
+	if spec.execution.Mode != project.ExecutionReuse {
+		return nil
+	}
+	memory, err := resource.ParseQuantity(spec.memory)
+	if err != nil {
+		return err
+	}
+	fibers := home.sharedParkBudget / parkedPerFiber / memory.Value()
+	if fibers < 1 {
+		most := resource.NewQuantity(home.sharedParkBudget/parkedPerFiber, resource.BinarySI)
+		return fmt.Errorf("a reuse Service on the shared Home may have at most %s of memory for each Fiber (a quarter of sharedHomeParkBudget), not %s", most, memory.String())
+	}
+	if fibers >= spec.maxFibers {
+		return nil
+	}
+	if err := unstructured.SetNestedField(grant.Object, fibers, "spec", "fibers", "max"); err != nil {
+		return err
+	}
+	digest, err := grantSpecDigest(grant.Object["spec"].(map[string]any))
+	if err != nil {
+		return err
+	}
+	annotations := grant.GetAnnotations()
+	annotations[grantSpecAnnotation] = digest
+	grant.SetAnnotations(annotations)
+	return nil
 }
 
 // deploymentRolledOut reports whether deployment runs its current template
@@ -675,6 +1264,8 @@ type revisionSpec struct {
 	execution         project.ExecutionPolicy
 	endpointMode      string
 	timeout           time.Duration
+	// bindings are the names of the Revision's service bindings.
+	bindings []string
 }
 
 // ResolveConcurrencyTarget applies Knative's hard concurrency limit, soft
@@ -813,6 +1404,10 @@ func validateRevisionWithConfig(
 	if err != nil {
 		return revisionSpec{}, fmt.Errorf("%s: %w", endpointModeAnnotation, err)
 	}
+	bindings, err := parseBindings(revision.Annotations[bindingsAnnotation])
+	if err != nil {
+		return revisionSpec{}, fmt.Errorf("%s: %w", bindingsAnnotation, err)
+	}
 	concurrency := revision.Spec.GetContainerConcurrency()
 	if concurrency < 0 {
 		return revisionSpec{}, fmt.Errorf("containerConcurrency must be non-negative")
@@ -851,7 +1446,24 @@ func validateRevisionWithConfig(
 		execution:         effective,
 		endpointMode:      endpointMode,
 		timeout:           time.Duration(timeoutSeconds) * time.Second,
+		bindings:          bindings,
 	}, nil
+}
+
+// parseBindings reads the comma-separated binding names ly deploy writes.
+func parseBindings(raw string) ([]string, error) {
+	var names []string
+	for _, name := range strings.Split(raw, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if !bindingName.MatchString(name) {
+			return nil, fmt.Errorf("invalid service binding name %q", name)
+		}
+		names = append(names, name)
+	}
+	return names, nil
 }
 
 func parseEndpointMode(raw string) (string, error) {
@@ -913,6 +1525,20 @@ type homeConfig struct {
 	callerThumbprint string
 	metadata         homePodMetadata
 	mirrors          map[string]registryMirror
+	// shared, when set, is the spec.home of every grant: the shared Home
+	// that serves it instead of a grant Pod of its own.
+	shared map[string]any
+	// sharedRegistry is the one repository the shared Home pulls templates
+	// from, as the cluster reaches it.
+	sharedRegistry string
+	sharedHomeLimits
+}
+
+// sharedHomeLimits is how much of the shared Home new Revisions may take.
+type sharedHomeLimits struct {
+	sharedMaxRevisions, sharedMaxServiceRevisions int64
+	// sharedParkBudget is the bytes of parked sessions one Revision may keep.
+	sharedParkBudget int64
 }
 
 type registryMirror struct {
@@ -945,6 +1571,9 @@ func (r *Reconciler) homeConfiguration(ctx context.Context) (homeConfig, error) 
 	if config.metadata, err = parseHomePodMetadata(installation.Data["homePodMetadata"]); err != nil {
 		return homeConfig{}, err
 	}
+	if config.shared, err = parseSharedHome(installation.Data); err != nil {
+		return homeConfig{}, err
+	}
 	// cert-manager issues the router's certificate after install applies
 	// it, so a missing one is waited for like the rest of the installation.
 	certificate, err := r.kube.CoreV1().Secrets(systemNamespace).Get(ctx, routerCertSecret, metav1.GetOptions{})
@@ -959,7 +1588,96 @@ func (r *Reconciler) homeConfiguration(ctx context.Context) (homeConfig, error) 
 			return homeConfig{}, fmt.Errorf("decode FIBERD_REGISTRY_MIRRORS: %w", err)
 		}
 	}
+	if config.shared != nil {
+		if config.sharedHomeLimits, err = parseSharedHomeLimits(installation.Data); err != nil {
+			return homeConfig{}, err
+		}
+		// Where ly deploy pushes every template, which a template reference
+		// names without the scheme.
+		recorded := strings.TrimPrefix(strings.TrimSpace(installation.Data["templateRepository"]), "http://")
+		repository, err := name.NewRepository(recorded, name.StrictValidation)
+		if err != nil {
+			return homeConfig{}, fmt.Errorf("Lampyr installation metadata homeMode shared needs a templateRepository: %w", err)
+		}
+		if config.sharedRegistry, err = zygoteRegistry(repository, config.mirrors); err != nil {
+			return homeConfig{}, err
+		}
+	}
 	return config, nil
+}
+
+// parseSharedHome reads the installation's homeMode and, for a shared
+// Home, its coordinates, each defaulting to what k8s/fiber-home.yaml
+// deploys. An empty or dedicated homeMode gives every Revision a grant Pod
+// of its own, as before shared Homes existed. The default server name has
+// the form fiberd-k8s-controller's fiberd-ca-pods policy holds a home's
+// certificate to: fiberd-<name>.<namespace>.svc.
+func parseSharedHome(data map[string]string) (map[string]any, error) {
+	switch mode := strings.TrimSpace(data["homeMode"]); mode {
+	case "", "dedicated":
+		return nil, nil
+	case homeModeShared:
+	default:
+		return nil, fmt.Errorf("Lampyr installation metadata homeMode %q is not dedicated or shared", mode)
+	}
+	value := func(key, fallback string) string {
+		if v := strings.TrimSpace(data[key]); v != "" {
+			return v
+		}
+		return fallback
+	}
+	namespace := value("sharedHomeNamespace", defaultSharedHomeNamespace)
+	nodeID := value("sharedHomeNodeID", defaultSharedHomeName)
+	secret := value("sharedHomeGrantsSecret", defaultSharedHomeGrantsSecret)
+	name := value("sharedHomeName", defaultSharedHomeName)
+	serverName := value("sharedHomeServerName", "fiberd-"+name+"."+namespace+".svc")
+	for _, field := range []struct {
+		key, value string
+		errs       []string
+	}{
+		{"sharedHomeNamespace", namespace, kvalidation.IsDNS1123Label(namespace)},
+		{"sharedHomeNodeID", nodeID, kvalidation.IsDNS1123Subdomain(nodeID)},
+		{"sharedHomeGrantsSecret", secret, kvalidation.IsDNS1123Subdomain(secret)},
+		{"sharedHomeName", name, kvalidation.IsValidLabelValue(name)},
+		{"sharedHomeServerName", serverName, kvalidation.IsDNS1123Subdomain(serverName)},
+	} {
+		if len(field.errs) != 0 {
+			return nil, fmt.Errorf("invalid Lampyr installation metadata %s %q: %s", field.key, field.value, strings.Join(field.errs, ", "))
+		}
+	}
+	return map[string]any{
+		"nodeID":       nodeID,
+		"grantsSecret": map[string]any{"namespace": namespace, "name": secret},
+		"podSelector":  map[string]any{sharedHomeNameLabel: name},
+		// The name the Home's certificate carries, which the router checks
+		// whichever Pod address it dials.
+		"serverName": serverName,
+	}, nil
+}
+
+// parseSharedHomeLimits reads the installation's limits on the shared Home.
+func parseSharedHomeLimits(data map[string]string) (sharedHomeLimits, error) {
+	limits := sharedHomeLimits{
+		sharedMaxRevisions:        defaultSharedHomeMaxRevisions,
+		sharedMaxServiceRevisions: defaultSharedHomeMaxServiceRevisions,
+		sharedParkBudget:          defaultSharedHomeParkBudget,
+	}
+	for key, limit := range map[string]*int64{
+		"sharedHomeMaxRevisions":           &limits.sharedMaxRevisions,
+		"sharedHomeMaxRevisionsPerService": &limits.sharedMaxServiceRevisions,
+		"sharedHomeParkBudget":             &limits.sharedParkBudget,
+	} {
+		raw := strings.TrimSpace(data[key])
+		if raw == "" {
+			continue
+		}
+		quantity, err := resource.ParseQuantity(raw)
+		if err != nil || quantity.Value() < 1 {
+			return sharedHomeLimits{}, fmt.Errorf("invalid Lampyr installation metadata %s %q: want a positive quantity", key, raw)
+		}
+		*limit = quantity.Value()
+	}
+	return limits, nil
 }
 
 // certificateThumbprint is fiberd's tlsconf.ThumbprintFile over PEM: the
@@ -986,8 +1704,7 @@ func certificateThumbprint(data []byte) (string, error) {
 // records the registry it pushed to, which for a local registry is an
 // address only the host can reach, so a mirror maps it to the one the
 // cluster reaches.
-func zygoteRegistry(template name.Digest, mirrors map[string]registryMirror) (string, error) {
-	repository := template.Context()
+func zygoteRegistry(repository name.Repository, mirrors map[string]registryMirror) (string, error) {
 	registry := repository.RegistryStr()
 	mirror, found := mirrors[registry]
 	if !found {
@@ -1152,7 +1869,7 @@ func desiredCapacityGrant(
 	spec revisionSpec,
 	home homeConfig,
 ) (*unstructured.Unstructured, error) {
-	registry, err := zygoteRegistry(spec.template, home.mirrors)
+	registry, err := zygoteRegistry(spec.template.Context(), home.mirrors)
 	if err != nil {
 		return nil, err
 	}
@@ -1228,7 +1945,17 @@ func desiredCapacityGrant(
 			grantSpec["handoffKeySecretName"] = home.handoffKeySecret
 		}
 	}
-	encoded, err := json.Marshal(grantSpec)
+	if home.shared != nil {
+		// The shared Home's Deployment is Lampyr's own, so it, not the
+		// grant, sets the Pod, the helper and the handoff master key (a
+		// Secret beside the Home, which tenants cannot read). The CRD
+		// refuses the first two beside spec.home.
+		delete(grantSpec, "podTemplate")
+		delete(grantSpec, "helperImage")
+		delete(grantSpec, "handoffKeySecretName")
+		grantSpec["home"] = runtime.DeepCopyJSONValue(home.shared)
+	}
+	digest, err := grantSpecDigest(grantSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -1247,7 +1974,7 @@ func desiredCapacityGrant(
 			"labels":    labels,
 			"annotations": map[string]any{
 				"lampyr.dev/container-image": spec.containerImage,
-				grantSpecAnnotation:          fmt.Sprintf("sha256:%x", sha256.Sum256(encoded)),
+				grantSpecAnnotation:          digest,
 			},
 			"ownerReferences": []any{ownerReference},
 		},

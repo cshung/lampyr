@@ -4,10 +4,12 @@ metadata:
   name: lampyr-serving-controller
 rules:
   # The controller reads, creates and updates each Revision's grant;
-  # garbage collection deletes it with its Revision.
+  # garbage collection deletes it with its Revision. It lists them to count
+  # the Revisions on the shared Home, and deletes that of one without a Route
+  # when another Revision needs its place.
   - apiGroups: [fiberd.io]
     resources: [capacitygrants]
-    verbs: [get, create, update]
+    verbs: [get, list, create, update, delete]
 ---
 # A grant is ready only once fiberd-k8s-controller's Deployment for it has
 # rolled out. Lampyr serves Revisions only in namespace default.
