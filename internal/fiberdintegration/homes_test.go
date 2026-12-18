@@ -815,7 +815,7 @@ func TestAFailedHomeIsPassedOverUntilItsBackoffEnds(t *testing.T) {
 	homes["10.0.0.1:8484"].mu.Unlock()
 	cache := grants.cache("default/demo")
 	cache.mu.Lock()
-	cache.failed["uid-a"] = time.Now().Add(-time.Second)
+	cache.failed["uid-a@10.0.0.1:8484"] = time.Now().Add(-time.Second)
 	cache.mu.Unlock()
 	if code := serve(); code != http.StatusOK || clones("10.0.0.1:8484") != 2 {
 		t.Fatalf("request after the backoff = %d with %d clones on the recovered home, want it served there", code, clones("10.0.0.1:8484"))
@@ -839,7 +839,7 @@ func TestAFailedHomeIsPassedOverUntilItsBackoffEnds(t *testing.T) {
 	grants.Resolve(context.Background(), "default", "demo")
 	settle(grants)
 	cache.mu.Lock()
-	_, listed := cache.failed["uid-a"]
+	_, listed := cache.failed["uid-a@10.0.0.1:8484"]
 	cache.mu.Unlock()
 	if listed {
 		t.Fatal("a home the answer dropped stayed marked failed")
@@ -1547,7 +1547,7 @@ func TestCallerGrantsResetThenRetainRejectsStaleInFlightRefresh(t *testing.T) {
 	}
 
 	// Verify Reset("demo") did NOT break subsequent refreshes on unrelated "keep-rev".
-	grants.Forget("default", "keep-rev", firstKeep.UID)
+	grants.Forget("default", "keep-rev", firstKeep.homeKey())
 	if g, err := grants.Resolve(context.Background(), "default", "keep-rev"); err != nil || g.UID == firstKeep.UID {
 		t.Fatalf("unrelated Revision refresh after Reset(demo) = (%+v, %v), want fresh uid != %s", g, err, firstKeep.UID)
 	}
@@ -1602,7 +1602,7 @@ func TestCallerGrantsResetClearsWarmHomesFromInvalidatedCache(t *testing.T) {
 	defer drop(initial.Client)
 
 	// 2. Mark uid-1 failed so the next Resolve enters refresh while cache.homes still holds uid-1.
-	grants.Forget("default", "demo", initial.UID)
+	grants.Forget("default", "demo", initial.homeKey())
 	blockNext.Store(true)
 
 	type resOut struct {

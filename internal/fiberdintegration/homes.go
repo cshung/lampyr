@@ -5,6 +5,7 @@ package fiberdintegration
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -29,6 +30,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -54,8 +56,8 @@ type HomeResolver interface {
 	Resolve(context.Context, string, string) (HomeGrant, error)
 	// Forget drops what is known about a CapacityGrant's homes after one
 	// failed, so the next Resolve asks the controller again. A failed home,
-	// named by its grant UID, is not served again for a while.
-	Forget(namespace, name, failedUID string)
+	// named by its HomeGrant's homeKey, is not served again for a while.
+	Forget(namespace, name, failedHome string)
 	// Retain drops the CapacityGrants whose namespace/name keep does not
 	// list, once their Revisions are no longer routed.
 	Retain(keep map[string]bool)
@@ -67,7 +69,21 @@ type HomeResolver interface {
 // of the caller's client certificate.
 const callerGrantPath = "/v1/caller-grants"
 
-// callerGrant is one Pod's grant, whose UID is the Pod's.
+// homeKey names the home a grant is for. The grant UID alone does not: a
+// grant Pod's grant has the Pod's UID, but every Pod of a shared Home holds
+// the CapacityGrant under the CapacityGrant's one UID, as while a rollout of
+// the Home runs the old Pod beside the new.
+func (grant HomeGrant) homeKey() string {
+	if connection, ok := grant.Client.(*homeConnection); ok && connection != nil {
+		return homeKey(grant.UID, connection.home)
+	}
+	return grant.UID
+}
+
+func homeKey(uid string, home homeAddress) string { return uid + "@" + home.address }
+
+// callerGrant is one Pod's grant. Its UID is the Pod's for a grant Pod and
+// the CapacityGrant's for a shared Home's Pod.
 type callerGrant struct {
 	Token     string    `json:"token"`
 	UID       string    `json:"uid"`
@@ -101,14 +117,16 @@ type cachedHome struct {
 	expiresAt time.Time
 }
 
+func (home cachedHome) homeKey() string { return homeKey(home.UID, home.home) }
+
 type homeCache struct {
 	mu        sync.Mutex
 	epoch     uint64
 	refreshAt time.Time
 	nextAsk   time.Time
 	homes     []cachedHome
-	// failed holds back the homes a Clone failed on, by grant UID, until
-	// the time each maps to.
+	// failed holds back the homes a Clone failed on, by homeKey, until the
+	// time each maps to.
 	failed map[string]time.Time
 	// asking is closed when the refresh in flight ends; nil when none is.
 	asking  chan struct{}
@@ -291,9 +309,9 @@ func (grants *CallerGrants) refresh(cache *homeCache, namespace, name string) {
 		cache.homes = homes
 		// A home the answer no longer lists has gone; one it still lists
 		// stays held back until its backoff ends.
-		for uid := range cache.failed {
-			if !slices.ContainsFunc(homes, func(home cachedHome) bool { return home.UID == uid }) {
-				delete(cache.failed, uid)
+		for key := range cache.failed {
+			if !slices.ContainsFunc(homes, func(home cachedHome) bool { return home.homeKey() == key }) {
+				delete(cache.failed, key)
 			}
 		}
 		// The controller asks callers to come back before the earliest
@@ -322,7 +340,7 @@ func (grants *CallerGrants) refresh(cache *homeCache, namespace, name string) {
 	cache.mu.Unlock()
 }
 
-// first serves the live home with the lowest Pod UID that has not failed.
+// first serves the first live home, in ask's order, that has not failed.
 // The controller lists every running Pod of the grant, admitted or not. A
 // grant runs one replica, which the Recreate strategy replaces only once
 // the old Pod has gone, so an answer usually lists one home, and it may
@@ -338,10 +356,10 @@ func (cache *homeCache) first(now time.Time) (grant HomeGrant, failed, ok bool) 
 		if !now.Before(home.expiresAt) {
 			continue
 		}
-		if !now.Before(cache.failed[home.UID]) {
+		if !now.Before(cache.failed[home.homeKey()]) {
 			return home.HomeGrant, false, true
 		}
-		if soonest == nil || cache.failed[home.UID].Before(cache.failed[soonest.UID]) {
+		if soonest == nil || cache.failed[home.homeKey()].Before(cache.failed[soonest.homeKey()]) {
 			soonest = home
 		}
 	}
@@ -646,15 +664,15 @@ func retryAfter(err error) time.Duration {
 	return askBackoff
 }
 
-func (grants *CallerGrants) Forget(namespace, name, failedUID string) {
+func (grants *CallerGrants) Forget(namespace, name, failedHome string) {
 	cache := grants.cache(namespace + "/" + name)
 	cache.mu.Lock()
 	cache.refreshAt = time.Time{}
-	if failedUID != "" {
+	if failedHome != "" {
 		if cache.failed == nil {
 			cache.failed = make(map[string]time.Time)
 		}
-		cache.failed[failedUID] = time.Now().Add(failedHomeBackoff)
+		cache.failed[failedHome] = time.Now().Add(failedHomeBackoff)
 	}
 	cache.mu.Unlock()
 }
@@ -703,9 +721,9 @@ func (grants *CallerGrants) cacheLocked(key string) *homeCache {
 	return cache
 }
 
-// ask returns the grant's homes ordered by Pod UID, so that the first one,
-// which Resolve serves, stays the same while its Pod does, and the earliest
-// time one of their grants lapses.
+// ask returns the grant's homes ordered by grant UID and then address, so
+// that the first one, which Resolve serves, stays the same while its Pod
+// does, and the earliest time one of their grants lapses.
 func (grants *CallerGrants) ask(ctx context.Context, namespace, name string) ([]cachedHome, time.Time, error) {
 	capacity, err := grants.API.Resource(capacityGrantResource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -770,8 +788,8 @@ func (grants *CallerGrants) ask(ctx context.Context, namespace, name string) ([]
 	homes := make([]cachedHome, 0, len(answer.Grants))
 	var earliest time.Time
 	for _, grant := range answer.Grants {
-		// Each token names its Pod as audience, so it is presented to
-		// that Pod's own address and never to the grant's Service.
+		// Each token names its home as audience, so it is presented to
+		// the address listed with it and never to a Service.
 		homes = append(homes, cachedHome{
 			HomeGrant: HomeGrant{
 				UID:       grant.UID,
@@ -786,7 +804,9 @@ func (grants *CallerGrants) ask(ctx context.Context, namespace, name string) ([]
 			earliest = grant.ExpiresAt
 		}
 	}
-	slices.SortFunc(homes, func(a, b cachedHome) int { return strings.Compare(a.UID, b.UID) })
+	slices.SortFunc(homes, func(a, b cachedHome) int {
+		return cmp.Or(strings.Compare(a.UID, b.UID), strings.Compare(a.home.address, b.home.address))
+	})
 	return homes, earliest, nil
 }
 
@@ -1134,6 +1154,11 @@ type homeClient struct {
 }
 
 func (client *homeClient) ResetConnectBackoff() { client.connection.ResetConnectBackoff() }
+
+// Connected reports whether the home answers on the connection.
+func (client *homeClient) Connected() bool {
+	return client.connection.GetState() == connectivity.Ready
+}
 
 func dialPod(ctx context.Context, address string) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: homeDialTimeout}

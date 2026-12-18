@@ -1508,7 +1508,7 @@ func (router *Router) nextRetryGrant(
 	if !pause(request, deadline, wait) {
 		return HomeGrant{}, err, false
 	}
-	failed := current.UID
+	failed := current.homeKey()
 	retryCtx, cancel := context.WithDeadline(request, deadline)
 	fresh, resolveErr := router.resolveHeld(retryCtx, namespace, revision)
 	retryTimedOut := retryCtx.Err() != nil
@@ -1519,7 +1519,7 @@ func (router *Router) nextRetryGrant(
 		}
 		return HomeGrant{}, resolveErr, false
 	}
-	if reason == retryUnreachable && fresh.UID == failed {
+	if reason == retryUnreachable && fresh.homeKey() == failed {
 		if !pause(request, deadline, jitter(unreachableBackoff)) {
 			drop(fresh.Client)
 			return HomeGrant{}, err, false
@@ -1791,7 +1791,7 @@ func (router *Router) cloneReuseSlot(
 		pruneWatchWatermarksLocked(pool)
 		pool.mu.Unlock()
 		if !cut {
-			router.forgetHome(request, namespace, revision, grant.UID, cloneErr)
+			router.forgetHome(request, namespace, revision, grant, cloneErr)
 		}
 		keepRunning := backpressure(cloneErr) || (waitExhausted && hasExistingFiber)
 		return clonedFiber{}, keepRunning, cloneErr
@@ -1955,7 +1955,7 @@ func (router *Router) clone(
 		if err != nil {
 			drop(grant.Client)
 			if !cut {
-				router.forgetHome(request, namespace, revision, grant.UID, err)
+				router.forgetHome(request, namespace, revision, grant, err)
 			}
 			return clonedFiber{}, nil, nil, err
 		}
@@ -2775,14 +2775,14 @@ func (router *Router) resolveHeld(ctx context.Context, namespace, revision strin
 // timeout, says nothing about the home, so it neither passes the home over
 // nor asks the controller again: a burst of clients leaving would
 // otherwise refresh the grant once for each.
-func (router *Router) forgetHome(request context.Context, namespace, revision, uid string, err error) {
+func (router *Router) forgetHome(request context.Context, namespace, revision string, grant HomeGrant, err error) {
 	if _, shed := shedRetryAfter(err); shed {
 		return
 	}
 	if request.Err() != nil || errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
 		return
 	}
-	router.homes.Forget(namespace, revision, uid)
+	router.homes.Forget(namespace, revision, grant.homeKey())
 }
 
 func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
