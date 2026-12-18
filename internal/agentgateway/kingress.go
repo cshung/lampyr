@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -222,7 +223,10 @@ func (c *Controller) buildClusterRevisions(
 			continue
 		}
 		snap.lampyr[key] = true
-		snap.uids[key] = string(item.GetUID())
+		// Revisions without a UID are left out of the UID history.
+		if uid := string(item.GetUID()); uid != "" {
+			snap.uids[key] = uid
+		}
 		var rev servingv1.Revision
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &rev); err != nil {
 			log.Printf("decode Knative Revision %s: %v", key, err)
@@ -386,11 +390,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 		if c.latestRevisionUIDs == nil {
 			c.latestRevisionUIDs = make(map[string]string)
 		}
-		for key, uid := range revSnap.uids {
-			if uid != "" {
-				c.latestRevisionUIDs[key] = uid
-			}
-		}
+		maps.Copy(c.latestRevisionUIDs, revSnap.uids)
 		retainOldRev := func(k string, old fiberdintegration.RevisionRoute) {
 			if old.Unready || !old.Routed {
 				return
@@ -667,13 +667,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 		c.liveRevisions = cloneRevisionMap(finalRoutes)
 		// Superseded UIDs are only needed while a generation is unconfirmed,
 		// so reset the history to the confirmed Revision snapshot.
-		confirmedUIDs := make(map[string]string, len(revSnap.uids))
-		for key, uid := range revSnap.uids {
-			if uid != "" {
-				confirmedUIDs[key] = uid
-			}
-		}
-		c.latestRevisionUIDs = confirmedUIDs
+		c.latestRevisionUIDs = maps.Clone(revSnap.uids)
 	}
 	c.Table.Replace(rules)
 	c.pruneStaleCertDirs(activeCertDirs)
