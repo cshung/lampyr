@@ -243,6 +243,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 
 	routeID := extractRouteID(first)
 	matchedTLSGen := extractRouteTLSGen(first)
+	matchedTLS := s.HandoffTLS.matchedGeneration(matchedTLSGen)
 	if routeID == "" {
 		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Route selection\n", ""))
 	}
@@ -283,7 +284,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 				s.HandoffTLS.TriggerSyncClientCertAsync()
 			}
 		}
-		if !s.HandoffTLS.MatchesConfirmedClientLeaf(lease.CallerCert) &&
+		if !(matchedTLSGen != "" && matchedTLS.coversCaller(lease.CallerCert)) &&
+			!s.HandoffTLS.MatchesConfirmedClientLeaf(lease.CallerCert) &&
 			!s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
 			if lease.EvictForRotation() {
 				lease, failure = acquireOnce()
@@ -342,8 +344,13 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 				outcome = fiberdintegration.LeaseDestroySlot
 				return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Revision rollout in progress\n", "1"))
 			}
-			pubCertConfirmed := s.HandoffTLS.GenerationCoversPubCert(matchedTLSGen, splitKey, serverPubCertPEM)
-			callerConfirmed := s.HandoffTLS.GenerationCoversCallerCert(matchedTLSGen, lease.CallerCert)
+			var pubCertConfirmed, callerConfirmed bool
+			if matchedTLSGen != "" {
+				pubCertConfirmed, callerConfirmed = s.HandoffTLS.matchedGenerationCovers(matchedTLS, serverPubCertPEM, lease.CallerCert)
+			} else {
+				pubCertConfirmed = s.HandoffTLS.GenerationCoversPubCert("", splitKey, serverPubCertPEM)
+				callerConfirmed = s.HandoffTLS.GenerationCoversCallerCert("", lease.CallerCert)
+			}
 			if !pubCertConfirmed || !callerConfirmed {
 				if matchedTLSGen != "" {
 					if !pubCertConfirmed && serverPubCertPEM != "" {

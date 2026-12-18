@@ -430,8 +430,8 @@ type Router struct {
 	// pre-rotation or overflowed slots have drained.
 	OnReuseSlotDrained func(namespace, revision string)
 	readyGate          atomic.Bool
-	observer   func(RequestMetric)
-	requests   *requestTracker
+	observer           func(RequestMetric)
+	requests           *requestTracker
 }
 
 // SetReady controls whether ProbeHandler answers 200 on /readyz.
@@ -1300,7 +1300,18 @@ func (router *Router) HasUnrotatedReuseSlot(namespace, revision string, wantCall
 // match `wantCallerLeafDER` for pending retirement (`retireWhenIdle = true`)
 // and immediately evicts any idle unmatched slots.
 func (router *Router) RetireUnmatchedReuseSlots(namespace, revision string, wantCallerLeafDER []byte) {
-	if router == nil || len(wantCallerLeafDER) == 0 {
+	if len(wantCallerLeafDER) == 0 {
+		return
+	}
+	router.RetireReuseSlotsByLeaf(namespace, revision, func(leaf []byte) bool {
+		return !bytes.Equal(leaf, wantCallerLeafDER)
+	})
+}
+
+// RetireReuseSlotsByLeaf retires HANDOFF slots whose leaf matches retire.
+// The predicate runs under the pool lock and must not call the router.
+func (router *Router) RetireReuseSlotsByLeaf(namespace, revision string, retire func([]byte) bool) {
+	if router == nil {
 		return
 	}
 	router.mu.RLock()
@@ -1318,11 +1329,11 @@ func (router *Router) RetireUnmatchedReuseSlots(namespace, revision string, want
 				kept = append(kept, slot)
 				continue
 			}
-			mismatch := slot.fiber.ID != "" && slot.fiber.RoutingKey != "" &&
-				(slot.fiber.callerCert == nil ||
-					len(slot.fiber.callerCert.Certificate) == 0 ||
-					!bytes.Equal(slot.fiber.callerCert.Certificate[0], wantCallerLeafDER))
-			if !mismatch {
+			var leaf []byte
+			if cert := slot.fiber.callerCert; cert != nil && len(cert.Certificate) > 0 {
+				leaf = cert.Certificate[0]
+			}
+			if slot.fiber.ID == "" || slot.fiber.RoutingKey == "" || !retire(leaf) {
 				kept = append(kept, slot)
 				continue
 			}

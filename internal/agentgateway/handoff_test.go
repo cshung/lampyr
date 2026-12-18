@@ -536,6 +536,7 @@ type handoffFakeFiberClient struct {
 	forgets          int
 	running          int
 	seq              uint64
+	beforeClone      func()
 }
 
 func (c *handoffFakeFiberClient) WatchSnapshot(grantUID string) (consumer.Status, bool) {
@@ -551,6 +552,9 @@ func (c *handoffFakeFiberClient) WatchSnapshot(grantUID string) (consumer.Status
 func (c *handoffFakeFiberClient) Clone(ctx context.Context, _, session string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.beforeClone != nil {
+		c.beforeClone()
+	}
 	fiberdintegration.RecordCloneServerPubCertPEM(ctx, c.serverPubCertPEM)
 	fiberdintegration.RecordCloneCallerCert(ctx, c.callerCert)
 	if c.sessions == nil {
@@ -725,13 +729,13 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 	defer conn.Close()
 	epClient := extprocv3.NewExternalProcessorClient(conn)
 
-	sendOneRequest := func() string {
+	sendOneRequest := func(gen string) string {
 		t.Helper()
 		stream, err := epClient.Process(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		routeMeta, _ := structpb.NewStruct(map[string]any{"id": "handoff-r1"})
+		routeMeta, _ := structpb.NewStruct(map[string]any{"id": "handoff-r1", "tlsGen": gen})
 		if err := stream.Send(&extprocv3.ProcessingRequest{
 			MetadataContext: &corev3.Metadata{
 				FilterMetadata: map[string]*structpb.Struct{
@@ -755,6 +759,9 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		if immediate := resp.GetImmediateResponse(); immediate != nil {
+			t.Fatalf("ext_proc returned %v: %s", immediate.GetStatus().GetCode(), immediate.GetBody())
+		}
 		target := resp.GetDynamicMetadata().GetFields()["fiberTarget"].GetStringValue()
 		if err := stream.Send(&extprocv3.ProcessingRequest{
 			Request: &extprocv3.ProcessingRequest_ResponseHeaders{
@@ -776,7 +783,7 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 		return target
 	}
 
-	target1 := sendOneRequest()
+	target1 := sendOneRequest("")
 	wantTarget := "rkey0000000000000000000001.fiberd:8485"
 	if target1 != wantTarget {
 		t.Fatalf("first fiberTarget = %q, want %q", target1, wantTarget)
@@ -804,7 +811,7 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 	// Warm reuse request verifies fiber-1 via Clone(ATTACH) (so asynchronously
 	// parked reuse sessions resume cleanly) without spawning a second Fiber or
 	// triggering TLS reloads!
-	target2 := sendOneRequest()
+	target2 := sendOneRequest("")
 	if target2 != wantTarget {
 		t.Fatalf("second fiberTarget = %q, want %q", target2, wantTarget)
 	}
@@ -835,7 +842,7 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 	fc.callerCert = &pair2
 	fc.mu.Unlock()
 
-	target3 := sendOneRequest()
+	target3 := sendOneRequest("")
 	wantTarget3 := "rkey0000000000000000000002.fiberd:8485"
 	if target3 != wantTarget3 {
 		t.Fatalf("post-rotation fiberTarget = %q, want %q", target3, wantTarget3)
@@ -845,6 +852,50 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 	fc.mu.Unlock()
 	if clonesAfterRot != 2 || forgetsAfterRot != 1 {
 		t.Fatalf("post-rotation clones=%d forgets=%d, want 2 and 1", clonesAfterRot, forgetsAfterRot)
+	}
+
+	const revKey = "default/hello-handoff"
+	if err := tlsStore.EnsureRevisionTrusted(context.Background(), revKey, string(srvID.CertPEM)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := tlsStore.Config()
+	gen := filepath.Base(cfg.CertFile) + "|" + filepath.Base(cfg.RevisionRoots[revKey])
+	nextID, _ := newTestGrantServerIdentity(t, 43, "other-home")
+	reloadErr := make(chan error, 1)
+	fc.mu.Lock()
+	fc.beforeClone = func() {
+		fc.beforeClone = nil
+		reloadErr <- tlsStore.EnsureRevisionTrusted(context.Background(), revKey, string(nextID.CertPEM))
+	}
+	fc.mu.Unlock()
+	if target := sendOneRequest(gen); target != wantTarget3 {
+		t.Fatalf("request matched before bundle reload got target %q, want %q", target, wantTarget3)
+	}
+	if err := <-reloadErr; err != nil {
+		t.Fatal(err)
+	}
+	cfg = tlsStore.Config()
+	gen = filepath.Base(cfg.CertFile) + "|" + filepath.Base(cfg.RevisionRoots[revKey])
+	cert3, key3, _ := generateTestClientKeyPair(t, priv, "fiber-router", 3)
+	fc.mu.Lock()
+	fc.beforeClone = func() {
+		fc.beforeClone = nil
+		if err := os.WriteFile(srcCert, cert3, 0o600); err != nil {
+			reloadErr <- err
+			return
+		}
+		if err := os.WriteFile(srcKey, key3, 0o600); err != nil {
+			reloadErr <- err
+			return
+		}
+		reloadErr <- tlsStore.SyncClientCert(context.Background())
+	}
+	fc.mu.Unlock()
+	if target := sendOneRequest(gen); target != wantTarget3 {
+		t.Fatalf("request matched before client leaf rotation got target %q, want %q", target, wantTarget3)
+	}
+	if err := <-reloadErr; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1886,8 +1937,26 @@ func TestMultiSlotRotationWaitsForAllOldLeafSlotsBeforeRepromoting(t *testing.T)
 		t.Fatalf("prematurely re-promoted RevisionRoot %q while Slot 1 (v1) was still active", got)
 	}
 
-	// Now drain Slot 1 (v1); once all old-leaf slots have drained, RevisionRoot MUST re-promote!
+	// Rotate again while the v1 slot is still draining. The idle v2 slot
+	// must be retired on confirmation, before another Clone observes v3.
+	cert3, key3, pair3 := generateTestClientKeyPair(t, priv, "fiber-router", 3)
+	_ = os.WriteFile(srcCert, cert3, 0o600)
+	_ = os.WriteFile(srcKey, key3, 0o600)
+	if err := tlsStore.SyncClientCert(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	slot1Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	if router.HasUnrotatedReuseSlot("default", "multi-slot", pair3.Certificate[0]) {
+		t.Fatal("v2 slot still blocks direct TLS after v1 drained")
+	}
+	fc.mu.Lock()
+	fc.callerCert = &pair3
+	fc.mu.Unlock()
+	v3Lease, failure := router.BeginAcquisition(context.Background(), "default", "multi-slot", http.MethodGet, "/s3-v3")
+	if failure != nil {
+		t.Fatalf("v3Lease: %+v", failure)
+	}
+	v3Lease.Finish(http.StatusOK, fiberdintegration.LeaseOK)
 	repromoteDeadline := time.Now().Add(time.Second)
 	for tlsStore.Config().RevisionRoots["default/multi-slot"] == "" {
 		if time.Now().After(repromoteDeadline) {
@@ -1902,7 +1971,7 @@ func TestMultiSlotRotationWaitsForAllOldLeafSlotsBeforeRepromoting(t *testing.T)
 	fc.mu.Lock()
 	fc.callerCert = &pair1
 	fc.mu.Unlock()
-	cert3, key3, pair3 := generateTestClientKeyPair(t, priv, "fiber-router", 3)
+	cert3, key3, pair3 = generateTestClientKeyPair(t, priv, "fiber-router", 4)
 	oldBusy, f4 := router.BeginUpgradeAcquisition(context.Background(), "default", "multi-slot", http.MethodGet, "/s4-old")
 	if f4 != nil {
 		t.Fatalf("oldBusy: %+v", f4)
@@ -1914,7 +1983,7 @@ func TestMultiSlotRotationWaitsForAllOldLeafSlotsBeforeRepromoting(t *testing.T)
 		t.Fatal(err)
 	}
 	// Evict any idle v2 slot first, clone a warm v3 slot BEFORE DeferRevisionDirectTLS!
-	tlsStore.RetireUnrotatedSlots("default/multi-slot", pair3.Certificate[0])
+	router.RetireUnmatchedReuseSlots("default", "multi-slot", pair3.Certificate[0])
 	fc.mu.Lock()
 	fc.callerCert = &pair3
 	fc.mu.Unlock()
@@ -2799,8 +2868,3 @@ func TestHandoffTLSNearExpiryColdMismatchAndOverflowInflightRestore(t *testing.T
 		}
 	})
 }
-
-
-
-
-

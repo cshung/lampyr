@@ -123,7 +123,7 @@ type HandoffTLSStore struct {
 	bgCancel             context.CancelFunc
 	OnReload             func(context.Context) error
 	HasUnrotatedSlots    func(revKey string, wantLeafDER []byte) bool
-	RetireUnrotatedSlots func(revKey string, wantLeafDER []byte)
+	retireUnrotatedSlots func(revKey string, preserveConfirmed bool)
 	LiveRevisionPubCerts func(revKey string) []string
 
 	mu                     sync.RWMutex
@@ -152,19 +152,19 @@ type HandoffTLSStore struct {
 	retiredUIDs            map[string]retiredUIDState // "ns/rev|<uid>" -> dropped or superseded
 	retiredUIDOrder        []string                   // bounded FIFO order of retiredUIDs keys
 	revisionEntries        map[string][]parsedPubCertEntry
-	revisionRoots          map[string]string          // "ns/rev" -> .../grant-<tag>.pem
-	confirmedRevisionRoots map[string]string          // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
+	revisionRoots          map[string]string                 // "ns/rev" -> .../grant-<tag>.pem
+	confirmedRevisionRoots map[string]string                 // "ns/rev" -> .../grant-<tag>.pem confirmed in agentgateway
 	deferredRotations      map[string][]byte                 // "ns/rev" -> confirmedLeafDER awaiting replacement Clone
 	deferredPendingCert    map[string]string                 // "ns/rev" -> latest confirmed-leaf serverPubCertPEM observed during drain
 	pendingLeafObs         map[string]pendingLeafObservation // "ns/rev" -> unconfirmed disk-leaf observation awaiting client leaf confirmation
 	pendingDemotes         map[string]bool                   // "ns/rev" -> unconfirmed root removed by DeferRevisionDirectTLS
-	overflowRevisions      map[string]bool            // "ns/rev" -> demoted to local proxy while >maxPerRevisionHandoffRoots live Homes exist
-	overflowPendingCert    map[string]string          // "ns/rev" -> latest serverPubCertPEM to restore once live Homes drop below cap
-	rootBundles            map[string]map[string]bool // grant-<tag>.pem -> included public cert hashes
-	certLeaves             map[string][]byte          // cert file basename -> client leaf DER (recent ring)
-	recentCertOrder        []string                   // bounded FIFO order of certLeaves keys
-	inflight               map[string]bool            // async EnsureRevisionTrusted key -> running
-	rerunInflight          map[string]bool            // async EnsureRevisionTrusted key -> retry requested while running
+	overflowRevisions      map[string]bool                   // "ns/rev" -> demoted to local proxy while >maxPerRevisionHandoffRoots live Homes exist
+	overflowPendingCert    map[string]string                 // "ns/rev" -> latest serverPubCertPEM to restore once live Homes drop below cap
+	rootBundles            map[string]map[string]bool        // grant-<tag>.pem -> included public cert hashes
+	certLeaves             map[string][]byte                 // cert file basename -> client leaf DER (recent ring)
+	recentCertOrder        []string                          // bounded FIFO order of certLeaves keys
+	inflight               map[string]bool                   // async EnsureRevisionTrusted key -> running
+	rerunInflight          map[string]bool                   // async EnsureRevisionTrusted key -> retry requested while running
 	pemCache               map[string]parsedPubCertEntry
 	bgWG                   sync.WaitGroup
 }
@@ -309,9 +309,23 @@ func (s *HandoffTLSStore) AttachRouter(router *fiberdintegration.Router) {
 		ns, rev, ok := strings.Cut(revKey, "/")
 		return ok && router.HasUnrotatedReuseSlot(ns, rev, wantLeafDER)
 	}
-	s.RetireUnrotatedSlots = func(revKey string, wantLeafDER []byte) {
+	s.retireUnrotatedSlots = func(revKey string, preserveConfirmed bool) {
 		if ns, rev, ok := strings.Cut(revKey, "/"); ok {
-			router.RetireUnmatchedReuseSlots(ns, rev, wantLeafDER)
+			router.RetireReuseSlotsByLeaf(ns, rev, func(leaf []byte) bool {
+				s.mu.RLock()
+				defer s.mu.RUnlock()
+				_, deferred := s.deferredRotations[revKey]
+				// Keep both the confirmed leaf and any newer leaf already
+				// used by the near-expiry fallback.
+				if !deferred {
+					return false
+				}
+				if preserveConfirmed {
+					return !bytes.Equal(leaf, s.confirmedLeafDER) && !bytes.Equal(leaf, s.clientLeafDER)
+				}
+				target := s.effectiveAcceptableLeafLocked()
+				return len(target) > 0 && !bytes.Equal(leaf, target)
+			})
 		}
 	}
 	s.LiveRevisionPubCerts = func(revKey string) []string {
@@ -573,9 +587,8 @@ func (s *HandoffTLSStore) deferRevisionDirectTLSWithUID(revKey, revUID string) {
 		s.pendingDemotes[revKey] = true
 	}
 	needReload := had || s.confirmedRevisionRoots[revKey] != "" || s.pendingDemotes[revKey]
-	targetLeaf := s.effectiveAcceptableLeafLocked()
 	s.deferredRotations[revKey] = append([]byte(nil), s.confirmedLeafDER...)
-	retireFn := s.RetireUnrotatedSlots
+	retireFn := s.retireUnrotatedSlots
 	onReload := s.OnReload
 	canRun := needReload && !s.closed && s.bgCtx.Err() == nil && onReload != nil && !s.inflight[flightKey]
 	if canRun {
@@ -584,8 +597,8 @@ func (s *HandoffTLSStore) deferRevisionDirectTLSWithUID(revKey, revUID string) {
 	}
 	s.mu.Unlock()
 
-	if retireFn != nil && len(targetLeaf) > 0 {
-		retireFn(revKey, targetLeaf)
+	if retireFn != nil {
+		retireFn(revKey, false)
 	}
 	s.NotifyRevisionSlotDrained(revKey)
 	if !canRun {
@@ -825,7 +838,11 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	if s == nil {
 		return
 	}
-	replay := s.markGenerationConfirmedLocked(cfg)
+	replay, retire, deferred := s.markGenerationConfirmedLocked(cfg)
+	for _, revKey := range deferred {
+		retire(revKey, true)
+		s.NotifyRevisionSlotDrained(revKey)
+	}
 	for _, obs := range replay {
 		s.ObserveClonedHandoffFiberWithUID(
 			obs.revKey,
@@ -836,11 +853,12 @@ func (s *HandoffTLSStore) MarkGenerationConfirmed(cfg HandoffTLSConfig) {
 	}
 }
 
-func (s *HandoffTLSStore) markGenerationConfirmedLocked(cfg HandoffTLSConfig) []pendingLeafObservation {
+func (s *HandoffTLSStore) markGenerationConfirmedLocked(cfg HandoffTLSConfig) ([]pendingLeafObservation, func(string, bool), []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.confirmedSeq++
 	var leafConfirmed bool
+	var deferred []string
 	if cfg.CertFile != "" && cfg.CertFile == s.certPath {
 		if s.confirmedCert != "" && s.confirmedCert != cfg.CertFile {
 			s.prevConfirmedCert = s.confirmedCert
@@ -851,6 +869,12 @@ func (s *HandoffTLSStore) markGenerationConfirmedLocked(cfg HandoffTLSConfig) []
 		s.confirmedNotAfter = s.clientNotAfter
 		if !bytes.Equal(s.confirmedLeafDER, s.clientLeafDER) {
 			s.confirmedLeafDER = append([]byte(nil), s.clientLeafDER...)
+			for revKey := range s.deferredRotations {
+				delete(s.deferredPendingCert, revKey)
+				if s.retireUnrotatedSlots != nil {
+					deferred = append(deferred, revKey)
+				}
+			}
 		}
 		leafConfirmed = true
 	}
@@ -944,7 +968,7 @@ func (s *HandoffTLSStore) markGenerationConfirmedLocked(cfg HandoffTLSConfig) []
 	}
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
-		return replay
+		return replay, s.retireUnrotatedSlots, deferred
 	}
 	for _, entry := range entries {
 		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
@@ -954,7 +978,7 @@ func (s *HandoffTLSStore) markGenerationConfirmedLocked(cfg HandoffTLSConfig) []
 			_ = os.Remove(filepath.Join(s.dir, entry.Name()))
 		}
 	}
-	return replay
+	return replay, s.retireUnrotatedSlots, deferred
 }
 
 // MatchesDiskClientLeaf reports whether `callerCert` matches the client leaf
@@ -1073,6 +1097,32 @@ func (s *HandoffTLSStore) resolvePubCertEntry(serverPubCertPEM string) (parsedPu
 	s.pemCache[serverPubCertPEM] = entry
 	s.mu.Unlock()
 	return entry, nil
+}
+
+type matchedHandoffTLS struct {
+	roots map[string]bool
+	leaf  []byte
+}
+
+func (g matchedHandoffTLS) coversCaller(caller *tls.Certificate) bool {
+	return caller == nil || len(caller.Certificate) == 0 || bytes.Equal(caller.Certificate[0], g.leaf)
+}
+
+// matchedGeneration captures immutable metadata before acquisition can cause a
+// reload. Pruning the store does not invalidate a request's matched backend.
+func (s *HandoffTLSStore) matchedGeneration(gen string) matchedHandoffTLS {
+	certBase, rootBase, ok := strings.Cut(gen, "|")
+	if s == nil || !ok {
+		return matchedHandoffTLS{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return matchedHandoffTLS{roots: s.rootBundles[rootBase], leaf: s.certLeaves[certBase]}
+}
+
+func (s *HandoffTLSStore) matchedGenerationCovers(gen matchedHandoffTLS, serverPubCertPEM string, callerCert *tls.Certificate) (bool, bool) {
+	entry, err := s.resolvePubCertEntry(serverPubCertPEM)
+	return err == nil && gen.roots[entry.hash], gen.coversCaller(callerCert)
 }
 
 // GenerationCoversPubCert reports whether the backendTLS root bundle compiled
