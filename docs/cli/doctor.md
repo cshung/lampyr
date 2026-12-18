@@ -22,10 +22,15 @@ It reports the Lampyr runtime payload it would use and each prerequisite:
 - **platform**: a repository checkout containing the current directory, or a
   payload installed under `LAMPYR_HOME` by [`ly setup`](setup.md).
 - **docker** and **kubectl** on `PATH`.
+- **buildx**: `docker buildx version` succeeds. Ubuntu's `docker.io` package
+  omits it; install `docker-buildx` or use Docker's own packages. See
+  [local requirements](../requirements.md).
 - On Linux, read/write access to **`/dev/kvm`**. If the device exists but is unusable,
   join the group that owns it, or restore its group with
   `sudo chgrp kvm /dev/kvm` if a Kind cluster changed it.
 
-`ly doctor` exits non-zero when a prerequisite is missing or a local service
-manifest is invalid. It checks only this
-host; see [`ly cluster health`](cluster.md) for a cluster.
+Each line starts with `[ok]` or `[fail]`. A ready host prints `Ready.` as its last
+line. `ly doctor` exits non-zero when a prerequisite is missing or a local service
+manifest is invalid. Fix each `[fail]` line, then run it again.
+
+It checks only this host; see [`ly cluster health`](cluster.md) for a cluster.
