@@ -191,7 +191,15 @@ jobs:
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
+      # The netns tests run the helper unconfined, where Ubuntu's AppArmor
+      # restriction would keep it from its own network namespace.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Check and test the helper
+        env:
+          # Fail, not pass, where the host refuses the netns mode.
+          LAMPYR_HELPER_REQUIRE_NETNS: "1"
         run: just helper::test
 
       - name: Enable KVM
@@ -201,11 +209,6 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
           sudo chmod 0666 /dev/kvm
-
-      # The netns tests run the helper unconfined, where Ubuntu's AppArmor
-      # restriction would keep it from its own network namespace.
-      - name: Allow unprivileged user namespaces
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Build templates to drive the helper with
         run: |

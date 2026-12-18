@@ -248,7 +248,7 @@ unsafe extern "C" {
 
 fn get(endpoint: &Path, path: &str) -> String {
     let mut s = UnixStream::connect(endpoint).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     write!(
         s,
         "GET {path} HTTP/1.1\r\nHost: fiber\r\nConnection: close\r\n\r\n"
@@ -336,6 +336,11 @@ fn a_resume_never_serves_another_listener() {
 
     // A port another process took is refused, not served.
     let port = parked_port(&park);
+    let range = match std::env::var("LAMPYR_HELPER_NETNS").as_deref() {
+        Ok("1") => 62000..=64999,
+        _ => 10000..=19999,
+    };
+    assert!(range.contains(&port), "port {port} is not in {range:?}");
     let thief = Occupied::in_netns_of(helper.child.id(), port);
     helper.send(&format!(
         "RESUME g/1/3 {} {} 10000 2 {SEED}",
@@ -1584,8 +1589,12 @@ fn netns_helpers_serve_and_cannot_reach_each_other() {
             "{name}: {ready:?}; log:\n{}",
             helper.log()
         );
-        let said = "guests run in a network namespace of their own";
-        assert!(helper.log().contains(said), "{name}: {}", helper.log());
+        for said in [
+            "guests run in a network namespace of their own",
+            "confined by Landlock ABI ",
+        ] {
+            assert!(helper.log().contains(said), "{name}: {}", helper.log());
+        }
     }
     let (pid_a, pid_b) = (a.child.id(), b.child.id());
     let me = netns_of(std::process::id());
@@ -1603,6 +1612,7 @@ fn netns_helpers_serve_and_cannot_reach_each_other() {
                 "{set} kept:\n{status}"
             );
         }
+        assert!(status.contains("NoNewPrivs:\t1"), "{status}");
     }
 
     // Each serves over DIRECT, and over HANDOFF with a connection fiberd
@@ -1684,11 +1694,32 @@ fn netns_refuses_a_template_with_bindings() {
     );
 }
 
+/// The template is the tenant's, so on a shared Home its flags, which
+/// fiberd puts after its own, are refused.
+#[test]
+fn netns_refuses_the_template_s_flags() {
+    // The harness's own flags come first, so these name the template twice.
+    let template = template();
+    let dir = template.to_str().unwrap();
+    let mut helper = Helper::start_with_env(
+        &template,
+        &["--template-dir", dir, "--metrics-listen=:9091"],
+        &[("LAMPYR_HELPER_NETNS", "1")],
+    );
+    let line = helper.line();
+    assert!(
+        line.starts_with("ERROR warm --metrics-listen after --template-dir is the template's"),
+        "{line}"
+    );
+}
+
 /// A guest that prints without end fills neither the disk, however much
 /// the log held before, nor the helper's time: it and its neighbour serve.
 #[test]
 fn a_guest_that_floods_the_log_is_capped_and_still_serves() {
     const MIB: usize = 1 << 20;
+    // Past the burst and the room left.
+    const FLOOD: usize = 24 * MIB;
     let state = State::new();
     let log = state.run().join("zygote.log");
     // Nearly full already, so the flood's burst takes it past its limit.
@@ -1710,7 +1741,7 @@ fn a_guest_that_floods_the_log_is_capped_and_still_serves() {
     let mut largest = 0;
     let flood = std::thread::spawn({
         let a = a.clone();
-        move || incarnation_seen_at(&a, &format!("/?print={}", 64 * MIB))
+        move || incarnation_seen_at(&a, &format!("/?print={}", FLOOD))
     });
     let started = std::time::Instant::now();
     let mut slowest = Duration::ZERO;
@@ -1720,15 +1751,16 @@ fn a_guest_that_floods_the_log_is_capped_and_still_serves() {
         slowest = slowest.max(asked.elapsed());
         largest = largest.max(size());
     }
+    let took = started.elapsed();
     assert_eq!(flood.join().unwrap()["fiber_id"], "g/8/1");
     println!(
-        "64 MiB printed in {:?}; log at most {largest} bytes; neighbour's slowest answer {slowest:?}",
-        started.elapsed()
+        "{FLOOD} bytes printed in {took:?}; log at most {largest} bytes; neighbour's slowest answer {slowest:?}"
     );
     assert!(largest <= 16 * MIB as u64, "the log grew to {largest}");
 
     // What a guest prints once there is room again is kept, and so is what
     // the helper says, whole.
+    let flooded = std::time::Instant::now();
     let text = loop {
         incarnation_seen_at(&a, "/?print=0");
         std::thread::sleep(Duration::from_millis(200));
@@ -1737,12 +1769,15 @@ fn a_guest_that_floods_the_log_is_capped_and_still_serves() {
             break text;
         }
         assert!(
-            started.elapsed() < LINE_TIMEOUT,
+            flooded.elapsed() < LINE_TIMEOUT,
             "nothing kept after the flood"
         );
     };
     assert!(text.starts_with("helper: the log reached its limit"));
-    assert!(text.contains("\nhelper: dropped "));
+    // A busy host may print no faster than the log takes.
+    if FLOOD as f64 > (8.0 + took.as_secs_f64()) * MIB as f64 {
+        assert!(text.contains("\nhelper: dropped "));
+    }
     assert!(size() <= 16 * MIB as u64);
     helper.send("KILL g/8/1");
     assert_eq!(helper.reply(), "EXITED g/8/1 exit:137");

@@ -22,7 +22,7 @@ fmt:
 
 # Run the tests that need no hypervisor.
 test: lint
-    cargo test --locked --manifest-path "{{project-root}}/Cargo.toml" --bins --test version
+    cargo test --locked --manifest-path "{{project-root}}/Cargo.toml" --bins --test version --test netns
 
 # Build the incarnation fixture into `output` with the CLI at `ly`: a Python
 # service as `ly scaffold` makes it, with tests/fixtures/incarnation's

@@ -33,6 +33,17 @@ use crate::sock_diag;
 /// endpoints on (30000-32767 in fiberd, 20000-29999 in Lampyr's own build).
 pub const DEFAULT_RANGE: RangeInclusive<u16> = 10000..=19999;
 
+/// The same in a network namespace of the helper's own (netns.rs). An
+/// escaped helper can connect a handed-off socket, which is the Pod's, to
+/// any port guests have (confine.rs), so these are ports no service is
+/// known by: above the ephemeral range, where IANA assigns none, and clear
+/// of the kubelet's 10250 and its neighbours, NodePorts (30000-32767) and
+/// the AWS VPC CNI's 61678 and 61679. Each fiber takes one, and they
+/// outnumber the 2768 endpoints fiberd can relay plus the largest warm
+/// pool. Each also costs the helper's start a Landlock rule, so there are
+/// not more.
+pub const NETNS_RANGE: RangeInclusive<u16> = 62000..=64999;
+
 /// The ports held by this helper's live fibers, and the range they come from.
 #[derive(Clone)]
 pub struct Ports {

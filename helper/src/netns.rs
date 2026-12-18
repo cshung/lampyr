@@ -165,7 +165,6 @@ fn drop_capabilities() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn only_a_plain_yes_or_no_is_taken() {
@@ -202,55 +201,5 @@ mod tests {
         ] {
             assert!(!kernel_supported(old), "{old}");
         }
-    }
-
-    /// The whole move, in a child process so the test runner keeps its
-    /// namespaces and threads. Where the host refuses unprivileged user
-    /// namespaces (Docker's default seccomp profile refuses the unshare, and
-    /// Ubuntu's AppArmor restriction the capability `lo` needs) it must say so; the
-    /// helper then ends its warm, whatever namespace it was left in.
-    #[test]
-    fn enter_moves_a_single_threaded_process_or_says_why_not() {
-        // SAFETY: the child makes system calls, allocates (glibc keeps
-        // malloc usable in a fork's child) and exits with _exit.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
-        if pid == 0 {
-            let parent = std::os::unix::process::parent_id();
-            let code = match enter() {
-                Ok(()) => {
-                    // Connecting to 127.0.0.1 needs lo up.
-                    let lo_up = std::net::TcpListener::bind("127.0.0.1:0")
-                        .and_then(|l| std::net::TcpStream::connect(l.local_addr()?))
-                        .is_ok();
-                    let other = fs::read_link("/proc/self/ns/net").ok()
-                        != fs::read_link(format!("/proc/{parent}/ns/net")).ok();
-                    let no_caps = fs::read_to_string("/proc/self/status")
-                        .is_ok_and(|s| s.contains("CapEff:\t0000000000000000"));
-                    if lo_up && other && no_caps { 0 } else { 2 }
-                }
-                Err(_) => 1,
-            };
-            // SAFETY: _exit ends the child without running the test
-            // harness's code.
-            unsafe { libc::_exit(code) };
-        }
-        let mut status = 0;
-        // SAFETY: waits for the child forked above.
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-        assert!(libc::WIFEXITED(status), "{status:#x}");
-        let code = libc::WEXITSTATUS(status);
-        assert!(
-            matches!(code, 0 | 1),
-            "enter succeeded without lo up, a namespace of its own and no capabilities"
-        );
-        eprintln!(
-            "netns::enter in a child: {}",
-            if code == 0 {
-                "moved"
-            } else {
-                "refused by the host"
-            }
-        );
     }
 }
