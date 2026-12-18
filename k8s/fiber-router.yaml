@@ -299,6 +299,11 @@ spec:
     - name: http
       port: 80
       targetPort: 8090
+    # The serving controller and a shared Home ask here which grants the
+    # Home holds warm.
+    - name: admin
+      port: 18090
+      targetPort: 18090
 ---
 apiVersion: v1
 kind: Service

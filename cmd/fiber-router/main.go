@@ -25,6 +25,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/hyperlight-dev/lampyr/internal/agentgateway"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
+	"github.com/hyperlight-dev/lampyr/internal/sharedhome"
 	"github.com/hyperlight-dev/lampyr/internal/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
@@ -74,6 +75,7 @@ type routerFlags struct {
 	gatewayProbeURL     string
 	extProcListen       string
 	wsListen            string
+	sharedHomes         string
 }
 
 func parseFlags(args []string) (routerFlags, error) {
@@ -103,6 +105,7 @@ func parseFlagsTo(args []string, output io.Writer) (routerFlags, error) {
 	fs.StringVar(&cfg.gatewayProbeURL, "gateway-probe-url", "http://127.0.0.1:8090", "agentgateway internal listener URL for config generation probes")
 	fs.StringVar(&cfg.extProcListen, "extproc-listen", "127.0.0.1:18080", "local gRPC ext_proc listen address for agentgateway")
 	fs.StringVar(&cfg.wsListen, "ws-listen", "127.0.0.1:18081", "local WebSocket tunnel listen address for agentgateway")
+	fs.StringVar(&cfg.sharedHomes, "shared-homes", fiberdintegration.DefaultSharedHome, "comma-separated server names of the shared Homes whose warm grants to follow; empty follows none")
 	if err := fs.Parse(args); err != nil {
 		return routerFlags{}, err
 	}
@@ -131,6 +134,18 @@ func flagExitCode(err error) int {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == mirrorGrantsCommand {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := mirrorGrants(ctx, os.Args[2:], os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			log.Print(err)
+			os.Exit(2)
+		}
+		return
+	}
 	cfg, err := parseFlags(os.Args[1:])
 	if err != nil {
 		os.Exit(flagExitCode(err))
@@ -340,9 +355,17 @@ func main() {
 	}
 	var handler http.Handler
 	if cfg.gatewayConfig != "" {
-		// In agentgateway mode, -listen only answers readiness/health probes;
+		// In agentgateway mode, -listen only answers readiness/health probes
+		// and which grants a shared Home holds warm;
 		// all workload routing goes through agentgateway and ext_proc/ws.
-		handler = router.ProbeHandler()
+		admin := http.NewServeMux()
+		admin.Handle("/", router.ProbeHandler())
+		if names := splitNames(cfg.sharedHomes); len(names) > 0 {
+			homes := fiberdintegration.NewSharedHomes(callerGrants, names...)
+			go homes.Run(ctx)
+			admin.Handle(sharedhome.WarmPath, homes)
+		}
+		handler = admin
 	} else {
 		handler = traceRouterHandler(router.Handler())
 	}
@@ -523,4 +546,15 @@ func writeProbeResponse(port int, path string, output io.Writer) error {
 		return fmt.Errorf("write probe response: %w", err)
 	}
 	return nil
+}
+
+// splitNames reads a comma-separated list, without its empty items.
+func splitNames(list string) []string {
+	var names []string
+	for _, name := range strings.Split(list, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
