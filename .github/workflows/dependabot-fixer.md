@@ -49,7 +49,7 @@ tools:
     allowed-repos: public
     # CI logs have none integrity: https://github.github.com/gh-aw/reference/integrity/
     min-integrity: none
-  bash: ["bash", "build/ly", "node", "npm", "npx", "cp", "rm", "mkdir", "mktemp", "diff", "sha256sum", "jq"]
+  bash: ["test", "bash", "build/ly", "node", "npm", "npx", "cp", "rm", "mkdir", "mktemp", "diff", "sha256sum", "jq"]
 steps:
   - name: Attach the selected PR branch at its pinned revision
     env:
@@ -257,7 +257,10 @@ create a replacement, merge, approve, or trigger CI.
 
 Choose one outcome:
 
-1. **Verified fix:** commit the changes locally with sign-off, then call
+1. **Verified fix:** commit locally using the configured Git identity with
+   `git commit --signoff --no-gpg-sign`. Verify the sign-off matches the author
+   and there are no `Co-authored-by:` trailers. Never override Git identity or
+   attribute commits to Copilot. Then call
    `push_to_pull_request_branch` once with a concise `message`,
    `pull_request_number: ${{ needs.preflight.outputs.pr_number }}`, and
    `branch: "${{ needs.preflight.outputs.head_ref }}"`. Native publication signs

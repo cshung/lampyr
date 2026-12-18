@@ -100,20 +100,23 @@ class FinisherTests(unittest.TestCase):
     def test_api_errors_are_not_reported_as_an_empty_queue(self):
         self.run_selector(api_error=True, error="API unavailable")
 
-    def test_compiled_permissions_allow_the_guarded_fixup_command(self):
-        lock = yaml.safe_load(
-            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
-        )
-        run = next(s["run"] for s in lock["jobs"]["agent"]["steps"]
-                   if "copilot_harness.cjs" in s.get("run", ""))
-        command = next(token for token in shlex.split(run, comments=True)
-                       if "copilot_harness.cjs" in token)
-        args = shlex.split(command, comments=True)
-        allowed = {value for flag, value in zip(args, args[1:]) if flag == "--allow-tool"}
-        self.assertIn("shell(test)", allowed)
-        self.assertIn("shell(git commit:*)", allowed)
-        self.assertNotIn("shell(*)", allowed)
-        self.assertNotIn("--allow-all-tools", args)
+    def test_compiled_repair_permissions_allow_guarded_commits(self):
+        for name in ("a-bot-pr-finisher", "dependabot-fixer"):
+            with self.subTest(workflow=name):
+                lock = yaml.safe_load(
+                    (ROOT / f".github/workflows/{name}.lock.yml").read_text()
+                )
+                run = next(s["run"] for s in lock["jobs"]["agent"]["steps"]
+                           if "copilot_harness.cjs" in s.get("run", ""))
+                command = next(token for token in shlex.split(run, comments=True)
+                               if "copilot_harness.cjs" in token)
+                args = shlex.split(command, comments=True)
+                allowed = {value for flag, value in zip(args, args[1:])
+                           if flag == "--allow-tool"}
+                self.assertIn("shell(test)", allowed)
+                self.assertIn("shell(git commit:*)", allowed)
+                self.assertNotIn("shell(*)", allowed)
+                self.assertNotIn("--allow-all-tools", args)
 
     def test_native_integrity_filter_trusts_copilot_review_identities(self):
         lock = yaml.safe_load(
