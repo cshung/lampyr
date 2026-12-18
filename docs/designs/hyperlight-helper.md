@@ -79,7 +79,8 @@ TLS 1.3 in host memory with the grant's derived Ed25519 certificate, and
 splices plaintext to the guest's loopback port so TLS private keys never enter
 guest RAM or snapshots.
 
-The app's own port comes from the helper's range, 10000-19999 by default,
+The app's own port comes from the helper's range, 10000-19999 by default
+(62000-64999 where the helper has a network namespace of its own, below),
 outside the kernel's ephemeral ports and Fiberd's endpoint range. A port
 belongs to one Fiber at a time, and a Fiber serves only once every listener on
 its port is the helper's own; each connection checks those listeners are still
@@ -88,6 +89,51 @@ port. Apps that bind `0.0.0.0` are still reachable on the Pod's address until
 hyperlight-unikraft can bind guest listeners to loopback
 ([hyperlight-unikraft#255](https://github.com/hyperlight-dev/hyperlight-unikraft/issues/255));
 the Pod's NetworkPolicy keeps that range closed meanwhile.
+
+A Home that several Revisions share runs one helper per Revision in one Pod,
+and by default all their guests share the Pod's network namespace, where only
+hyperlight-unikraft's network policy keeps a guest from another's port. With
+`LAMPYR_HELPER_NETNS=1` (or `--netns`), each helper moves into a user and
+network namespace of its own before it starts any thread, so the kernel keeps
+them apart too, and an app that binds `0.0.0.0` is no longer on the Pod's
+address. The helper binds its metrics listener in the Pod's network first,
+brings its own `lo` up, and drops the capabilities the user namespace gave it;
+Fiberd grants it none. It writes no uid map, as mapping uid 0 would need
+`CAP_SETFCAP`. `DIRECT` endpoints are unix sockets reached by path, and
+`HANDOFF` connections are accepted by Fiberd in the Pod's network and passed
+in, so both modes serve unchanged.
+
+Helpers on a Home also share Fiberd's uid, mounts and process ids. So in this
+mode the helper confines itself with Landlock, and a guest that escaped into it
+can open only its own run directory, its own parks, its template and the
+hypervisor: not Fiberd's keys, grants or tokens, nor another Revision's files.
+Signals to other processes are covered from Linux 6.12, and connecting to
+another's unix socket by path from 7.1; before that the helper logs the gap,
+which an AppArmor profile can close. The
+[helper's README](https://github.com/hyperlight-dev/lampyr/blob/main/helper/README.md)
+has the full list. A template's own arguments may set no helper flags.
+
+An escaped helper can also connect a `HANDOFF` connection, which is the Pod's
+socket, somewhere else, or listen on the Pod's network with it. From Linux 6.7
+Landlock limits both to guests' ports, so in this mode those are 62000-64999,
+where no Kubernetes or node service is known to listen, and not 10000-19999,
+which has the kubelet's 10250. It can still listen on a port the kernel picks,
+which Landlock does not cover.
+
+The mode is off by default, so dedicated Homes are unchanged, and it fails
+closed: if the move or the confinement fails, the warm is an `ERROR`. It needs:
+
+- **Unprivileged user namespaces.** The Pod's seccomp profile must allow
+  `unshare`, and on Ubuntu 23.10 and later, which restricts them for processes
+  AppArmor does not confine, the container must run under an AppArmor profile.
+- **Linux 6.2 or later, with Landlock enabled**, for the confinement.
+- **Socket cookies unique across network namespaces**, from Linux 5.3. The
+  check that a guest port's listeners are the helper's own matches them by
+  cookie, and in this mode the helper holds sockets from two.
+- **No service bindings.** They leave through the Pod's network, so a template
+  with bindings is refused at warm.
+- **One metrics listener per Pod.** All helpers bind theirs in the Pod's
+  network, so without a `--metrics-listen` of its own only the first has one.
 
 ## Who a Fiber is
 

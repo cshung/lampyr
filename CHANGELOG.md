@@ -4,9 +4,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- `lampyr-hluk-helper --netns` (or `LAMPYR_HELPER_NETNS=1`) isolates a helper from others on the same home: its guests run in a network namespace of their own, and Landlock keeps the helper to its own files. It needs Linux 6.2 with Landlock and unprivileged user namespaces, and refuses templates with service bindings. It is off by default.
+
 ### Fixed
 
 - A WebSocket client that leaves its write side open after the Fiber relay closes, such as after grant removal, no longer holds the router session and Fiber slot. The router closes the client shortly after the Fiber side ends.
+- A guest that prints without end no longer fills its home's disk until the Pod is evicted. The helper keeps at most 16 MiB of log, and drops guests' output past 1 MiB a second (8 MiB at once).
 
 ### Changed
 

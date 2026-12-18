@@ -8,6 +8,8 @@ hyperlight-unikraft micro-VM restored from the snapshot `ly build` made.
 ```text
 lampyr-hluk-helper --template-dir <dir>   # fd 3 is fiberd's control socket
                    [--max-restores N]     # fibers restoring at once
+                   [--netns]              # isolate the helper from others on
+                                          # its Home (shared Homes)
 lampyr-hluk-helper --version              # the four facts snapshots depend on,
                                           # then its template-dir capability
 ```
@@ -131,7 +133,8 @@ still waiting for its slot takes it out of the queue, and it answers
 ## Ports
 
 A guest's listening socket is a host socket, bound where the app asks. Its
-port comes from `--port-range` (default `10000-19999`), which must lie
+port comes from `--port-range` (default `10000-19999`, or `62000-64999` in
+a [network namespace of its own](#a-network-namespace-of-the-helpers-own)), which must lie
 outside the kernel's ephemeral ports, so no guest's bind to port 0 and no
 outgoing connection can take it. A port belongs to one fiber at a time.
 Before a fiber is reported serving, every listener on its port must be
@@ -175,6 +178,106 @@ same way.
 
 Guests get no network egress: their endpoint is reached from the host, and
 without egress no fiber can reach another's port.
+
+### A network namespace of the helper's own
+
+On a Home several Revisions share, each Revision has a helper of its own,
+and by default all their guests are host sockets in the Pod's one network
+namespace. There, only hyperlight-unikraft's network policy keeps a guest
+from another Revision's port. `--netns`, or `LAMPYR_HELPER_NETNS=1` in the
+helper's environment (`0`, `false`, empty or unset leaves it off, and any
+other value is refused), has the kernel keep them apart too. At startup,
+before it starts any thread, the helper:
+
+1. binds the metrics listener, so that stays in the Pod's network;
+2. unshares a user and a network namespace: fiberd gives it no
+   capabilities, and a user namespace is what lets a process without them
+   make a network namespace;
+3. brings the new namespace's `lo` up, with the `CAP_NET_ADMIN` it has
+   there, and drops every capability, the bounding set included.
+
+It writes no uid or gid map. Since Linux 5.12, mapping the parent's uid 0
+needs `CAP_SETFCAP`, which fiberd does not give it. Its ids then read as
+65534 inside, but files are still opened and created as the real ones.
+
+The DIRECT endpoint is a unix socket, reached by path, and a HANDOFF
+connection is accepted by fiberd in the Pod's network and passed over the
+channel, so both serve as before.
+
+It fails closed: if the move fails, the warm is an `ERROR` and the helper
+exits. That happens where unprivileged user namespaces are refused, by a
+seccomp profile that blocks `unshare` (Docker's default one does), by
+`user.max_user_namespaces=0`, or by Ubuntu's
+`kernel.apparmor_restrict_unprivileged_userns=1` for a container that
+AppArmor does not confine (one under a profile such as `docker-default`
+is allowed). It also needs Linux 5.3 or later: before that, each network
+namespace counted socket cookies on its own, and the helper now holds
+sockets from the Pod's too (the metrics listener and HANDOFF
+connections), so a guest listener's cookie could also be one of theirs
+(`SocketId` in `src/ports.rs`). A template with [bindings](#bindings) is
+refused at warm, since the namespace has no route to them.
+
+In this mode the helper also confines itself with
+[Landlock](https://docs.kernel.org/userspace-api/landlock.html), in case a
+guest escapes into it: helpers on a Home share fiberd's uid, mounts and
+process ids, and so could read its keys and grants and each other's files.
+The helper may then open only:
+
+| Path | Access |
+|---|---|
+| its working directory, `<state>/run/<grant>` | read, write, make and remove; no links or execution |
+| `<state>/deltas/<grant>`, its parks, which it makes if missing | the same, but no sockets |
+| `--template-dir` | read |
+| `/dev/kvm`, `/dev/mshv` | read, write, ioctl |
+| its own `/proc/<pid>`, `/proc/sys/net/ipv4/ip_local_port_range`, `/sys/devices/system/cpu/online`, `/sys/fs/cgroup` | read |
+
+What else is covered depends on the kernel, and the helper logs what is not:
+
+| An escaped helper cannot | Landlock ABI | Linux |
+|---|---|---|
+| open, make or remove other files, or trace other processes | 1 | 5.13 |
+| empty a file by path with `truncate` | 3 | 6.2 |
+| connect a handed-off TCP socket to a port outside `--port-range`, or bind it to one | 4 | 6.7 |
+| use device ioctls, but on the hypervisor | 5 | 6.10 |
+| signal fiberd or another helper | 6 | 6.12 |
+| connect to another's unix socket by path (an endpoint, or fiberd's `private/admin.sock`) | 9 | 7.1 |
+| listen with a handed-off TCP socket on a port the kernel picks | none | none |
+| change the mode or owner of fiberd's files | none | none |
+
+Abstract unix sockets belong to the network namespace, so no kernel lets it
+reach those. Below ABI 3, or where Landlock is not in the kernel's `lsm=`
+list, the warm is an `ERROR`: the helper could otherwise empty another
+Revision's parks or fiberd's keys. Above it, an uncovered row lets an escaped
+helper disturb the others, or talk to their sockets, but not read or write
+their files, so it runs; an AppArmor profile can cover those.
+
+Guests' ports are `62000-64999` in this mode, unless `--port-range` says
+otherwise. An escaped helper can connect a handed-off socket to these ports
+on the Pod's network, or listen on them, so they are ones no Kubernetes or
+node service is known by; `10000-19999` has the kubelet's 10250, for one. Pick
+a range given by hand the same way. 3000 ports are enough for the 2768 endpoints fiberd can relay
+and the largest warm pool, at one port a fiber. With HANDOFF, which relays
+none, a grant of more fibers needs a larger range, and each 1000 ports add
+under 1 ms to the helper's start. A fiber parked in one mode cannot resume
+in the other, as its port is outside the range there.
+
+fiberd puts a template's arguments after `--template-dir`. In this mode the
+template may set no flags, as they would be the tenant's hold on the Pod's
+ports and CPU.
+
+Helpers on one Home all bind their metrics listener in the Pod's network, so
+only the first gets the default `:9090`, and the others serve no metrics. Each
+needs a `--metrics-listen` of its own to serve them.
+
+## Log
+
+fiberd gives the helper one file, the grant's `zygote.log` on the Pod's
+emptyDir, for its own lines and what guests print. So that a guest printing
+in a loop cannot fill it and get the Pod evicted, guests' output is kept at
+1 MiB a second, 8 MiB at once, and dropped past that; the log says how much
+was. The file holds at most 16 MiB: one that would pass it is cut to its last
+8 MiB, in place. This is so in every mode. The helper's own lines are never
+dropped by the rate.
 
 ## Limits
 
