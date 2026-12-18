@@ -96,47 +96,68 @@ pub struct MetricsServer {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Binds the listener `listen` asks for, or None when metrics are off or
+/// the default port is unavailable. Apart from serving, so the helper can
+/// bind it in the Pod's network namespace before it moves to its own
+/// (netns.rs): a socket keeps the namespace it was made in.
+pub fn bind(
+    listen: MetricsListen,
+    guest_ports: &std::ops::RangeInclusive<u16>,
+) -> Result<Option<TcpListener>> {
+    if let Some(port) = listen.explicit_port()
+        && guest_ports.contains(&port)
+    {
+        bail!(
+            "--metrics-listen port {port} overlaps --port-range {}-{}",
+            guest_ports.start(),
+            guest_ports.end()
+        );
+    }
+    let listener = match listen {
+        MetricsListen::Disabled => return Ok(None),
+        MetricsListen::Default => {
+            if guest_ports.contains(&DEFAULT_PORT) {
+                return Ok(None);
+            }
+            // On a Home shared by several helpers only the first gets the
+            // default port; the others need a --metrics-listen of their own.
+            match bind_dual_stack(DEFAULT_PORT) {
+                Ok(listener) => listener,
+                Err(err) => {
+                    eprintln!(
+                        "helper: metrics listener :{DEFAULT_PORT} unavailable ({err}); continuing"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        MetricsListen::Port(port) => {
+            bind_dual_stack(port).with_context(|| format!("bind metrics listener :{port}"))?
+        }
+        MetricsListen::Explicit(addr) => {
+            TcpListener::bind(addr).with_context(|| format!("bind metrics listener {addr}"))?
+        }
+    };
+    listener
+        .set_nonblocking(true)
+        .context("set metrics listener nonblocking")?;
+    Ok(Some(listener))
+}
+
 impl MetricsServer {
+    #[cfg(test)]
     pub fn start(
         listen: MetricsListen,
         guest_ports: &std::ops::RangeInclusive<u16>,
         pool: Option<WarmPool>,
     ) -> Result<Option<Self>> {
-        if let Some(port) = listen.explicit_port()
-            && guest_ports.contains(&port)
-        {
-            bail!(
-                "--metrics-listen port {port} overlaps --port-range {}-{}",
-                guest_ports.start(),
-                guest_ports.end()
-            );
-        }
-        let listener = match listen {
-            MetricsListen::Disabled => return Ok(None),
-            MetricsListen::Default => {
-                if guest_ports.contains(&DEFAULT_PORT) {
-                    return Ok(None);
-                }
-                match bind_dual_stack(DEFAULT_PORT) {
-                    Ok(listener) => listener,
-                    Err(err) => {
-                        eprintln!(
-                            "helper: metrics listener :{DEFAULT_PORT} unavailable ({err}); continuing"
-                        );
-                        return Ok(None);
-                    }
-                }
-            }
-            MetricsListen::Port(port) => {
-                bind_dual_stack(port).with_context(|| format!("bind metrics listener :{port}"))?
-            }
-            MetricsListen::Explicit(addr) => {
-                TcpListener::bind(addr).with_context(|| format!("bind metrics listener {addr}"))?
-            }
-        };
-        listener
-            .set_nonblocking(true)
-            .context("set metrics listener nonblocking")?;
+        bind(listen, guest_ports)?
+            .map(|listener| Self::serve(listener, pool))
+            .transpose()
+    }
+
+    /// Serves `listener`, which bind made, on a thread of its own.
+    pub fn serve(listener: TcpListener, pool: Option<WarmPool>) -> Result<Self> {
         let local_addr = listener
             .local_addr()
             .context("read metrics listener address")?;
@@ -148,11 +169,11 @@ impl MetricsServer {
             .spawn(move || accept_loop(listener, wake_read, pool))
             .context("spawn metrics thread")?;
 
-        Ok(Some(Self {
+        Ok(Self {
             local_addr,
             wake_write: Some(wake_write),
             handle: Some(handle),
-        }))
+        })
     }
 
     #[cfg(test)]

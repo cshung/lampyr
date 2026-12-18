@@ -224,7 +224,9 @@ fn main() -> Result<()> {
     let mut reader = CtlReader::new(OwnedFd::from(ctl_file.try_clone().context("fd 3")?));
     let ctl = Ctl::new(ctl_file);
 
-    let warm = refuse(&args).and_then(|()| {
+    // Bound apart from serving, before anything starts a thread.
+    let early = refuse(&args).and_then(|()| metrics::bind(args.metrics_listen, &args.port_range));
+    let warm = early.and_then(|metrics| {
         let t = Template::load(&args.template_dir)?;
         let bindings = Bindings::new(&t.bindings, bindings::NAMESPACE, || {
             std::fs::read_to_string(bindings::POD_RESOLV_CONF).context("read the Pod's DNS")
@@ -238,11 +240,10 @@ fn main() -> Result<()> {
         let warm_pool = (args.warm_pool > 0 && bindings.is_empty()).then(|| {
             warm::WarmPool::new(fibers_dir.join("warm"), args.warm_pool, restores.clone())
         });
-        let metrics_server = match metrics::MetricsServer::start(
-            args.metrics_listen,
-            &args.port_range,
-            warm_pool.clone(),
-        ) {
+        let metrics_server = match metrics
+            .map(|listener| metrics::MetricsServer::serve(listener, warm_pool.clone()))
+            .transpose()
+        {
             Ok(server) => server,
             Err(err) => {
                 if let Some(pool) = &warm_pool {
