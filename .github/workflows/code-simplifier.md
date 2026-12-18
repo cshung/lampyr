@@ -2,7 +2,7 @@
 name: Code Simplifier
 description: Proposes one tested, behavior-preserving simplification to Lampyr in a draft pull request
 on:
-  schedule: daily
+  schedule: hourly
   workflow_dispatch:
   skip-if-match: 'is:pr is:open in:title "[code-simplifier]"'
 
