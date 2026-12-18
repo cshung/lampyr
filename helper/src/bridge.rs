@@ -12,6 +12,7 @@
 //! has no idle timeout: streams and WebSockets may be quiet for as long as
 //! the app likes, and fiber-router owns request timeouts.
 
+use crate::log::log;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -109,7 +110,7 @@ impl Bridge {
                 let Some(slot) = Slot::take(&active, cap) else {
                     let _ = conn.shutdown(Shutdown::Both);
                     if !refusing {
-                        eprintln!(
+                        log!(
                             "helper: closing connections to port {}: {cap} are open",
                             guest.port()
                         );
@@ -126,7 +127,7 @@ impl Bridge {
                     let _slot = slot;
                     splice(conn, guest, &*verify, &stopped)
                 }) {
-                    eprintln!("helper: closing a connection to port {}: {e}", guest.port());
+                    log!("helper: closing a connection to port {}: {e}", guest.port());
                 }
             }
         });
@@ -192,7 +193,7 @@ fn splice(
     // connection, and the guest listen again before the check, which
     // would then approve the new listener for a connection made elsewhere.
     let dropped = || {
-        eprintln!(
+        log!(
             "helper: dropped a connection: port {} is not this fiber's guest alone",
             guest.port()
         )
@@ -221,7 +222,7 @@ fn splice(
         let _ = io::copy(&mut client_r, &mut upstream_w);
         let _ = upstream_w.shutdown(Shutdown::Write);
     }) else {
-        eprintln!(
+        log!(
             "helper: closing a connection to port {}: no thread for it",
             guest.port()
         );

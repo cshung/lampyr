@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::bindings::Bindings;
 use crate::bridge::{Bridge, Splices};
 use crate::handoff::{self, HandoffBridge, HandoffEndpoint};
+use crate::log::log;
 use crate::nudge::Nudge;
 use crate::ports::{Claim, Listeners, Ports};
 use crate::restores::{Outcome, Slot as RestoreSlot, Ticket, Waited, Waker};
@@ -616,7 +617,7 @@ impl RecycleCandidate {
             drop(port);
             drop(scratch);
             reservation.complete(None);
-            eprintln!("helper: warm slot {port_num} cleanup failed: {err:#}");
+            log!("helper: warm slot {port_num} cleanup failed: {err:#}");
             return;
         }
         let interrupt = sandbox.interrupt_handle();
@@ -649,7 +650,7 @@ impl RecycleCandidate {
                 drop(port);
                 drop(scratch);
                 reservation.complete(None);
-                eprintln!("helper: warm slot {port_num} discarded: {e:#}");
+                log!("helper: warm slot {port_num} discarded: {e:#}");
             }
         }
     }
@@ -815,7 +816,7 @@ fn run(ctl: Ctl, mut spec: Spec, ticket: Ticket, cmds: Receiver<Msg>, shared: Ar
         // Restoring or starting a guest that spins is broken off by KILL.
         Err(_) if shared.kill.load(Ordering::Acquire) => format!("EXITED {fence} exit:137"),
         Err(e) => {
-            eprintln!("helper: {fence}: {e:#}");
+            log!("helper: {fence}: {e:#}");
             format!("ERROR {fence} {e:#}")
         }
     };
@@ -1275,14 +1276,14 @@ fn serve(
                 Ok(Msg::Park { dir, sync, answer }) => {
                     // A park ends serving before the state is written.
                     drop(bridge.take());
-                    eprintln!("helper: {fence} parking into {}", dir.display());
+                    log!("helper: {fence} parking into {}", dir.display());
                     let parked_into = park(&mut live, &dir);
                     // False when the watchdog has answered ERROR already:
                     // whatever the write did, it is not a park, and the
                     // PARK gets no second answer.
                     let answering = answer.finish();
                     if !answering {
-                        eprintln!("helper: {fence} park finished after its ERROR");
+                        log!("helper: {fence} park finished after its ERROR");
                     }
                     match parked_into {
                         Ok(bytes) if answering => {
@@ -1297,7 +1298,7 @@ fn serve(
                             // A failed write is answered with its error,
                             // unless the watchdog answered first.
                             let error = failed.err().map(|e| {
-                                eprintln!("helper: {fence} park failed: {e:#}");
+                                log!("helper: {fence} park failed: {e:#}");
                                 format!("ERROR {fence} park: {e:#}")
                             });
                             let error = error.filter(|_| answering);
@@ -1321,7 +1322,7 @@ fn serve(
                                 Ok(b) => bridge = Some(b),
                                 Err(e) => {
                                     drop(endpoint.take());
-                                    eprintln!("helper: {fence}: {e:#}");
+                                    log!("helper: {fence}: {e:#}");
                                     return ("exit:1".to_string(), None);
                                 }
                             }
@@ -1355,7 +1356,7 @@ fn serve(
                     continue;
                 }
                 Err(e) => {
-                    eprintln!("helper: {fence}: {e:#}");
+                    log!("helper: {fence}: {e:#}");
                     "exit:1".to_string()
                 }
             },
@@ -1367,7 +1368,7 @@ fn serve(
             // is no error to log.
             Err(_) if shared.kill.load(Ordering::Acquire) => "exit:137".to_string(),
             Err(e) => {
-                eprintln!("helper: {fence}: {e:#}");
+                log!("helper: {fence}: {e:#}");
                 "exit:1".to_string()
             }
         };

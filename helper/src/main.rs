@@ -29,6 +29,7 @@ mod facts;
 mod fiber;
 mod fleet;
 mod handoff;
+mod log;
 mod metrics;
 mod netns;
 mod nudge;
@@ -53,6 +54,7 @@ use bindings::Bindings;
 use fiber::{Cmd, Ctl, Endpoint, Origin, Spec};
 use fleet::Fleet;
 use handoff::{CtlFds, CtlReader};
+use log::log;
 use protocol::{Command, EndpointSpec};
 use restores::Restores;
 use template::Template;
@@ -68,7 +70,8 @@ struct Args {
     warm_pool: usize,
     /// Prometheus metrics listener (`:9090` by default; empty or `off` disables).
     metrics_listen: metrics::MetricsListen,
-    /// Whether guests get a network namespace of the helper's own.
+    /// Whether guests get a network namespace of the helper's own, and it
+    /// is confined.
     netns: bool,
 }
 
@@ -135,7 +138,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
             // it is noted and left unused.
             "guest" => {
                 let value = value(name, inline, &mut it, "a path")?;
-                eprintln!("helper: ignoring --guest {value}: Lampyr templates do not use it");
+                log!("helper: ignoring --guest {value}: Lampyr templates do not use it");
             }
             // A grant's device engine. Lampyr fibers have no relay to one,
             // so warm refuses it rather than report READY for a grant whose
@@ -252,10 +255,19 @@ fn main() -> Result<()> {
         let metrics = metrics::bind(args.metrics_listen, &args.port_range)?;
         if args.netns {
             netns::enter().context("run guests in a network namespace of their own")?;
-            eprintln!("helper: guests run in a network namespace of their own");
+            log!("helper: guests run in a network namespace of their own");
         }
         Ok(metrics)
     });
+    // Before the snapshot is loaded, so no guest's output goes past it.
+    let early = early.and_then(|metrics| {
+        let log = log::start().context("bound the log")?;
+        Ok((metrics, log))
+    });
+    let (early, _log) = match early {
+        Ok((metrics, log)) => (Ok(metrics), Some(log)),
+        Err(e) => (Err(e), None),
+    };
     let warm = early.and_then(|metrics| {
         let t = Template::load(&args.template_dir)?;
         // A binding's traffic leaves through the Pod's network, which a
@@ -332,7 +344,7 @@ fn main() -> Result<()> {
         let Ok(line) = std::str::from_utf8(&buf) else {
             drop(fds);
             let lossy = String::from_utf8_lossy(&buf);
-            eprintln!(
+            log!(
                 "helper: < (not UTF-8) {}",
                 protocol::log_line(lossy.trim_end())
             );
@@ -350,7 +362,7 @@ fn main() -> Result<()> {
         // stderr is the grant's zygote.log: one line per command, so a
         // park that never comes back can be told from one that never
         // arrived.
-        eprintln!("helper: < {}", protocol::log_line(line));
+        log!("helper: < {}", protocol::log_line(line));
         let command = match Command::parse(line) {
             Ok(c) => c,
             Err(e) => {
@@ -421,7 +433,7 @@ fn main() -> Result<()> {
             Command::Kill { fence } => {
                 if !matches!(fds, CtlFds::None) {
                     drop(fds);
-                    eprintln!("helper: {fence}: ignoring unexpected descriptor on KILL");
+                    log!("helper: {fence}: ignoring unexpected descriptor on KILL");
                 }
                 if let Some(f) = fleet.get(&fence) {
                     f.send(Cmd::Kill);

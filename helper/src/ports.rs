@@ -25,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::FileType;
 use rustix::net::{AddressFamily, Protocol, SocketFlags, SocketType, ipproto};
 
+use crate::log::log;
 use crate::sock_diag;
 
 /// Where guests listen unless `--port-range` says otherwise: below Linux's
@@ -472,7 +473,7 @@ fn port_listeners(port: u16) -> Result<Vec<Found>> {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&kind) {
         said.push(kind);
-        eprintln!("helper: sock_diag: {err}; reading /proc/net/tcp for listeners this time");
+        log!("helper: sock_diag: {err}; reading /proc/net/tcp for listeners this time");
     }
     drop(said);
     Ok(proc_listeners(port)?

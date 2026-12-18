@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use hyperlight_unikraft::hyperlight_host::hypervisor::InterruptHandle;
 use hyperlight_unikraft::{AppSandbox, Snapshot};
 
+use crate::log::log;
 use crate::ports::Claim;
 use crate::restores::{Restores, Slot};
 
@@ -252,7 +253,7 @@ impl WarmPool {
                     *inner.reaper.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 }
                 Err(err) => {
-                    eprintln!("helper: warm pool disabled: reaper thread failed: {err}");
+                    log!("helper: warm pool disabled: reaper thread failed: {err}");
                     inner.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
                 }
             }
@@ -386,7 +387,7 @@ impl WarmPool {
                 if should_log {
                     state.last_pressure_log = Some(now);
                     drop(state);
-                    eprintln!(
+                    log!(
                         "helper: warm slot {port} skipped under memory pressure (pressure_skips={skips})"
                     );
                 }
@@ -499,9 +500,12 @@ impl WarmPool {
                     self.inner.wake.notify_all();
                     drop(state);
                     if cgroup_check_ignored() || log_periodic {
-                        eprintln!(
+                        log!(
                             "helper: warm slot {parked_port} ready (idle={idle_len}, ready={}, hits={}, misses={}, pressure_skips={})",
-                            stats.ready, stats.hits, stats.misses, stats.pressure_skips
+                            stats.ready,
+                            stats.hits,
+                            stats.misses,
+                            stats.pressure_skips
                         );
                     }
                     return;
@@ -536,7 +540,7 @@ impl WarmPool {
                 }
             }
             if log_drop {
-                eprintln!(
+                log!(
                     "helper: warm slot {slot_port} dropped under memory pressure (pressure_skips={skips})"
                 );
             }
@@ -749,9 +753,12 @@ impl WarmPool {
         }
         let stats = self.stats();
         if stats.ready > 0 || stats.hits > 0 || stats.misses > 0 || stats.pressure_skips > 0 {
-            eprintln!(
+            log!(
                 "helper: warm pool closed (hits={}, misses={}, ready={}, pressure_skips={})",
-                stats.hits, stats.misses, stats.ready, stats.pressure_skips
+                stats.hits,
+                stats.misses,
+                stats.ready,
+                stats.pressure_skips
             );
         }
     }
@@ -814,7 +821,7 @@ fn reap_loop(inner: Arc<Inner>) {
                 .pressure_skips
                 .fetch_add(expired.len() as u64, Ordering::Relaxed)
                 + expired.len() as u64;
-            eprintln!(
+            log!(
                 "helper: warm pool drained {} idle slot(s) under memory pressure (pressure_skips={skips})",
                 expired.len()
             );

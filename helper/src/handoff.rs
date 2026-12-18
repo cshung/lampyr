@@ -46,6 +46,7 @@ use rustls::{
 use sha2::{Digest, Sha256};
 
 use crate::bridge::{MAX_SPLICES, Splices};
+use crate::log::log;
 use crate::protocol::SEED_BYTES;
 
 /// Maximum concurrent unauthenticated TLS handshakes per fiber. Kept
@@ -440,7 +441,7 @@ impl HandoffEndpoint {
                     let Some(hs_slot) = HandshakeGuard::take(&handshakes, MAX_HANDSHAKES) else {
                         let _ = conn.shutdown(Shutdown::Both);
                         if !refusing {
-                            eprintln!(
+                            log!(
                                 "helper: closing handoff connections to port {}: {MAX_HANDSHAKES} handshakes in flight",
                                 guest.port()
                             );
@@ -473,7 +474,7 @@ impl HandoffEndpoint {
                             drain_timeout,
                         );
                     }) {
-                        eprintln!(
+                        log!(
                             "helper: closing a handoff connection to port {}: {e}",
                             guest.port()
                         );
@@ -797,7 +798,7 @@ fn serve_tls_conn(
     // Acquire one of the fiber's splice slots only after caller mTLS
     // authentication succeeds, so unauthenticated peers cannot starve it.
     let Some(_slot) = splices.take_slot(splice_cap) else {
-        eprintln!(
+        log!(
             "helper: closing handoff connection to port {}: {splice_cap} are open",
             guest.port()
         );
@@ -806,7 +807,7 @@ fn serve_tls_conn(
     };
 
     let dropped = || {
-        eprintln!(
+        log!(
             "helper: dropped a handoff connection: port {} is not this fiber's guest alone",
             guest.port()
         );

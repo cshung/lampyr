@@ -1683,3 +1683,68 @@ fn netns_refuses_a_template_with_bindings() {
         plain.log()
     );
 }
+
+/// A guest that prints without end fills neither the disk, however much
+/// the log held before, nor the helper's time: it and its neighbour serve.
+#[test]
+fn a_guest_that_floods_the_log_is_capped_and_still_serves() {
+    const MIB: usize = 1 << 20;
+    let state = State::new();
+    let log = state.run().join("zygote.log");
+    // Nearly full already, so the flood's burst takes it past its limit.
+    std::fs::write(&log, "an earlier helper's line\n".repeat(15 * MIB / 25)).unwrap();
+    let mut helper = Helper::start_in(
+        state,
+        &incarnation_template(),
+        &["--metrics-listen=off"],
+        &[],
+    );
+    assert!(helper.line().starts_with("READY "));
+    let (a, b) = (helper.at("a"), helper.at("b"));
+    for (fence, ep) in [("g/8/1", &a), ("g/8/2", &b)] {
+        helper.send(&format!("CLONE {fence} {} 60000 - 1 {SEED}", ep.display()));
+        assert_eq!(helper.reply(), format!("CLONED {fence}"));
+    }
+
+    let size = || std::fs::metadata(&log).unwrap().len();
+    let mut largest = 0;
+    let flood = std::thread::spawn({
+        let a = a.clone();
+        move || incarnation_seen_at(&a, &format!("/?print={}", 64 * MIB))
+    });
+    let started = std::time::Instant::now();
+    let mut slowest = Duration::ZERO;
+    while !flood.is_finished() {
+        let asked = std::time::Instant::now();
+        assert_eq!(incarnation_seen(&b)["fiber_id"], "g/8/2");
+        slowest = slowest.max(asked.elapsed());
+        largest = largest.max(size());
+    }
+    assert_eq!(flood.join().unwrap()["fiber_id"], "g/8/1");
+    println!(
+        "64 MiB printed in {:?}; log at most {largest} bytes; neighbour's slowest answer {slowest:?}",
+        started.elapsed()
+    );
+    assert!(largest <= 16 * MIB as u64, "the log grew to {largest}");
+
+    // What a guest prints once there is room again is kept, and so is what
+    // the helper says, whole.
+    let text = loop {
+        incarnation_seen_at(&a, "/?print=0");
+        std::thread::sleep(Duration::from_millis(200));
+        let text = helper.log();
+        if text.ends_with("\nhelper-fixture: printed\n") {
+            break text;
+        }
+        assert!(
+            started.elapsed() < LINE_TIMEOUT,
+            "nothing kept after the flood"
+        );
+    };
+    assert!(text.starts_with("helper: the log reached its limit"));
+    assert!(text.contains("\nhelper: dropped "));
+    assert!(size() <= 16 * MIB as u64);
+    helper.send("KILL g/8/1");
+    assert_eq!(helper.reply(), "EXITED g/8/1 exit:137");
+    assert!(helper.log().contains("helper: < KILL g/8/1\n"));
+}

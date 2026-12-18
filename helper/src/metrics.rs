@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, sockopt};
 
+use crate::log::log;
 use crate::warm::{WarmMetricsSnapshot, WarmPool};
 
 /// Default Prometheus scrape port inside a Home Pod, matching fiber-router.
@@ -124,7 +125,7 @@ pub fn bind(
             match bind_dual_stack(DEFAULT_PORT) {
                 Ok(listener) => listener,
                 Err(err) => {
-                    eprintln!(
+                    log!(
                         "helper: metrics listener :{DEFAULT_PORT} unavailable ({err}); continuing"
                     );
                     return Ok(None);
@@ -161,7 +162,7 @@ impl MetricsServer {
         let local_addr = listener
             .local_addr()
             .context("read metrics listener address")?;
-        eprintln!("helper: metrics listening on {local_addr}");
+        log!("helper: metrics listening on {local_addr}");
         let (wake_read, wake_write) = wake_pipe().context("create metrics shutdown pipe")?;
 
         let handle = thread::Builder::new()

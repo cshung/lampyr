@@ -1,13 +1,15 @@
 """What a fiber knows about itself, for the helper's KVM tests: its
 incarnation and payload from /run/fiberd, and whether that mount can be
 written. `?dirty=N` first writes N bytes the fiber keeps, so the tests can
-watch its W grow. `?spin=1` waits for a body the client holds back and then
+watch its W grow. `?print=N` prints N bytes, then a line of its own, so
+they can flood the log. `?spin=1` waits for a body the client holds back and then
 spins, so a park taken while it waits spins in its resume, once the
 connection is gone."""
 
 import json
 import os
 import random
+import sys
 from urllib.parse import parse_qs, urlsplit
 
 from lampyr_types import Context, Event, ProtocolContext, Request, Response
@@ -19,6 +21,9 @@ KEPT = []
 # What `?spin=1` says, to the helper's log, as it starts waiting.
 WAITING = "helper-fixture: waiting for the body"
 
+# What `?print=N` says last.
+PRINTED = "helper-fixture: printed"
+
 
 def read(name: str):
     try:
@@ -26,6 +31,13 @@ def read(name: str):
             return f.read().decode()
     except FileNotFoundError:
         return None
+
+
+def flood(size: int):
+    line = "x" * 1023 + "\n"
+    for _ in range(size // len(line)):
+        sys.stdout.write(line)
+    print(PRINTED, flush=True)
 
 
 def writable() -> bool:
@@ -55,6 +67,8 @@ def handle(request: Request, context: Context) -> Response:
     for n in query.get("dirty", []):
         # Every byte written, not zero pages a fresh allocation may map.
         KEPT.append(b"\x01" * int(n))
+    for n in query.get("print", []):
+        flood(int(n))
     if query.get("mutate"):
         KEPT.append(b"mutated")
         with open(MARKER, "wb") as f:
