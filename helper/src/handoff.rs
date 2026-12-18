@@ -37,7 +37,7 @@ use rustix::pipe::{PipeFlags, pipe_with};
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig,
@@ -653,97 +653,19 @@ fn build_server_config(
         .context("parse handoff private key PEM")?;
 
     let provider = ring_crypto_provider();
-    let signing_key = load_signing_key(&provider, raw_key, server_certs[0].as_ref())?;
     let verifier = Arc::new(PinnedCallerVerifier {
         provider: provider.clone(),
         caller_der,
     });
 
-    let resolver = Arc::new(FixedCertResolver(Arc::new(
-        rustls::sign::CertifiedKey::new(server_certs, signing_key),
-    )));
     let mut server_cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&version::TLS13])
         .context("select TLS 1.3")?
         .with_client_cert_verifier(verifier)
-        .with_cert_resolver(resolver);
+        .with_single_cert(server_certs, raw_key)
+        .context("load handoff server certificate and private key")?;
     server_cfg.send_tls13_tickets = 0;
     Ok(Arc::new(server_cfg))
-}
-
-/// Loads `raw_key`, upgrading Go's 48-byte RFC 8410 PKCS#8 v1 Ed25519 key
-/// (which omits `[1] publicKey`) to 83-byte PKCS#8 v2 using the Ed25519
-/// SPKI in `cert_der` when `ring` requires the public key alongside the seed.
-fn load_signing_key(
-    provider: &CryptoProvider,
-    raw_key: PrivateKeyDer<'static>,
-    cert_der: &[u8],
-) -> Result<Arc<dyn rustls::sign::SigningKey>> {
-    if let Ok(sk) = provider.key_provider.load_private_key(raw_key.clone_key()) {
-        return Ok(sk);
-    }
-    if let PrivateKeyDer::Pkcs8(pkcs8) = &raw_key
-        && let Some(mut v2) = upgrade_ed25519_pkcs8_v1(pkcs8.secret_pkcs8_der(), cert_der)
-    {
-        let res = provider
-            .key_provider
-            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                v2.as_mut_slice().to_vec(),
-            )))
-            .context("load upgraded Ed25519 PKCS#8 v2 private key");
-        drop(v2);
-        return res;
-    }
-    provider
-        .key_provider
-        .load_private_key(raw_key)
-        .context("load handoff private key")
-}
-
-/// Go's `x509.MarshalPKCS8PrivateKey(ed25519.PrivateKey)` emits 48-byte
-/// PKCS#8 v1 (`version = 0`, 32-byte seed, no `[1] publicKey`), whereas
-/// `ring::signature::Ed25519KeyPair::from_pkcs8` requires 83-byte PKCS#8 v2
-/// (`version = 1` + `[1] BIT STRING` 32-byte public key) and verifies the
-/// seed derives that exact public key.
-fn upgrade_ed25519_pkcs8_v1(pkcs8: &[u8], cert_der: &[u8]) -> Option<ScrubBuf> {
-    const V1_PREFIX: [u8; 16] = [
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    const ED25519_SPKI_HEADER: [u8; 12] = [
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
-    if pkcs8.len() != 48 || !pkcs8.starts_with(&V1_PREFIX) {
-        return None;
-    }
-    let spki_pos = cert_der
-        .windows(ED25519_SPKI_HEADER.len())
-        .position(|w| w == ED25519_SPKI_HEADER)?;
-    let pub_start = spki_pos + ED25519_SPKI_HEADER.len();
-    let pubkey = cert_der.get(pub_start..pub_start + 32)?;
-
-    let mut v2 = ScrubBuf::with_len(83);
-    let dst = v2.as_mut_slice();
-    dst[..16].copy_from_slice(&[
-        0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ]);
-    dst[16..48].copy_from_slice(&pkcs8[16..48]);
-    dst[48..51].copy_from_slice(&[0x81, 0x21, 0x00]);
-    dst[51..83].copy_from_slice(pubkey);
-    Some(v2)
-}
-
-#[derive(Debug)]
-struct FixedCertResolver(Arc<rustls::sign::CertifiedKey>);
-
-impl rustls::server::ResolvesServerCert for FixedCertResolver {
-    fn resolve(
-        &self,
-        _client_hello: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.0.clone())
-    }
 }
 
 /// Verifies exact leaf-DER equality with the bound `caller_der` certificate
@@ -1722,6 +1644,18 @@ mod tests {
         assert_eq!(buf, b"CLONE g/1/4 handoff 500 - 1 dd\n");
 
         assert!(reader.read_line(&mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn server_config_rejects_a_mismatched_key_and_certificate() {
+        let err = build_server_config(SRV_KEY_PEM, CALLER_CERT_PEM, &caller_x5t(), CALLER_CERT_PEM)
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<TlsError>(),
+            Some(TlsError::InconsistentKeys(
+                rustls::InconsistentKeys::KeyMismatch
+            ))
+        ));
     }
 
     #[test]
