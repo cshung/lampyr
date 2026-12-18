@@ -359,6 +359,10 @@ test-kind-lifecycle-integration-prebuilt:
 test-existing-kind-integration: build-ly cli::runtime-images
     "{{repo-root}}/scripts/test-existing-kind-integration.sh"
 
+# Serve two Revisions from one shared Home. Needs a controller with spec.home; not in CI yet.
+test-shared-home-integration: build-ly cli::runtime-images
+    "{{repo-root}}/scripts/test-shared-home-integration.sh"
+
 # Make LAMPYR_CLUSTER_INPUTS this checkout's default controller inputs, served on `port`.
 [positional-arguments]
 use-cluster-inputs port:
