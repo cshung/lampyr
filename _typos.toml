@@ -3,6 +3,8 @@
 aks = "aks"
 # The inheritable set, CapInh, in /proc/<pid>/status.
 inh = "inh"
+# An AppArmor ptrace permission.
+readby = "readby"
 # Disabled JavaScript test-suite API rejected by ESLint.
 xdescribe = "xdescribe"
 

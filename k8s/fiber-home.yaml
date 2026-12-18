@@ -1,0 +1,569 @@
+# The shared Home: one fiberd that serves every Revision of an installation
+# whose lampyr-install sets homeMode: shared, in place of a grant Pod per
+# Revision. ly cluster install does not apply it. It needs a
+# fiberd-k8s-controller whose CapacityGrant has spec.home, and a helper with
+# --netns, which the Pod checks for before it starts.
+#
+# It runs in a namespace of its own, lampyr-home. Its ServiceAccount may
+# patch the status of any Pod in its namespace, as fiberd sets its own Pod's
+# readiness condition and RBAC cannot name a Deployment's Pods. In
+# lampyr-system that would be the router's too. And everything a tenant may
+# not read of the Home, its logs included, is behind this one namespace.
+#
+# Before applying it:
+#
+#      kubectl create namespace lampyr-home
+#
+# 1. Make the handoff master key, which every Revision's server certificate
+#    derives from. Only the platform may read it.
+#
+#      grant-issuer keygen -alg A256GCM -out handoff-key.json
+#      kubectl -n lampyr-home create secret generic lampyr-handoff-key \
+#        --from-file=handoff-key.json
+#
+# 2. Copy the key that opens sealed templates from namespace default, where
+#    ly deploy made it. Copy it again if that one changes.
+#
+#      kubectl -n default get secret lampyr-fiberd-seal-key -o json |
+#        jq '{apiVersion, kind, type, data, metadata: {name: .metadata.name}}' |
+#        kubectl -n lampyr-home apply -f -
+#
+# 3. Name the one repository the Home pulls templates from, as nodes reach
+#    it: lampyr-install's templateRepository, or its in-cluster mirror, with
+#    http:// for a plain-HTTP registry. A Revision whose template is
+#    elsewhere never warms.
+#
+#      kubectl -n lampyr-home create configmap lampyr-home \
+#        --from-literal=templateRegistry=REPOSITORY
+#
+# 4. Load k8s/apparmor/lampyr-home on each node that is to run the Home, as
+#    it describes, then label the node:
+#
+#      kubectl label node NODE lampyr.dev/shared-home=true
+#
+#    Where nodes have no AppArmor, or one older than 4.0, which has no rule
+#    for user namespaces, set the fiberd container's appArmorProfile to type
+#    Unconfined, then label them. Only Landlock then confines a guest that
+#    escapes, and before Linux 6.12 that lets it end the Home's processes.
+#
+#    A node needs Linux 6.2 or later with Landlock: the helper refuses to
+#    start below that, as on Ubuntu 22.04's 5.15 kernel.
+#
+# 5. Set the fiberd-helper image to lampyr-install's helperImage, and the
+#    mirror-grants image to the fiber-router Deployment's.
+#
+# Then set homeMode: shared in kube-system/lampyr-install. It applies to
+# Revisions created from then on. Changing a name below needs the matching
+# lampyr-install key: sharedHomeNamespace, sharedHomeNodeID,
+# sharedHomeGrantsSecret, sharedHomeName or sharedHomeServerName. A new
+# server name also needs the Service below to have it, and adding to the
+# router's -shared-homes: no Revision is Ready on a Home the router does not
+# follow.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lampyr-home
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lampyr-home
+  namespace: lampyr-home
+---
+# What fiberd's Kubernetes home reads and writes: its own Pod, the Pod's
+# readiness condition and the namespace. The ClusterRole comes with
+# fiberd-k8s-controller.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lampyr-home
+  namespace: lampyr-home
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fiberd-grant
+subjects:
+  - kind: ServiceAccount
+    name: lampyr-home
+    namespace: lampyr-home
+---
+# The grants the Home serves, one <CapacityGrant UID>.jwt per Revision,
+# written by fiberd-k8s-controller. It writes only with this label and these
+# annotations. The Secret carries no data here, so applying this file again
+# leaves the grants alone.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: lampyr-home-grants
+  namespace: lampyr-home
+  labels:
+    fiberd.io/shared-home: "true"
+  annotations:
+    fiberd.io/node-id: lampyr-home
+    fiberd.io/allowed-namespaces: default
+type: Opaque
+---
+# In place of the controller's ClusterRole fiberd-k8s-controller-home, which
+# would let it read every Secret in the namespace, the handoff master key
+# among them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lampyr-home-grants
+  namespace: lampyr-home
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [lampyr-home-grants]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lampyr-home-grants
+  namespace: lampyr-home
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lampyr-home-grants
+subjects:
+  - kind: ServiceAccount
+    name: fiberd-k8s-controller
+    namespace: fiberd-system
+---
+# For the Pod's mirror-grants container. fiberd, whose ServiceAccount this is
+# too, has the same grants already.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lampyr-home-mirror-grants
+  namespace: lampyr-home
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [lampyr-home-grants]
+    verbs: [get, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lampyr-home-mirror-grants
+  namespace: lampyr-home
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lampyr-home-mirror-grants
+subjects:
+  - kind: ServiceAccount
+    name: lampyr-home
+    namespace: lampyr-home
+---
+# The serving controller reads which of the Home's Pods are Ready: a Revision
+# is Ready only while one of those holds its template warm.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lampyr-home-pods
+  namespace: lampyr-home
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lampyr-home-pods
+  namespace: lampyr-home
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lampyr-home-pods
+subjects:
+  - kind: ServiceAccount
+    name: controller
+    namespace: knative-serving
+---
+# Lists the Home's Pods for the router, which follows what grants each holds
+# warm. Its name is every grant's spec.home.serverName. Pods that are not
+# ready are listed too: the first grant to warm is what makes one ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fiberd-lampyr-home
+  namespace: lampyr-home
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: lampyr-home
+  ports:
+    - name: grpc
+      port: 8484
+      targetPort: 8484
+---
+# fiberd's arguments are the ones fiberd-k8s-controller gives a grant Pod,
+# but for a fixed node ID, which every grant's audience names, and no
+# -grant-token-file: the Home fetches no grant of its own, and admits those
+# the mirror-grants container writes. Nor does it have the controller's
+# -fiber-hide, which fiberd's Hyperlight backend ignores: what keeps a helper
+# from the keys is its Landlock rules and the AppArmor profile.
+#
+# One replica. Every Revision would go to the same one of several, as the
+# router orders a Home's Pods by address.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lampyr-home
+  namespace: lampyr-home
+spec:
+  replicas: 1
+  # A new Home is Ready once it holds warm every template the old one does,
+  # so the old one serves until then. A template that the new one cannot warm
+  # holds that up for 5 minutes. Then the old Home goes all the same, and that
+  # template's Revision is not Ready, or served, until a retry warms it. Before
+  # the first Revision there is nothing to warm, and the Deployment stays
+  # unavailable.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lampyr-home
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lampyr-home
+    spec:
+      serviceAccountName: lampyr-home
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+        # Set once the node has the AppArmor profile. A kubelet without
+        # AppArmor rejects the Pod outright and the Deployment makes another
+        # at once, several a second, so an unprepared node must not get one.
+        lampyr.dev/shared-home: "true"
+      readinessGates:
+        - conditionType: fiberd.io/zygote-ready
+      initContainers:
+        - name: fiberd-helper
+          image: ghcr.io/hyperlight-dev/lampyr/hluk-helper:preview
+          command: [cp, -R, /fiberd-helper/., /var/run/fiberd/helper]
+          resources:
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: fiberd-helper
+              mountPath: /var/run/fiberd/helper
+            # Hides the ServiceAccount token from the helper image.
+            - name: fiberd-helper
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        - name: prepare
+          image: ghcr.io/azure/fiberd@sha256:672ff23e18557076bee7c6a1f6da3e95802eab1cafcd4720d62a2f7466779305
+          command:
+            - sh
+            - -euc
+            - |
+              # An older helper ignores LAMPYR_HELPER_NETNS and would run
+              # every Revision's guests in the Pod's one network namespace.
+              # Both refuse these flags, and only a helper that knows
+              # --netns gets as far as --version.
+              answer=$(/var/run/fiberd/helper/helper --netns --version 2>&1 || true)
+              case $answer in
+                *'--version must be the only argument'*) ;;
+                *)
+                  echo "this helper has no --netns, which a shared Home needs: $answer" >&2
+                  exit 1
+                  ;;
+              esac
+              # A fiber ID is <grant UID>/<epoch>/<sequence>. A new Pod
+              # restarts the epoch at 1, which is safe in a grant Pod, whose
+              # grant UID is new too. Here the grant UIDs outlive the Pod,
+              # so start each Pod's epoch at the time instead, and no two
+              # Pods give one ID to two fibers.
+              mkdir -p -m 0700 /var/lib/fiberd/private
+              [ -e /var/lib/fiberd/private/epoch ] ||
+                date +%s >/var/lib/fiberd/private/epoch
+          resources:
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: fiberd-state
+              mountPath: /var/lib/fiberd
+            - name: fiberd-helper
+              mountPath: /var/run/fiberd/helper
+              readOnly: true
+            - name: fiberd-helper
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        # A sidecar, so it starts before fiberd and stops after it. It
+        # writes the grants Secret's grants where fiberd reads them, as soon
+        # as they change: the kubelet takes up to two minutes to refresh a
+        # Secret volume. It also delivers again a grant that the router
+        # reports as not warm, since fiberd tries a delivered one only once.
+        #
+        # Its readiness is the Pod's, with fiberd's own: a new Pod waits for
+        # every grant the Home serves elsewhere, at most -ready-after. Once
+        # ready it says so as soon as it runs, after a restart too. While it
+        # does not run the Pod is not Ready and gets no requests.
+        - name: mirror-grants
+          restartPolicy: Always
+          image: ghcr.io/hyperlight-dev/lampyr/fiber-router:preview
+          args:
+            - mirror-grants
+            - -secret=lampyr-home/lampyr-home-grants
+            - -dir=/var/run/fiberd/grants
+            - -address=$(POD_IP)
+            - -home=fiberd-lampyr-home.lampyr-home.svc
+            - -listen=:18091
+            # Under the Deployment's progress deadline of 10 minutes.
+            - -ready-after=5m
+          ports:
+            - name: ready
+              containerPort: 18091
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ready
+            periodSeconds: 2
+            timeoutSeconds: 5
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          # fiberd's uid, as the files are 0600 and fiberd has no capability
+          # to read another user's. Like fiberd's here, this uid 0 holds no
+          # privilege by itself.
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: fiberd-grants
+              mountPath: /var/run/fiberd/grants
+      containers:
+        - name: fiberd
+          image: ghcr.io/azure/fiberd@sha256:672ff23e18557076bee7c6a1f6da3e95802eab1cafcd4720d62a2f7466779305
+          args:
+            - -home=kubernetes
+            - -verifier=jwks
+            - -issuer=https://fiberd-k8s-controller.fiberd-system.svc:8443
+            - -jwks-max-stale=1h0m0s
+            - -stale-ttl=30s
+            - -listen=:8484
+            - -runtime=hyperlight
+            - -node-id=lampyr-home
+            - -state=/var/lib/fiberd
+            - -grants-dir=/var/run/fiberd/grants
+            - -endpoint-family=inet4
+            - -tls-cert=/var/run/fiberd/tls/tls.crt
+            - -tls-key=/var/run/fiberd/tls/tls.key
+            - -client-ca=/var/run/fiberd/tls/ca.crt
+            - -registry=$(TEMPLATE_REGISTRY)
+            - -delta-seal-key=/var/run/secrets/fiberd.io/seal-key/seal-key.json
+            - -handoff-listen=:8485
+            - -handoff-key=/var/run/secrets/fiberd.io/handoff-key/handoff-key.json
+            - -hyperlight-helper=/var/run/fiberd/helper/helper
+            # 1.5 GiB for each Revision's fibers together, a grant Pod's
+            # default, so one Revision cannot take the Home's memory.
+            - -grant-ceiling=1610612736
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: SSL_CERT_FILE
+              value: /var/run/fiberd/tls/ca.crt
+            - name: TEMPLATE_REGISTRY
+              valueFrom:
+                configMapKeyRef:
+                  name: lampyr-home
+                  key: templateRegistry
+            # Each Revision's helper, which fiberd starts with this
+            # environment, runs its guests in a network namespace of its own.
+            - name: LAMPYR_HELPER_NETNS
+              value: "1"
+          ports:
+            - name: grpc
+              containerPort: 8484
+            - name: handoff
+              containerPort: 8485
+          startupProbe:
+            tcpSocket:
+              port: 8484
+            periodSeconds: 2
+            failureThreshold: 45
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/fiberd, readyz, -state=/var/lib/fiberd]
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 2
+          livenessProbe:
+            exec:
+              command: [/usr/local/bin/fiberd, healthz, -state=/var/lib/fiberd]
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 3
+          # Sized for lampyr-install's default limits: 10 Revisions
+          # (sharedHomeMaxRevisions), each with 1.5 GiB of memory for its
+          # Fibers, 1 GiB of disk for its template and logs (a Node.js
+          # template takes about 300 MiB) and 3 GiB for parked sessions
+          # (sharedHomeParkBudget), and 1 GiB of memory for fiberd. Change
+          # the limits and these together.
+          resources:
+            requests:
+              cpu: "1"
+              memory: 4Gi
+              ephemeral-storage: 10Gi
+            limits:
+              memory: 16Gi
+              ephemeral-storage: 40Gi
+              hyperlight.dev/hypervisor: "1"
+          securityContext:
+            privileged: false
+            # SYS_ADMIN for the cgroup2 remount and the helpers' cgroups, and
+            # SETPCAP to drop capabilities from what fiberd starts: the
+            # helpers get none.
+            capabilities:
+              drop: [ALL]
+              add: [SETPCAP, SYS_ADMIN]
+            # RuntimeDefault refuses the helper's unshare: it has no
+            # CAP_SYS_ADMIN, and makes its user namespace without it.
+            seccompProfile:
+              type: Unconfined
+            # k8s/apparmor/lampyr-home says why neither stock profile works.
+            appArmorProfile:
+              type: Localhost
+              localhostProfile: lampyr-home
+          volumeMounts:
+            - name: fiberd-state
+              mountPath: /var/lib/fiberd
+            - name: fiberd-grants
+              mountPath: /var/run/fiberd/grants
+              readOnly: true
+            - name: fiberd-tls
+              mountPath: /var/run/fiberd/tls
+              readOnly: true
+            - name: fiberd-seal-key
+              mountPath: /var/run/secrets/fiberd.io/seal-key
+              readOnly: true
+            - name: fiberd-handoff-key
+              mountPath: /var/run/secrets/fiberd.io/handoff-key
+              readOnly: true
+            - name: fiberd-helper
+              mountPath: /var/run/fiberd/helper
+              readOnly: true
+      volumes:
+        - name: fiberd-state
+          emptyDir: {}
+        - name: fiberd-helper
+          emptyDir:
+            sizeLimit: 128Mi
+        # In memory, as a Secret volume is. A Secret holds at most 1 MiB.
+        - name: fiberd-grants
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: fiberd-seal-key
+          secret:
+            secretName: lampyr-fiberd-seal-key
+            defaultMode: 0400
+            items:
+              - key: seal-key.json
+                path: seal-key.json
+        - name: fiberd-handoff-key
+          secret:
+            secretName: lampyr-handoff-key
+            defaultMode: 0400
+            items:
+              - key: handoff-key.json
+                path: handoff-key.json
+        # fiberd-k8s-controller's fiberd-ca-pods policy takes only names of
+        # this form. The first is every grant's spec.home.serverName.
+        - name: fiberd-tls
+          csi:
+            driver: csi.cert-manager.io
+            readOnly: true
+            volumeAttributes:
+              csi.cert-manager.io/issuer-name: fiberd-ca
+              csi.cert-manager.io/issuer-kind: ClusterIssuer
+              csi.cert-manager.io/common-name: ${POD_NAME}
+              csi.cert-manager.io/dns-names: fiberd-lampyr-home.lampyr-home.svc,fiberd-lampyr-home.lampyr-home.svc.cluster.local
+              csi.cert-manager.io/key-usages: server auth
+              csi.cert-manager.io/duration: 24h
+              csi.cert-manager.io/renew-before: 8h
+              csi.cert-manager.io/reuse-private-key: "false"
+---
+# Only the router reaches the Home: fiberd's Fibers API, its handoff
+# listener, and the fiber endpoints it relays on its own port range. The
+# router dials Pod addresses, those fiberd-k8s-controller answers with and
+# those the Service above lists.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lampyr-home
+  namespace: lampyr-home
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: lampyr-home
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: lampyr-system
+          podSelector:
+            matchLabels:
+              app: fiber-router
+      ports:
+        - protocol: TCP
+          port: 8484
+        - protocol: TCP
+          port: 8485
+        - protocol: TCP
+          port: 30000
+          endPort: 32767
