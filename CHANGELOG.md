@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- One home can serve several Revisions. With `homeMode: shared` in `kube-system/lampyr-install`, new Revisions go to the shared Home an operator deploys from `k8s/fiber-home.yaml`. It is off by default, needs a fiberd-k8s-controller with `spec.home`, and refuses Revisions with service bindings.
 - `lampyr-hluk-helper --netns` (or `LAMPYR_HELPER_NETNS=1`) isolates a helper from others on the same home: its guests run in a network namespace of their own, and Landlock keeps the helper to its own files. It needs Linux 6.2 with Landlock and unprivileged user namespaces, and refuses templates with service bindings. It is off by default.
 
 ### Fixed
