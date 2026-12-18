@@ -148,11 +148,33 @@ pub fn logs(
         grant::RESOURCE,
         &format!("serving.knative.dev/service={}", project.name),
     )?;
+    // The Home keeps one spool for every Revision on it, and what a caller
+    // can read it can read all of.
+    if audit && let Some(grant) = grants.iter().find(|grant| grant.shared()) {
+        anyhow::bail!(
+            "{} runs on the shared Home, whose audit records cover every Service there: only an \
+             operator may read them, in namespace {}",
+            project.name,
+            grant.pod_namespace()
+        );
+    }
     let mut records = Vec::new();
     for grant in grants {
-        let namespace = &grant.metadata.namespace;
-        let pods: Vec<Value> = kube.list(namespace, "pods", &grant.pod_selector())?;
-        for pod in grant::running_pods(&pods) {
+        let namespace = grant.pod_namespace();
+        let pods: Vec<Value> = kube
+            .list(namespace, "pods", &grant.pod_selector())
+            .with_context(|| {
+                if grant.shared() {
+                    format!(
+                        "{} runs on the shared Home, whose logs only an operator with access to \
+                         namespace {namespace} may read",
+                        project.name
+                    )
+                } else {
+                    "list grant Pods".to_owned()
+                }
+            })?;
+        for pod in grant.running_pods(&pods) {
             let mut command = kube.command(Some(namespace))?;
             command.args(read_args(&pod, audit));
             // A Pod that stops, or whose helper log isn't there yet before
@@ -201,6 +223,16 @@ pub fn scale(directory: &Path, context: Option<&str>, max: i32, host: &Host) -> 
     let kube = Kube::new(directory, context, host)?;
     let service: Value = kube.get("default", "service.serving.knative.dev", &project.name)?;
     let name = active_revision(&service)?;
+    let grant = kube
+        .optional("default", grant::RESOURCE, &name)?
+        .map(serde_json::from_value::<Grant>)
+        .transpose()
+        .context("decode CapacityGrant")?;
+    ensure!(
+        !grant.is_some_and(|grant| grant.shared()),
+        "{name} runs on the shared Home, which other Revisions use too: `ly scale` resizes only a \
+         Revision's own home Pod. An operator sizes the shared Home through its Deployment"
+    );
     let revision: Value = kube.get("default", "revision.serving.knative.dev", &name)?;
     let previous = revision
         .pointer("/metadata/annotations/autoscaling.knative.dev~1max-scale")

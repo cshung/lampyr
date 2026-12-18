@@ -6,7 +6,12 @@
 //! controller is the source of truth for both: it reports a grant's state
 //! in Ready and Progressing conditions, runs its Pods from a Deployment
 //! named `fiberd-<grant>`, and labels them with the grant's name and UID.
+//!
+//! A grant that names a shared Home (`spec.home`) has no Deployment or Pod
+//! of its own: the platform's Home Pods, in the Home's namespace, serve it
+//! beside other Revisions' grants, each under its CapacityGrant's UID.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -26,12 +31,16 @@ const LABEL_GRANT_UID: &str = "fiberd.io/grant-uid";
 /// so on every Pod built from it.
 const GRANT_HASH: &str = "fiberd.io~1grant-hash";
 /// The Ready reasons for which the controller applies nothing until the
-/// spec changes, so waiting would never end.
+/// spec, a RoleBinding, another object or a shared Home's grants Secret
+/// changes, so waiting would never end.
 const REFUSED: &[&str] = &[
     "InvalidSpec",
     "Forbidden",
     "DeploymentConflict",
     "ServiceConflict",
+    "HomeNotFound",
+    "HomeNotAllowed",
+    "HomeNotWritable",
 ];
 /// How long `ly scale` waits for the resized grant. The grant Pod holds the
 /// node's hypervisor device, so the controller replaces it with Recreate:
@@ -58,6 +67,23 @@ pub struct Identity {
 #[derive(Deserialize)]
 pub struct Spec {
     pub fibers: Fibers,
+    /// The shared Home that serves the grant, if it has no Pod of its own.
+    #[serde(default)]
+    pub home: Option<Home>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Home {
+    /// The Secret the controller writes the Home's grants into. Its
+    /// namespace is the Home's.
+    grants_secret: SecretRef,
+    pod_selector: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct SecretRef {
+    namespace: String,
 }
 
 #[derive(Deserialize)]
@@ -90,12 +116,46 @@ pub enum Readiness {
 }
 
 impl Grant {
-    /// The label selector of this grant's Pods.
+    /// The label selector of the Pods that serve this grant, in
+    /// [`Grant::pod_namespace`].
     pub fn pod_selector(&self) -> String {
-        format!(
-            "{LABEL_GRANT}={},{LABEL_GRANT_UID}={}",
-            self.metadata.name, self.metadata.uid
-        )
+        match &self.spec.home {
+            Some(home) => home
+                .pod_selector
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            None => format!(
+                "{LABEL_GRANT}={},{LABEL_GRANT_UID}={}",
+                self.metadata.name, self.metadata.uid
+            ),
+        }
+    }
+
+    /// The namespace of the Pods that serve this grant.
+    pub fn pod_namespace(&self) -> &str {
+        match &self.spec.home {
+            Some(home) => &home.grants_secret.namespace,
+            None => &self.metadata.namespace,
+        }
+    }
+
+    /// Whether a shared Home serves this grant.
+    pub fn shared(&self) -> bool {
+        self.spec.home.is_some()
+    }
+
+    /// The Pods of `pods` whose fiberd container runs and has started,
+    /// with the UID fiberd knows this grant by in each.
+    pub fn running_pods<'a>(&'a self, pods: &'a [Value]) -> Vec<RunningPod<'a>> {
+        let mut running = running_pods(pods);
+        if self.shared() {
+            for pod in &mut running {
+                pod.uid = &self.metadata.uid;
+            }
+        }
+        running
     }
 
     /// The Deployment the controller runs this grant's Pods from.
@@ -115,6 +175,7 @@ impl Grant {
     /// the controller replaces a Pod, the old one can keep the grant Ready,
     /// so the rollout must have finished too. A rollout the Deployment gave
     /// up on, or a spec the controller refuses, is a failure, not a wait.
+    /// A grant on a shared Home has no rollout, so Ready is enough there.
     pub fn readiness(&self) -> Readiness {
         self.readiness_with(true)
     }
@@ -144,7 +205,9 @@ impl Grant {
             }
             return Readiness::Pending(format!("CapacityGrant is not ready: {}", describe(ready)));
         }
-        if progressing.map(|condition| condition.reason.as_str()) != Some("NewReplicaSetAvailable")
+        if !self.shared()
+            && progressing.map(|condition| condition.reason.as_str())
+                != Some("NewReplicaSetAvailable")
         {
             return Readiness::Pending(format!(
                 "CapacityGrant is rolling out: {}",
@@ -235,16 +298,17 @@ pub fn current_home<'a>(pods: &'a [Value], hash: &str) -> Option<&'a Value> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct RunningPod<'a> {
     pub name: &'a str,
-    /// fiberd's grant UID in this Pod. The controller mints each Pod a
-    /// grant of its own under the Pod's UID, not the CapacityGrant's, so
-    /// fiberd stamps its audit records and names its run directory with it.
+    /// fiberd's grant UID in this Pod. The controller mints each grant Pod
+    /// a grant of its own under the Pod's UID, and a shared Home's Pods one
+    /// grant under the CapacityGrant's. fiberd stamps its audit records and
+    /// names the grant's run directory with it.
     pub uid: &'a str,
 }
 
 /// The grant Pods of `pods` whose fiberd container runs and has started. A
 /// Pod's Running phase isn't enough: it stays Running while the container
 /// crash-loops.
-pub fn running_pods(pods: &[Value]) -> Vec<RunningPod<'_>> {
+fn running_pods(pods: &[Value]) -> Vec<RunningPod<'_>> {
     pods.iter()
         .filter(|pod| pod.pointer("/status/phase").and_then(Value::as_str) == Some("Running"))
         .filter(|pod| {
@@ -448,6 +512,59 @@ mod tests {
             Readiness::Failed(message)
                 if message == "CapacityGrant rollout failed: ProgressDeadlineExceeded message"
         ));
+    }
+
+    fn shared_grant(conditions: Value) -> Grant {
+        serde_json::from_value(json!({
+            "metadata": {"name": "demo-00001", "namespace": "default", "uid": "grant-1",
+                "generation": 1},
+            "spec": {"fibers": {"max": 100}, "home": {
+                "nodeID": "lampyr-home",
+                "grantsSecret": {"namespace": "lampyr-home", "name": "lampyr-home-grants"},
+                "podSelector": {"app.kubernetes.io/name": "lampyr-home"},
+            }},
+            "status": {"observedGeneration": 1, "conditions": conditions},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_shared_home_grant_is_ready_without_a_rollout() {
+        let ready = json!([{"type": "Ready", "status": "True", "reason": "Written"}]);
+        assert_eq!(shared_grant(ready).readiness(), Readiness::Ready);
+        let refused = json!([{"type": "Ready", "status": "False", "reason": "Forbidden"}]);
+        assert!(matches!(
+            shared_grant(refused).readiness(),
+            Readiness::Failed(_)
+        ));
+        assert!(matches!(
+            shared_grant(json!([])).readiness(),
+            Readiness::Pending(_)
+        ));
+    }
+
+    #[test]
+    fn a_shared_home_grant_is_found_in_the_home_s_pods_by_its_own_uid() {
+        let pods = [json!({
+            "metadata": {"name": "lampyr-home-abc", "uid": "pod-1"},
+            "status": {"phase": "Running", "containerStatuses": [
+                {"name": "fiberd", "started": true, "state": {"running": {}}}]},
+        })];
+        let shared = shared_grant(json!([]));
+        assert!(shared.shared());
+        assert_eq!(shared.pod_namespace(), "lampyr-home");
+        assert_eq!(shared.pod_selector(), "app.kubernetes.io/name=lampyr-home");
+        assert_eq!(
+            shared.running_pods(&pods),
+            [RunningPod {
+                name: "lampyr-home-abc",
+                uid: "grant-1"
+            }]
+        );
+        let dedicated = grant(100, 1, 1, json!([]));
+        assert!(!dedicated.shared());
+        assert_eq!(dedicated.pod_namespace(), "default");
+        assert_eq!(dedicated.running_pods(&pods)[0].uid, "pod-1");
     }
 
     #[test]

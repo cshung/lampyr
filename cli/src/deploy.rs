@@ -15,6 +15,9 @@ use crate::project::{Project, REVISION_SUFFIX_LENGTH, validate_service_name};
 use crate::registry;
 use crate::routing::Traffic;
 
+/// The names of a Revision's service bindings, comma-separated.
+const BINDINGS_ANNOTATION: &str = "lampyr.dev/service-bindings";
+
 pub struct Options<'a> {
     pub directory: &'a Path,
     pub artifact: Option<&'a Path>,
@@ -170,6 +173,7 @@ pub fn deploy(options: Options<'_>, host: &Host) -> Result<Deployed> {
             exposed,
         )?;
         keep_existing_timeout(&mut service, existing_revision.as_ref());
+        keep_existing_bindings(&mut service, existing_revision.as_ref());
         if let Some(template) = &template {
             fiberd_template::annotate(&mut service, template)?;
         }
@@ -213,6 +217,19 @@ pub fn keep_existing_timeout(service: &mut Value, existing: Option<&Value>) {
         .and_then(Value::as_i64)
     {
         service["spec"]["template"]["spec"]["containerConcurrency"] = concurrency.into();
+    }
+}
+
+/// Drops the bindings annotation when reapplying a Revision created without
+/// it, by an `ly` from before it was written: a named Revision's template
+/// cannot change.
+pub fn keep_existing_bindings(service: &mut Value, existing: Option<&Value>) {
+    if existing
+        .is_some_and(|revision| revision["metadata"]["annotations"][BINDINGS_ANNOTATION].is_null())
+        && let Some(annotations) =
+            service["spec"]["template"]["metadata"]["annotations"].as_object_mut()
+    {
+        annotations.remove(BINDINGS_ANNOTATION);
     }
 }
 
@@ -262,6 +279,12 @@ pub fn resources(
             "lampyr.dev/idle-timeout".into(),
             execution.idle_timeout.into(),
         );
+    }
+    // Only the sealed template holds the bindings themselves. The serving
+    // controller needs their names to refuse them on a shared Home.
+    if !project.bindings.is_empty() {
+        let names: Vec<_> = project.bindings.keys().map(String::as_str).collect();
+        annotations.insert(BINDINGS_ANNOTATION.into(), names.join(",").into());
     }
     let traffic: Vec<_> = traffic
         .iter()

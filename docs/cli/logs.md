@@ -30,3 +30,13 @@ where fiberd sends the helper's stdout and stderr, guests' output included,
 and keeps the records the Service's handler wrote. The helper keeps at most
 16 MiB of log, and drops guests' output past 1 MiB a second (8 MiB at once),
 so a Service that prints more than that loses records.
+
+## On the shared Home
+
+For a Revision on the shared Home (`homeMode: shared`), only an operator can
+use `ly logs`. It runs a command in the Home's Pod, and whoever may do that can
+read everything there: the keys that open templates and sign certificates,
+and the other Services' logs and grants. Do not give a tenant `pods/exec`, or
+any other access, in the Home's namespace, `lampyr-home`. There is no way yet
+for a tenant to read its own logs from a shared Home; an operator has to run
+`ly logs` for them.

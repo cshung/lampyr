@@ -217,6 +217,42 @@ fn deploy_uses_knative_service_with_snapshot_revision_metadata() {
         "exposure must not change immutable Revision inputs"
     );
 
+    // The serving controller refuses bindings on a shared Home by this
+    // annotation. A Revision an older ly created without it cannot gain it.
+    let bindings = "/spec/template/metadata/annotations/lampyr.dev~1service-bindings";
+    assert!(resource.pointer(bindings).is_none());
+    let mut bound = metadata.clone();
+    bound.project.bindings = BTreeMap::from([
+        ("store".to_owned(), "kv".to_owned()),
+        ("processor".to_owned(), "worker".to_owned()),
+    ]);
+    let mut resource = deploy::resources(
+        &bound,
+        &format!("sha256:{}", "ef".repeat(32)),
+        &image,
+        "demo-00001",
+        &routing::traffic("", "demo-00001").unwrap(),
+        true,
+    )
+    .unwrap();
+    for existing in [
+        None,
+        Some(
+            serde_json::json!({"metadata": {"annotations": {"lampyr.dev/service-bindings": "processor,store"}}}),
+        ),
+    ] {
+        deploy::keep_existing_bindings(&mut resource, existing.as_ref());
+        assert_eq!(
+            resource.pointer(bindings).and_then(|value| value.as_str()),
+            Some("processor,store")
+        );
+    }
+    deploy::keep_existing_bindings(
+        &mut resource,
+        Some(&serde_json::json!({"metadata": {"annotations": {}}})),
+    );
+    assert!(resource.pointer(bindings).is_none());
+
     let mut grpc = metadata;
     grpc.project.protocols.grpc = true;
     let resource = deploy::resources(
@@ -514,4 +550,114 @@ fn crd_wait_probe(scenario: &str) {
         "malformed" => assert!(result.unwrap_err().to_string().contains("must be an array")),
         _ => panic!("unknown CRD fixture scenario"),
     }
+}
+
+/// `ly logs` reads a shared Home's Pod in the Home's namespace under the
+/// CapacityGrant's UID. `ly audit` and `ly scale` refuse, the first before
+/// it reads the records of other Services, the second before it changes
+/// anything.
+#[cfg(unix)]
+#[test]
+fn logs_and_scale_handle_a_revision_on_a_shared_home() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("lampyr.yaml"),
+        r#"{
+            "apiVersion":"lampyr.dev/v1alpha1","kind":"Project",
+            "name":"demo","runtime":"nodejs",
+            "application":{"type":"standalone","command":"node /app/app.js"},
+            "resources":{"cpu":"100m","memory":"128Mi"}
+        }"#,
+    )
+    .unwrap();
+    let grant = json!({
+        "metadata":{"name":"demo-00001","namespace":"default","uid":"grant-1","generation":1},
+        "spec":{"fibers":{"max":100},"home":{
+            "nodeID":"lampyr-home",
+            "grantsSecret":{"namespace":"lampyr-home","name":"lampyr-home-grants"},
+            "podSelector":{"app.kubernetes.io/name":"lampyr-home"}
+        }}
+    });
+    let home = json!({
+        "metadata":{"name":"lampyr-home-abc","uid":"pod-1"},
+        "status":{"phase":"Running","containerStatuses":[
+            {"name":"fiberd","started":true,"state":{"running":{}}}
+        ]}
+    });
+    for (file, value) in [
+        ("grant.json", grant.clone()),
+        ("grants.json", json!({"items":[grant]})),
+        ("pods.json", json!({"items":[home]})),
+        (
+            "service.json",
+            json!({
+                "metadata":{"name":"demo","namespace":"default","generation":1},
+                "status":{"observedGeneration":1,"traffic":[{"revisionName":"demo-00001","percent":100}]}
+            }),
+        ),
+    ] {
+        std::fs::write(directory.path().join(file), value.to_string()).unwrap();
+    }
+    let kubectl = directory.path().join("kubectl");
+    std::fs::write(
+        &kubectl,
+        r#"#!/bin/sh
+echo "$*" >> "$FIXTURE/calls"
+case "$*" in
+    *"get service.serving.knative.dev demo "*) /bin/cat "$FIXTURE/service.json";;
+    *"get capacitygrants.fiberd.io demo-00001 "*) /bin/cat "$FIXTURE/grant.json";;
+    *"get capacitygrants.fiberd.io"*) /bin/cat "$FIXTURE/grants.json";;
+    *"lampyr-home"*"get pods"*"app.kubernetes.io/name=lampyr-home"*) /bin/cat "$FIXTURE/pods.json";;
+    *"lampyr-home"*"exec pod/lampyr-home-abc"*"/var/lib/fiberd/run/grant-1/zygote.log"*)
+        echo '{"kind":"handler","service":"demo","message":"served"}';;
+    *) printf 'unexpected kubectl call: %s\n' "$*" >&2; exit 1;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ly = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ly"))
+            .args(args)
+            .args(["--context", "fixture"])
+            .arg(directory.path())
+            .env("PATH", directory.path())
+            .env("FIXTURE", directory.path())
+            .output()
+            .unwrap()
+    };
+    let logs = ly(&["logs"]);
+    let stderr = String::from_utf8_lossy(&logs.stderr);
+    assert!(logs.status.success(), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&logs.stdout).contains("served"),
+        "{stderr}"
+    );
+
+    let calls = directory.path().join("calls");
+    std::fs::remove_file(&calls).unwrap();
+    let audit = ly(&["audit"]);
+    let stderr = String::from_utf8_lossy(&audit.stderr);
+    assert!(
+        !audit.status.success() && stderr.contains("only an operator"),
+        "{stderr}"
+    );
+    assert!(
+        !std::fs::read_to_string(&calls)
+            .unwrap()
+            .contains("lampyr-home"),
+        "ly audit read the shared Home"
+    );
+
+    let scale = ly(&["scale", "--max-fibers", "8"]);
+    let stderr = String::from_utf8_lossy(&scale.stderr);
+    assert!(!scale.status.success());
+    assert!(stderr.contains("runs on the shared Home"), "{stderr}");
+    let calls = std::fs::read_to_string(directory.path().join("calls")).unwrap();
+    assert!(!calls.contains("patch"), "{calls}");
 }

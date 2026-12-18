@@ -25,6 +25,12 @@ until fiberd-k8s-controller reports the grant Ready with the new limit and has
 finished replacing its Pod. It fails at once, and restores the previous limit,
 if the controller refuses the grant or the rollout gives up.
 
+`ly scale` refuses a Revision on the shared Home (`homeMode: shared`), which
+other Revisions use too, and changes nothing. A Revision's limits there are
+fixed when it is created: fiberd refuses a grant whose limits change, so
+changing the Revision's annotations has no effect either. An operator sizes
+the Home itself ([Sizing the shared Home](../designs/shared-home.md#sizing-the-shared-home)).
+
 ## How far one Revision scales
 
 All of a Revision's Fibers run in one home Pod on one node. Up to 100 Fibers,
