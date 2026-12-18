@@ -14,6 +14,9 @@
 //!
 //!   LAMPYR_HELPER_TEMPLATE=<dir> LAMPYR_HELPER_INCARNATION_TEMPLATE=<dir> \
 //!     cargo test --test protocol
+//!
+//! The netns_* tests also need unprivileged user namespaces, and
+//! LAMPYR_HELPER_NETNS=1 runs every test's helper in that mode.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -228,6 +231,14 @@ fn assert_served(endpoint: &Path, path: &str) {
     assert!(response.contains(path), "{response}");
 }
 
+fn incarnation_template() -> PathBuf {
+    PathBuf::from(
+        std::env::var("LAMPYR_HELPER_INCARNATION_TEMPLATE").expect(
+            "LAMPYR_HELPER_INCARNATION_TEMPLATE names the tests/fixtures/incarnation build",
+        ),
+    )
+}
+
 fn template() -> PathBuf {
     PathBuf::from(
         std::env::var("LAMPYR_HELPER_TEMPLATE")
@@ -289,7 +300,7 @@ fn a_resume_never_serves_another_listener() {
 
     // A port another process took is refused, not served.
     let port = parked_port(&park);
-    let thief = std::net::TcpListener::bind(("0.0.0.0", port)).unwrap();
+    let thief = Occupied::in_netns_of(helper.child.id(), port);
     helper.send(&format!(
         "RESUME g/1/3 {} {} 10000 2 {SEED}",
         park.display(),
@@ -718,7 +729,7 @@ fn a_fiber_reads_its_own_incarnation_and_payload() {
         .collect();
     assert_eq!(before_slots.len(), 1, "expected exactly 1 parked warm slot");
 
-    let _occupied = std::net::TcpListener::bind(("0.0.0.0", warm_port)).unwrap();
+    let _occupied = Occupied::in_netns_of(two_port.child.id(), warm_port);
     let fallback_ep = runs.path().join("w2");
     two_port.send(&format!(
         "CLONE g/7/12 {} 60000 - 2 {SEED}",
@@ -1109,6 +1120,20 @@ fn idle_fibers_cost() {
 
 #[test]
 fn handoff_clone_park_and_resume_over_fd3_channel() {
+    let mut helper = Helper::start(&incarnation_template());
+    let ready = helper.line();
+    assert!(
+        ready.starts_with("READY "),
+        "got {ready:?}; log:\n{}",
+        helper.log()
+    );
+    handoff_clone_park_and_resume(&mut helper);
+}
+
+/// A HANDOFF fiber cloned, served over TLS the helper terminates, parked
+/// and resumed with a rotated caller pin, then killed, on `helper`, which
+/// runs the incarnation template and has said READY.
+fn handoff_clone_park_and_resume(helper: &mut Helper) {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use rustix::net::{
@@ -1284,18 +1309,7 @@ fn handoff_clone_park_and_resume_over_fd3_channel() {
         Ok(serde_json::from_str(body).unwrap())
     };
 
-    let inc_template =
-        PathBuf::from(std::env::var("LAMPYR_HELPER_INCARNATION_TEMPLATE").expect(
-            "LAMPYR_HELPER_INCARNATION_TEMPLATE names the tests/fixtures/incarnation build",
-        ));
     let runs = tempfile::tempdir().unwrap();
-    let mut helper = Helper::start(&inc_template);
-    let ready = helper.line();
-    assert!(
-        ready.starts_with("READY "),
-        "got {ready:?}; log:\n{}",
-        helper.log()
-    );
 
     // 1. CLONE handoff over fd 3 with SCM_RIGHTS SEQPACKET channel + 'i' record.
     let (host_ch1, helper_ch1) = socketpair(
@@ -1335,6 +1349,12 @@ fn handoff_clone_park_and_resume_over_fd3_channel() {
     std::fs::create_dir(&park).unwrap();
     helper.send(&format!("PARK g/10/1 {} 0", park.display()));
     assert!(helper.reply().starts_with("PARKED g/10/1 "));
+    // fiberd owns parks, so their files are its uid's in any namespace.
+    let owner = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().uid()
+    };
+    assert_eq!(owner(&park.join("lampyr-helper.json")), owner(&park));
     assert_eq!(helper.reply(), "EXITED g/10/1 exit:0");
     drop(host_ch1);
 
@@ -1373,4 +1393,273 @@ fn handoff_clone_park_and_resume_over_fd3_channel() {
 
     helper.send("KILL g/10/2");
     assert_eq!(helper.reply(), "EXITED g/10/2 exit:137");
+}
+
+/// The network namespace a process is in.
+fn netns_of(pid: u32) -> PathBuf {
+    std::fs::read_link(format!("/proc/{pid}/ns/net")).unwrap()
+}
+
+/// The TCP ports in `range` something listens on in `pid`'s network
+/// namespace, from its /proc/net tables, which are that namespace's.
+fn listening_ports(pid: u32, range: std::ops::RangeInclusive<u16>) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for table in ["tcp", "tcp6"] {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // 0A is LISTEN.
+            if f.get(3) != Some(&"0A") {
+                continue;
+            }
+            let port = f[1].rsplit(':').next().unwrap();
+            let port = u16::from_str_radix(port, 16).unwrap();
+            if range.contains(&port) && !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports
+}
+
+/// A system call's result, or its errno.
+fn check(rc: i32) -> std::io::Result<i32> {
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(rc)
+}
+
+/// `program`, which runs `act` in `pid`'s network namespace on a TCP
+/// socket and `ip`:`port` before its exec, so an error there is spawn's.
+/// For another namespace than the test's it joins `pid`'s user namespace
+/// first, where the test, as its owner, has the capability to join it; a
+/// process must have one thread for that, as a fork's child does.
+fn in_netns_of(
+    pid: u32,
+    program: &str,
+    (ip, port): ([u8; 4], u16),
+    act: fn(i32, *const libc::sockaddr) -> std::io::Result<()>,
+) -> Command {
+    let namespaces = (netns_of(pid) != netns_of(std::process::id())).then(|| {
+        let open = |ns| std::fs::File::open(format!("/proc/{pid}/ns/{ns}")).unwrap();
+        (open("user"), open("net"))
+    });
+    let mut command = Command::new(program);
+    // SAFETY: the child only makes system calls before it execs.
+    unsafe {
+        command.pre_exec(move || {
+            if let Some((user, net)) = &namespaces {
+                check(libc::setns(user.as_raw_fd(), libc::CLONE_NEWUSER))?;
+                check(libc::setns(net.as_raw_fd(), libc::CLONE_NEWNET))?;
+            }
+            // Kept across the exec, for a listener to outlive it.
+            let sock = check(libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0))?;
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = port.to_be();
+            addr.sin_addr.s_addr = u32::from_ne_bytes(ip);
+            act(sock, (&raw const addr).cast())
+        });
+    }
+    command
+}
+
+const ADDR_LEN: libc::socklen_t = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+
+/// Connects to 127.0.0.1:`port` in `pid`'s network namespace.
+fn connect_in_netns_of(pid: u32, port: u16) -> std::io::Result<()> {
+    let connect = |sock, addr| {
+        // SAFETY: `addr` is the sockaddr_in in_netns_of made.
+        check(unsafe { libc::connect(sock, addr, ADDR_LEN) }).map(drop)
+    };
+    in_netns_of(pid, "true", ([127, 0, 0, 1], port), connect)
+        .status()
+        .map(|status| assert!(status.success(), "true failed: {status}"))
+}
+
+/// Another process listening on a port, until it is dropped.
+struct Occupied(Child);
+
+impl Occupied {
+    /// One on 0.0.0.0:`port` in `pid`'s network namespace.
+    fn in_netns_of(pid: u32, port: u16) -> Self {
+        let listen = |sock, addr| {
+            let on = 1i32;
+            // SAFETY: `on` outlives the call, and `addr` is the
+            // sockaddr_in in_netns_of made.
+            unsafe {
+                check(libc::setsockopt(
+                    sock,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&raw const on).cast(),
+                    4,
+                ))?;
+                check(libc::bind(sock, addr, ADDR_LEN))?;
+                check(libc::listen(sock, 16)).map(drop)
+            }
+        };
+        Self(
+            in_netns_of(pid, "sleep", ([0, 0, 0, 0], port), listen)
+                .arg("600")
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for Occupied {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A connection to 127.0.0.1:`port` from `pid`'s network namespace was
+/// refused: nothing listens there.
+fn assert_refused_in_netns_of(pid: u32, port: u16, who: &str) {
+    match connect_in_netns_of(pid, port) {
+        Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {}
+        other => panic!("port {port} from {who}'s network: {other:?}, not refused"),
+    }
+}
+
+/// Two helpers in the network namespace mode, as two Revisions on one
+/// Home: each serves its own fibers over DIRECT and HANDOFF, and neither
+/// the Pod's network nor the other helper's reaches its guests' ports.
+#[test]
+fn netns_helpers_serve_and_cannot_reach_each_other() {
+    let template = incarnation_template();
+    let runs = tempfile::tempdir().unwrap();
+    // Disjoint ranges, so a port refused in B's network is not refused
+    // only because B's guests hold it there. One asks with the flag, the
+    // other with the environment.
+    let (range_a, range_b) = (15000..=15009, 15010..=15019);
+    let mut a = Helper::start_with(
+        &template,
+        &[
+            "--port-range=15000-15009",
+            "--metrics-listen=off",
+            "--netns",
+        ],
+    );
+    let mut b = Helper::start_with_env(
+        &template,
+        &["--port-range=15010-15019", "--metrics-listen=off"],
+        &[("LAMPYR_HELPER_NETNS", "1")],
+    );
+    for (name, helper) in [("A", &mut a), ("B", &mut b)] {
+        let ready = helper.line();
+        assert!(
+            ready.starts_with("READY "),
+            "{name}: {ready:?}; log:\n{}",
+            helper.log()
+        );
+        assert!(
+            helper
+                .log()
+                .contains("guests run in a network namespace of their own"),
+            "{name}: {}",
+            helper.log()
+        );
+    }
+    let (pid_a, pid_b) = (a.child.id(), b.child.id());
+    let me = netns_of(std::process::id());
+    let (ns_a, ns_b) = (netns_of(pid_a), netns_of(pid_b));
+    assert!(
+        ns_a != me && ns_b != me && ns_a != ns_b,
+        "test {me:?}, A {ns_a:?}, B {ns_b:?}"
+    );
+
+    for pid in [pid_a, pid_b] {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        for set in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+            assert!(
+                status.contains(&format!("{set}:\t0000000000000000")),
+                "{set} kept:\n{status}"
+            );
+        }
+    }
+
+    // Each serves over DIRECT, and over HANDOFF with a connection fiberd
+    // accepted in the Pod's network.
+    let (ep_a, ep_b) = (runs.path().join("a"), runs.path().join("b"));
+    for (helper, ep) in [(&mut a, &ep_a), (&mut b, &ep_b)] {
+        helper.send(&format!("CLONE g/1/1 {} 60000 - 1 {SEED}", ep.display()));
+        assert_eq!(helper.reply(), "CLONED g/1/1", "log:\n{}", helper.log());
+        let seen = incarnation_seen(ep);
+        assert_eq!(seen["fiber_id"], "g/1/1", "{seen}");
+        handoff_clone_park_and_resume(helper);
+    }
+
+    // The DIRECT fibers still serve, each on ports only its own network has.
+    let ports_a = listening_ports(pid_a, range_a.clone());
+    let ports_b = listening_ports(pid_b, range_b.clone());
+    assert!(
+        !ports_a.is_empty() && !ports_b.is_empty(),
+        "{ports_a:?} {ports_b:?}"
+    );
+    assert!(
+        listening_ports(std::process::id(), 15000..=15019).is_empty(),
+        "a guest port is in the test's network"
+    );
+    for (pid, own, other, name) in [(pid_a, &ports_a, pid_b, "A"), (pid_b, &ports_b, pid_a, "B")] {
+        for &port in own {
+            // Its own network reaches it, so the refusals below are not
+            // a failure to join a namespace.
+            connect_in_netns_of(pid, port)
+                .unwrap_or_else(|e| panic!("{name}'s port {port} from its own network: {e}"));
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+                other => panic!("{name}'s port {port} from the test's network: {other:?}"),
+            }
+            assert_refused_in_netns_of(other, port, "the other helper");
+        }
+    }
+    assert_eq!(incarnation_seen(&ep_a)["fiber_id"], "g/1/1");
+    assert_eq!(incarnation_seen(&ep_b)["fiber_id"], "g/1/1");
+}
+
+/// A template with service bindings needs the Pod's network, so the mode
+/// refuses it at warm rather than run fibers that cannot reach them.
+#[test]
+fn netns_refuses_a_template_with_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("template");
+    std::fs::create_dir(&copy).unwrap();
+    // The template's files as they are, but for its metadata.
+    for entry in std::fs::read_dir(template()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "metadata.json" {
+            std::os::unix::fs::symlink(entry.path(), copy.join(entry.file_name())).unwrap();
+        }
+    }
+    let metadata = copy.join("metadata.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(template().join("metadata.json")).unwrap()).unwrap();
+    value["project"]["bindings"] = serde_json::json!({"processor": "worker-processor"});
+    std::fs::write(&metadata, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let mut helper = Helper::start_with(&copy, &["--netns", "--metrics-listen=off"]);
+    let line = helper.line();
+    assert!(
+        line.starts_with("ERROR warm ") && line.contains("service bindings"),
+        "{line}"
+    );
+    // Without the mode, the same template warms.
+    let mut plain = Helper::start_with_env(
+        &copy,
+        &["--metrics-listen=off"],
+        &[("LAMPYR_HELPER_NETNS", "0")],
+    );
+    let ready = plain.line();
+    assert!(
+        ready.starts_with("READY "),
+        "{ready}; log:\n{}",
+        plain.log()
+    );
 }

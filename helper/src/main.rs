@@ -10,10 +10,14 @@
 //! a park, PARK writes the sandbox to disk, and KILL ends it.
 //!
 //!   lampyr-hluk-helper --template-dir <dir> [--max-restores N] [--warm-pool N]
-//!                      [--metrics-listen ADDR]
+//!                      [--metrics-listen ADDR] [--netns]
 //!                                             (fd 3 = control)
 //!   lampyr-hluk-helper --version              (the snapshot facts, then
 //!                                              the template-dir capability)
+//!
+//! `--netns`, or LAMPYR_HELPER_NETNS=1, runs the guests in a network
+//! namespace of the helper's own, for a Home several Revisions share
+//! (netns.rs).
 //!
 //! Flags take one or two dashes, and a value after `=` or as the next
 //! argument.
@@ -26,6 +30,7 @@ mod fiber;
 mod fleet;
 mod handoff;
 mod metrics;
+mod netns;
 mod nudge;
 mod ports;
 mod protocol;
@@ -63,6 +68,8 @@ struct Args {
     warm_pool: usize,
     /// Prometheus metrics listener (`:9090` by default; empty or `off` disables).
     metrics_listen: metrics::MetricsListen,
+    /// Whether guests get a network namespace of the helper's own.
+    netns: bool,
 }
 
 /// Splits a flag into its name and the value given with `=`, if any, as
@@ -101,6 +108,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
     let mut max_restores = restores::default_limit();
     let mut warm_pool = warm::DEFAULT_MAX_IDLE;
     let mut metrics_listen = metrics::MetricsListen::Default;
+    let mut netns = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let Some((name, inline)) = flag(&arg) else {
@@ -162,6 +170,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
                 let value = value(name, inline, &mut it, "[HOST]:PORT")?;
                 metrics_listen = metrics::parse_listen(&value)?;
             }
+            "netns" => {
+                ensure!(inline.is_none(), "--netns takes no value");
+                netns = true;
+            }
             _ => bail!("unknown argument {arg}"),
         }
     }
@@ -172,6 +184,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
         max_restores,
         warm_pool,
         metrics_listen,
+        netns,
     })
 }
 
@@ -217,17 +230,42 @@ fn main() -> Result<()> {
         println!("{}", facts::version());
         return Ok(());
     }
-    let args = parse_args(args)?;
+    let mut args = parse_args(args)?;
+    let env = std::env::var_os(netns::ENV);
+    let env = env
+        .as_deref()
+        .map(|v| {
+            v.to_str()
+                .with_context(|| format!("{} is not UTF-8", netns::ENV))
+        })
+        .transpose()?;
+    args.netns |= netns::wanted(env)?;
     // SAFETY: fiberd starts the helper with its end of the control
     // socketpair as fd 3, and nothing else in this process owns it.
     let ctl_file = unsafe { File::from_raw_fd(3) };
     let mut reader = CtlReader::new(OwnedFd::from(ctl_file.try_clone().context("fd 3")?));
     let ctl = Ctl::new(ctl_file);
 
-    // Bound apart from serving, before anything starts a thread.
-    let early = refuse(&args).and_then(|()| metrics::bind(args.metrics_listen, &args.port_range));
+    // Before anything starts a thread, which the namespace move needs, and
+    // before the move, so the metrics listener stays in the Pod's network.
+    let early = refuse(&args).and_then(|()| {
+        let metrics = metrics::bind(args.metrics_listen, &args.port_range)?;
+        if args.netns {
+            netns::enter().context("run guests in a network namespace of their own")?;
+            eprintln!("helper: guests run in a network namespace of their own");
+        }
+        Ok(metrics)
+    });
     let warm = early.and_then(|metrics| {
         let t = Template::load(&args.template_dir)?;
+        // A binding's traffic leaves through the Pod's network, which a
+        // namespace of the helper's own has no route to.
+        if args.netns && !t.bindings.is_empty() {
+            bail!(
+                "the template has service bindings, which guests in a network namespace of their own cannot reach; run it on a Home of its own, without --netns or {}",
+                netns::ENV
+            );
+        }
         let bindings = Bindings::new(&t.bindings, bindings::NAMESPACE, || {
             std::fs::read_to_string(bindings::POD_RESOLV_CONF).context("read the Pod's DNS")
         })?;
@@ -494,8 +532,8 @@ mod tests {
     fn every_flag_takes_one_or_two_dashes_and_a_value_after_an_equals_or_a_space() {
         for dashes in ["-", "--"] {
             for line in [
-                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3 {d}warm-pool 4 {d}metrics-listen 127.0.0.1:9100",
-                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3 {d}warm-pool=4 {d}metrics-listen=127.0.0.1:9100",
+                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3 {d}warm-pool 4 {d}metrics-listen 127.0.0.1:9100 {d}netns",
+                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3 {d}warm-pool=4 {d}metrics-listen=127.0.0.1:9100 {d}netns",
             ] {
                 let line = line.replace("{d}", dashes);
                 let parsed = args(&line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
@@ -504,6 +542,7 @@ mod tests {
                 assert_eq!(parsed.engine.as_deref(), Some("/e"), "{line}");
                 assert_eq!(parsed.max_restores, 3, "{line}");
                 assert_eq!(parsed.warm_pool, 4, "{line}");
+                assert!(parsed.netns, "{line}");
                 assert_eq!(
                     parsed.metrics_listen,
                     metrics::MetricsListen::Explicit("127.0.0.1:9100".parse().unwrap()),
@@ -514,6 +553,7 @@ mod tests {
         let zero = args("--template-dir /t --warm-pool 0 --metrics-listen off").unwrap();
         assert_eq!(zero.warm_pool, 0);
         assert_eq!(zero.metrics_listen, metrics::MetricsListen::Disabled);
+        assert!(!zero.netns, "the mode is off unless asked for");
         let overlap =
             args("--template-dir /t --port-range 9000-9100 --metrics-listen :9090").unwrap();
         assert!(refuse(&overlap).is_err());
@@ -607,6 +647,7 @@ mod tests {
                 "--template-dir /t --warm-pool 65",
                 "--warm-pool \"65\" is not",
             ),
+            ("--template-dir /t --netns=1", "--netns takes no value"),
             ("--port-range 1-2", "--template-dir is required"),
         ] {
             let err = match args(line) {

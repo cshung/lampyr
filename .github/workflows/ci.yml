@@ -202,6 +202,11 @@ jobs:
           sudo udevadm trigger --name-match=kvm || true
           sudo chmod 0666 /dev/kvm
 
+      # The netns tests run the helper unconfined, where Ubuntu's AppArmor
+      # restriction would keep it from its own network namespace.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Build templates to drive the helper with
         run: |
           just cli::build cli::setup-hluk

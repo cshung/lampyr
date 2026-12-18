@@ -254,7 +254,10 @@ enum SocketId {
     /// each network namespace counts its own, so a socket from another
     /// can have a listener's cookie and even listen on its address and
     /// port there: the match relies on the helper holding no socket from
-    /// another namespace.
+    /// another namespace. Outside the network namespace mode it holds
+    /// none; in that mode (netns.rs) it holds the metrics listener and
+    /// fiberd's handed-off connections from the Pod's, so the mode refuses
+    /// kernels before 5.3.
     Cookie(u64),
     /// The sockfs inode number, where there is no cookie to match (before
     /// Linux 4.12, or from /proc/net/tcp), or to find an MPTCP listener,

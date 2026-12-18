@@ -1,6 +1,8 @@
 [default.extend-words]
 # Azure Kubernetes Service, in prose (AKS) and in names and paths.
 aks = "aks"
+# The inheritable set, CapInh, in /proc/<pid>/status.
+inh = "inh"
 # Disabled JavaScript test-suite API rejected by ESLint.
 xdescribe = "xdescribe"
 
