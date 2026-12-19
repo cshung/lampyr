@@ -4,7 +4,10 @@ description: Proposes one tested, behavior-preserving simplification to Lampyr i
 on:
   schedule: hourly
   workflow_dispatch:
-  skip-if-match: 'is:pr is:open in:title "[code-simplifier]"'
+  # Native PR cap: https://github.com/githubnext/agentics/blob/139fa09ef17cde4135e696ff8e7af09bc5ddfa6e/workflows/issue-monster.md
+  skip-if-match:
+    query: 'is:pr is:open in:title "[code-simplifier]"'
+    max: 5
 
 engine: copilot
 permissions:
