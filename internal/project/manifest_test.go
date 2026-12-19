@@ -48,3 +48,23 @@ func TestManifestGRPCProtocol(t *testing.T) {
 		t.Fatalf("Validate() error = %v, want gRPC and WebSocket rejected together", err)
 	}
 }
+
+func TestDefaultEventsByRuntime(t *testing.T) {
+	want := Events{
+		MaxRetries:     3,
+		InitialBackoff: "100ms",
+		AttemptTimeout: "30s",
+		DeadLetter:     ".lampyr/dead-letter.jsonl",
+	}
+	for runtime, wantEvents := range map[string]Events{
+		RuntimeNode:   want,
+		RuntimePython: want,
+		RuntimeGo:     want,
+		RuntimeDotnet: want,
+		RuntimeRust:   {},
+	} {
+		if got := Default("svc", runtime).Events; got != wantEvents {
+			t.Errorf("Default(%q).Events = %#v, want %#v", runtime, got, wantEvents)
+		}
+	}
+}

@@ -111,6 +111,16 @@ func DefaultNode(name string) Manifest {
 	return Default(name, RuntimeNode)
 }
 
+// defaultEvents is the retry policy of every runtime that handles events.
+func defaultEvents() Events {
+	return Events{
+		MaxRetries:     3,
+		InitialBackoff: "100ms",
+		AttemptTimeout: "30s",
+		DeadLetter:     ".lampyr/dead-letter.jsonl",
+	}
+}
+
 func Default(name, runtime string) Manifest {
 	switch runtime {
 	case RuntimeNode:
@@ -126,12 +136,7 @@ func Default(name, runtime string) Manifest {
 				WebSocket: true,
 				Events:    true,
 			},
-			Events: Events{
-				MaxRetries:     3,
-				InitialBackoff: "100ms",
-				AttemptTimeout: "30s",
-				DeadLetter:     ".lampyr/dead-letter.jsonl",
-			},
+			Events: defaultEvents(),
 			Resources: Resources{
 				Memory: "512Mi",
 				CPU:    "250m",
@@ -148,12 +153,7 @@ func Default(name, runtime string) Manifest {
 				HTTP:   true,
 				Events: true,
 			},
-			Events: Events{
-				MaxRetries:     3,
-				InitialBackoff: "100ms",
-				AttemptTimeout: "30s",
-				DeadLetter:     ".lampyr/dead-letter.jsonl",
-			},
+			Events: defaultEvents(),
 			Resources: Resources{
 				Memory: "256Mi",
 				CPU:    "250m",
@@ -171,12 +171,7 @@ func Default(name, runtime string) Manifest {
 				Streaming: true,
 				Events:    true,
 			},
-			Events: Events{
-				MaxRetries:     3,
-				InitialBackoff: "100ms",
-				AttemptTimeout: "30s",
-				DeadLetter:     ".lampyr/dead-letter.jsonl",
-			},
+			Events: defaultEvents(),
 			Resources: Resources{
 				Memory: "128Mi",
 				CPU:    "250m",
@@ -210,12 +205,7 @@ func Default(name, runtime string) Manifest {
 				Streaming: true,
 				Events:    true,
 			},
-			Events: Events{
-				MaxRetries:     3,
-				InitialBackoff: "100ms",
-				AttemptTimeout: "30s",
-				DeadLetter:     ".lampyr/dead-letter.jsonl",
-			},
+			Events: defaultEvents(),
 			Resources: Resources{
 				Memory: "256Mi",
 				CPU:    "250m",
