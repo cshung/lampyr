@@ -12,13 +12,14 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -698,11 +699,7 @@ func localIngressHandler(router *Router, exposed map[string]string, port string,
 		Name string
 		URL  string
 	}
-	hosts := make([]string, 0, len(exposed))
-	for host := range exposed {
-		hosts = append(hosts, host)
-	}
-	sort.Strings(hosts)
+	hosts := slices.Sorted(maps.Keys(exposed))
 	links := make([]serviceLink, 0, len(hosts))
 	for _, host := range hosts {
 		links = append(links, serviceLink{
