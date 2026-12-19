@@ -522,13 +522,9 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			routes = appendRouteForHostsWithInternalExact(routes, wsRoute, rule.Hostnames, internalExtraExact[ruleIdx], hasInternalTLS)
 
 			svcHeaders := map[string]string{}
-			for k, v := range rule.Append {
-				svcHeaders[k] = v
-			}
+			maps.Copy(svcHeaders, rule.Append)
 			if len(activeSplits) == 1 {
-				for k, v := range activeSplits[0].AppendHeaders {
-					svcHeaders[k] = v
-				}
+				maps.Copy(svcHeaders, activeSplits[0].AppendHeaders)
 			}
 			svcBackends := make([]any, 0, len(activeSplits))
 			for _, split := range activeSplits {
@@ -1007,10 +1003,7 @@ func appendRouteForHostsWithInternalExact(routes []any, base map[string]any, hos
 		if hasInternalTLS {
 			intGWs = append(intGWs, "internal-https")
 		}
-		intCopy := make(map[string]any, len(base)+1)
-		for k, v := range base {
-			intCopy[k] = v
-		}
+		intCopy := maps.Clone(base)
 		intCopy["name"] = fmt.Sprintf("%s-int-exact", base["name"])
 		intCopy["gateways"] = intGWs
 		intCopy["hostnames"] = internalExact
@@ -1042,10 +1035,7 @@ func appendRouteForHosts(routes []any, base map[string]any, hostnames []string) 
 	// hostnames renders HostnameMatch::None (true catch-all). Emit a hostless
 	// catch-all route plus an exact-host companion for any propagated exact hosts.
 	if len(explicit) > 0 {
-		exactCopy := make(map[string]any, len(base)+1)
-		for k, v := range base {
-			exactCopy[k] = v
-		}
+		exactCopy := maps.Clone(base)
 		exactCopy["name"] = fmt.Sprintf("%s-exact", base["name"])
 		exactCopy["hostnames"] = explicit
 		routes = append(routes, exactCopy)
