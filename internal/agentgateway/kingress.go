@@ -1036,13 +1036,7 @@ func (c *Controller) extractIngressRules(
 			continue
 		}
 		external := rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal
-		hasSpecifiedHosts := false
-		for _, rh := range rule.Hosts {
-			if strings.TrimSpace(rh) != "" {
-				hasSpecifiedHosts = true
-				break
-			}
-		}
+		hasSpecifiedHosts := hasNonEmptyString(rule.Hosts)
 		hostnames := expandHosts(rule.Hosts)
 		if hasSpecifiedHosts && len(hostnames) == 0 {
 			targetsReady = false
