@@ -1046,6 +1046,31 @@ class ScaleTestTests(unittest.TestCase):
         self.assertEqual(source_annotations["lampyr.dev/execution-mode"], "fresh-per-request")
         self.assertEqual(source_annotations["lampyr.dev/idle-timeout"], "1m")
 
+    def test_lampyr_reuse_cleanup_runs_only_after_creation(self):
+        failure = scale.subprocess.CalledProcessError(1, ["kubectl"])
+        for create_succeeds in (False, True):
+            with self.subTest(create_succeeds=create_succeeds), mock.patch.object(
+                scale, "command", side_effect=["{}", '{"spec": {}}']
+            ), mock.patch.object(
+                scale, "kubectl_manifest", side_effect=None if create_succeeds else failure
+            ) as manifest, mock.patch.object(
+                scale.subprocess, "run", side_effect=failure
+            ) as wait:
+                with self.assertRaises(scale.subprocess.CalledProcessError) as error:
+                    with scale.lampyr_reuse_server("ctx", "demo", "demo-00001", "default"):
+                        self.fail("service should not reach readiness")
+                self.assertIs(error.exception, failure)
+                created = manifest.call_args_list[0].args[2]
+                expected = [mock.call("ctx", "create", created)]
+                if create_succeeds:
+                    expected.append(mock.call(
+                        "ctx", "delete", created, "--ignore-not-found=true", "--wait=true"
+                    ))
+                    wait.assert_called_once()
+                else:
+                    wait.assert_not_called()
+                self.assertEqual(manifest.call_args_list, expected)
+
     def test_include_reuse_uses_reuse_host_and_temporary_revision_metrics(self):
         reuse = {
             "name": "scale-reuse-1",

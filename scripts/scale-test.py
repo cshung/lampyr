@@ -625,10 +625,8 @@ def lampyr_reuse_server(context, service_name, revision_name, namespace):
     ))
     name = f"scale-reuse-{uuid.uuid4().hex[:24]}"
     manifest = lampyr_reuse_manifest(source_service, namespace, name, source_revision)
-    created = False
+    kubectl_manifest(context, "create", manifest)
     try:
-        kubectl_manifest(context, "create", manifest)
-        created = True
         subprocess.run([
             "kubectl", "--context", context, "--namespace", namespace,
             "wait", f"services.serving.knative.dev/{name}",
@@ -645,15 +643,14 @@ def lampyr_reuse_server(context, service_name, revision_name, namespace):
         }
     finally:
         original_error = sys.exc_info()[0] is not None
-        if created:
-            try:
-                kubectl_manifest(
-                    context, "delete", manifest, "--ignore-not-found=true", "--wait=true"
-                )
-            except subprocess.CalledProcessError as error:
-                if not original_error:
-                    raise
-                print(f"warning: Lampyr reuse cleanup failed: {error}", file=sys.stderr)
+        try:
+            kubectl_manifest(
+                context, "delete", manifest, "--ignore-not-found=true", "--wait=true"
+            )
+        except subprocess.CalledProcessError as error:
+            if not original_error:
+                raise
+            print(f"warning: Lampyr reuse cleanup failed: {error}", file=sys.stderr)
 
 
 def knative_manifest(image, namespace, name, min_scale=1):
@@ -683,10 +680,8 @@ def knative_server(context, image, namespace, min_scale=1):
         raise ValueError("Knative image must be digest-pinned")
     name = f"scale-knative-{uuid.uuid4().hex[:24]}"
     manifest = knative_manifest(image, namespace, name, min_scale)
-    created = False
+    kubectl_manifest(context, "create", manifest)
     try:
-        kubectl_manifest(context, "create", manifest)
-        created = True
         subprocess.run([
             "kubectl", "--context", context, "--namespace", namespace,
             "wait", f"services.serving.knative.dev/{name}",
@@ -703,15 +698,14 @@ def knative_server(context, image, namespace, min_scale=1):
         }
     finally:
         original_error = sys.exc_info()[0] is not None
-        if created:
-            try:
-                kubectl_manifest(
-                    context, "delete", manifest, "--ignore-not-found=true", "--wait=true"
-                )
-            except subprocess.CalledProcessError as error:
-                if not original_error:
-                    raise
-                print(f"warning: Knative cleanup failed: {error}", file=sys.stderr)
+        try:
+            kubectl_manifest(
+                context, "delete", manifest, "--ignore-not-found=true", "--wait=true"
+            )
+        except subprocess.CalledProcessError as error:
+            if not original_error:
+                raise
+            print(f"warning: Knative cleanup failed: {error}", file=sys.stderr)
 
 
 def require_running(process, name):
