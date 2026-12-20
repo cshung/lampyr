@@ -1011,6 +1011,7 @@ class ScaleTestTests(unittest.TestCase):
                 "name": "demo-fixed-rev",
                 "annotations": {
                     "lampyr.dev/execution-mode": "fresh-per-request",
+                    "lampyr.dev/idle-timeout": "1m",
                     "lampyr.dev/fiberd-template": "reg/t@sha256:" + "a" * 64,
                     "serving.knative.dev/creator": "admin",
                 },
@@ -1041,6 +1042,9 @@ class ScaleTestTests(unittest.TestCase):
             "reg/t@sha256:" + "a" * 64,
         )
         self.assertEqual(template["spec"]["containerConcurrency"], 0)
+        source_annotations = source_rev["metadata"]["annotations"]
+        self.assertEqual(source_annotations["lampyr.dev/execution-mode"], "fresh-per-request")
+        self.assertEqual(source_annotations["lampyr.dev/idle-timeout"], "1m")
 
     def test_include_reuse_uses_reuse_host_and_temporary_revision_metrics(self):
         reuse = {

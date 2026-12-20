@@ -583,6 +583,8 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
         k: v for k, v in rev_annotations.items()
         if not k.startswith("serving.knative.dev/")
     }
+    clean_annotations["lampyr.dev/execution-mode"] = "reuse"
+    clean_annotations["lampyr.dev/idle-timeout"] = "5m"
     clean_labels = {
         k: v for k, v in source_revision.get("metadata", {}).get("labels", {}).items()
         if not k.startswith("serving.knative.dev/")
@@ -595,11 +597,6 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
         "spec": json.loads(json.dumps(source_revision["spec"])),
     }
     template["spec"]["containerConcurrency"] = 0
-    metadata = template.setdefault("metadata", {})
-    metadata.pop("name", None)
-    annotations = metadata.setdefault("annotations", {})
-    annotations["lampyr.dev/execution-mode"] = "reuse"
-    annotations["lampyr.dev/idle-timeout"] = "5m"
     svc_meta = {"name": name, "namespace": namespace}
     visibility = (
         source_service.get("metadata", {})
