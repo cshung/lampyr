@@ -720,6 +720,18 @@ def require_running(process, name):
         raise RuntimeError(f"{name} exited with status {return_code}")
 
 
+def oha_request_args(url, host):
+    return [
+        "--stats-success-breakdown",
+        "--no-tui",
+        "--output-format",
+        "json",
+        "--insecure",
+        *(["--host", host] if host else []),
+        url,
+    ]
+
+
 def run_oha(oha, url, duration, concurrency, host=None, single=False):
     request_timeout = duration if single else REQUEST_TIMEOUT
     output = subprocess.check_output(
@@ -731,13 +743,7 @@ def run_oha(oha, url, duration, concurrency, host=None, single=False):
             "-t",
             request_timeout,
             *([] if single else ["--wait-ongoing-requests-after-deadline"]),
-            "--stats-success-breakdown",
-            "--no-tui",
-            "--output-format",
-            "json",
-            "--insecure",
-            *(["--host", host] if host else []),
-            url,
+            *oha_request_args(url, host),
         ],
         text=True,
         timeout=(
@@ -1010,13 +1016,7 @@ def warm_target(oha, url, host=None):
             "1",
             "-t",
             REQUEST_TIMEOUT,
-            "--stats-success-breakdown",
-            "--no-tui",
-            "--output-format",
-            "json",
-            "--insecure",
-            *(["--host", host] if host else []),
-            url,
+            *oha_request_args(url, host),
         ],
         text=True,
         timeout=20 * duration_seconds(REQUEST_TIMEOUT) + 5,

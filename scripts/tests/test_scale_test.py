@@ -1146,15 +1146,13 @@ class ScaleTestTests(unittest.TestCase):
                 4,
                 host="scale-reuse-1.default.example.test:8081",
             )
+            request_args = [
+                "--stats-success-breakdown", "--no-tui", "--output-format", "json",
+                "--insecure", "--host", "scale-reuse-1.default.example.test:8081",
+                "https://example.test:18443/a%2Fb?size=64&value=a%26b",
+            ]
             for call in check_output.call_args_list:
-                argv = call.args[0]
-                host_idx = argv.index("--host")
-                self.assertEqual(
-                    argv[host_idx + 1], "scale-reuse-1.default.example.test:8081"
-                )
-                self.assertEqual(
-                    argv[-1], "https://example.test:18443/a%2Fb?size=64&value=a%26b"
-                )
+                self.assertEqual(call.args[0][-len(request_args):], request_args)
 
     def test_knative_resources_include_both_containers_without_fiber_router(self):
         queries = scale.resource_sample_queries(
