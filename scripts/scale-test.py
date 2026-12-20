@@ -206,7 +206,6 @@ def resource_samples(endpoint, queries, evaluation_time):
     )
     values = prometheus_results(endpoint, query, evaluation_time)
     samples = {}
-    sources = set()
     containers = {}
     for item in values:
         source = item["metric"].get("scale_input")
@@ -215,14 +214,13 @@ def resource_samples(endpoint, queries, evaluation_time):
         timestamp = float(item["value"][1])
         if not math.isfinite(timestamp):
             raise RuntimeError("Prometheus resource sample timestamp is not finite")
-        sources.add(source)
         samples[tuple(sorted(item["metric"].items()))] = timestamp
         identity = tuple(sorted(
             (label, value) for label, value in item["metric"].items()
             if label not in {"scale_input", "__name__", "cpu"}
         ))
         containers.setdefault(source, set()).add(identity)
-    if sources != queries.keys():
+    if containers.keys() != queries.keys():
         return None
     for source in queries:
         if source.endswith("Cpu"):
