@@ -594,6 +594,7 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
         },
         "spec": json.loads(json.dumps(source_revision["spec"])),
     }
+    template["spec"]["containerConcurrency"] = 0
     metadata = template.setdefault("metadata", {})
     metadata.pop("name", None)
     annotations = metadata.setdefault("annotations", {})

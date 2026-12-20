@@ -1040,7 +1040,7 @@ class ScaleTestTests(unittest.TestCase):
             template["metadata"]["annotations"]["lampyr.dev/fiberd-template"],
             "reg/t@sha256:" + "a" * 64,
         )
-        self.assertEqual(template["spec"]["containerConcurrency"], 1)
+        self.assertEqual(template["spec"]["containerConcurrency"], 0)
 
     def test_include_reuse_uses_reuse_host_and_temporary_revision_metrics(self):
         reuse = {
