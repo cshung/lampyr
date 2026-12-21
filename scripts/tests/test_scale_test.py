@@ -790,12 +790,21 @@ class ScaleTestTests(unittest.TestCase):
             write.assert_not_called()
 
     def test_scenario_accepts_fresh_resource_samples(self):
+        output = Path("build/scale-results.json")
         with self.scenario_environment(
             [{"router-1": 420}] * 20,
             [{"container-1": 420, "kube-state": 420}] * 20,
         ) as write:
+            writes = mock.Mock()
+            writes.attach_mock(write, "json")
+            writes.attach_mock(scale.write_report, "report")
             scale.main()
-            self.assertEqual(len(write.call_args.args[0]["scenarios"]), 2)
+            result = write.call_args.args[0]
+            self.assertEqual(len(result["scenarios"]), 2)
+            self.assertEqual(writes.mock_calls, [
+                mock.call.json(result, output),
+                mock.call.report(result, Path("build/scale-results.md")),
+            ] * 3)
 
     def test_startups_finish_before_any_warm_capacity_is_created(self):
         with self.scenario_environment(

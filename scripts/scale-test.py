@@ -983,8 +983,7 @@ def measure_startups(args, oha, revision, workload, ingress, result, output):
                 value = measure()
                 value["trial"] = trial
                 result["startups"].append(value)
-                write_json(result, output)
-                write_report(result, output.with_suffix(".md"))
+                write_results(result, output)
                 print(f"{target} startup trial={trial} duration={value['durationMs']:.2f}ms")
 
 
@@ -1163,6 +1162,11 @@ def write_report(result, path):
             )
         )
     atomic_write(path, "\n".join(lines) + "\n")
+
+
+def write_results(result, output):
+    write_json(result, output)
+    write_report(result, output.with_suffix(".md"))
 
 
 def node_summary(value):
@@ -1490,8 +1494,7 @@ def main():
                     "platform": platform,
                 }
                 result["scenarios"].append(scenario)
-                write_json(result, output)
-                write_report(result, output.with_suffix(".md"))
+                write_results(result, output)
                 p95 = display_number(client["successfulLatencyMs"].get("p95"))
                 print(
                     f"{target} concurrency={concurrency} "
@@ -1502,8 +1505,7 @@ def main():
     result["metadata"]["completedAt"] = datetime.datetime.now(
         datetime.timezone.utc
     ).isoformat()
-    write_json(result, output)
-    write_report(result, output.with_suffix(".md"))
+    write_results(result, output)
 
 
 if __name__ == "__main__":
