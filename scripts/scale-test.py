@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+from copy import deepcopy
 import datetime
 import json
 import math
@@ -589,14 +590,15 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
         k: v for k, v in source_revision.get("metadata", {}).get("labels", {}).items()
         if not k.startswith("serving.knative.dev/")
     }
+    reuse_spec = deepcopy(source_revision["spec"])
+    reuse_spec["containerConcurrency"] = 0
     template = {
         "metadata": {
             "annotations": clean_annotations,
             "labels": clean_labels,
         },
-        "spec": json.loads(json.dumps(source_revision["spec"])),
+        "spec": reuse_spec,
     }
-    template["spec"]["containerConcurrency"] = 0
     svc_meta = {"name": name, "namespace": namespace}
     visibility = (
         source_service.get("metadata", {})

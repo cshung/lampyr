@@ -1020,7 +1020,10 @@ class ScaleTestTests(unittest.TestCase):
                     "app": "demo",
                 },
             },
-            "spec": {"containerConcurrency": 1},
+            "spec": {
+                "containerConcurrency": 1,
+                "containers": [{"image": "example.test/workload"}],
+            },
         }
         reused = scale.lampyr_reuse_manifest(source, "default", "scale-reuse-1", source_rev)
         self.assertEqual(
@@ -1042,6 +1045,13 @@ class ScaleTestTests(unittest.TestCase):
             "reg/t@sha256:" + "a" * 64,
         )
         self.assertEqual(template["spec"]["containerConcurrency"], 0)
+        self.assertEqual(source_rev["spec"]["containerConcurrency"], 1)
+        reused_containers = template["spec"]["containers"]
+        self.assertEqual(reused_containers, [{"image": "example.test/workload"}])
+        reused_containers[0]["image"] = "example.test/other"
+        self.assertEqual(
+            source_rev["spec"]["containers"], [{"image": "example.test/workload"}]
+        )
         source_annotations = source_rev["metadata"]["annotations"]
         self.assertEqual(source_annotations["lampyr.dev/execution-mode"], "fresh-per-request")
         self.assertEqual(source_annotations["lampyr.dev/idle-timeout"], "1m")
