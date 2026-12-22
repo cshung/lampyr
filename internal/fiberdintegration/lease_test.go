@@ -2176,6 +2176,33 @@ func (s *badCertGRPCFibersServer) Release(_ context.Context, req *grantv1.Releas
 	return &emptypb.Empty{}, nil
 }
 
+func BenchmarkHomeHandoffAttach(b *testing.B) {
+	intercept := makeHomeUnaryInterceptor(nil, nil)
+	req := &grantv1.CloneRequest{Session: "warm"}
+	var replies [4]*grantv1.CloneResponse
+	for i := range replies {
+		id, err := handoff.Derive(make([]byte, 32), fmt.Sprintf("grant-%d", i))
+		if err != nil {
+			b.Fatal(err)
+		}
+		replies[i] = &grantv1.CloneResponse{
+			Kind: grantv1.CloneKind_ATTACH, ServerCert: id.Cert, ServerKeySha256: id.KeySHA256,
+		}
+	}
+	invoke := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error { return nil }
+	var capture cloneHandoffCapture
+	ctx := withCloneHandoffCapture(b.Context(), &capture)
+	i := 0
+	b.ReportAllocs()
+	for b.Loop() {
+		err := intercept(ctx, grantv1.Fibers_Clone_FullMethodName, req, replies[i%len(replies)], nil, invoke)
+		if err != nil {
+			b.Fatal(err)
+		}
+		i++
+	}
+}
+
 func TestCloneInterceptorRejectsInvalidServerCertAndReleasesOnce(t *testing.T) {
 	dir := t.TempDir()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -2252,6 +2279,21 @@ func TestCloneInterceptorRejectsInvalidServerCertAndReleasesOnce(t *testing.T) {
 	grants.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Alternate grants on one connection. The mismatched pin below must
+	// still fail when both certificates have already been seen.
+	for _, id := range []handoff.Identity{validID, otherID, validID} {
+		badSvc.mu.Lock()
+		badSvc.nextResp = &grantv1.CloneResponse{
+			FiberId: "grant-1/1/100", Endpoint: "tcp://127.0.0.1:8485",
+			Kind: grantv1.CloneKind_ATTACH, ServerCert: id.Cert, ServerKeySha256: id.KeySHA256,
+		}
+		badSvc.mu.Unlock()
+		got, err := cloneWithCert(t.Context(), conn, "tok", "warm", time.Second, nil)
+		if err != nil || got.serverPubCertPEM != string(id.CertPEM) {
+			t.Fatalf("wrong handoff certificate for %s: %v", id.KeySHA256, err)
+		}
 	}
 
 	cases := []struct {
@@ -2393,6 +2435,3 @@ func TestCloneInterceptorRejectsInvalidServerCertAndReleasesOnce(t *testing.T) {
 		t.Fatalf("Release calls after lease1 drained = %v, want [\"grant-1/1/200\"]", gotFinal)
 	})
 }
-
-
-

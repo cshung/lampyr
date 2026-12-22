@@ -1213,7 +1213,45 @@ func withCloneHandoffCapture(ctx context.Context, dst *cloneHandoffCapture) cont
 	return context.WithValue(ctx, serverCertCaptureKey{}, dst)
 }
 
+// A Home returns the same public certificate on every attach for a grant.
+// Cache only the conversion, not the decision to accept a response.
+type homeCertCache struct {
+	mu      sync.Mutex
+	entries map[string]homeCert
+}
+
+type homeCert struct{ pin, pem string }
+
+func (c *homeCertCache) parse(der []byte) (homeCert, error) {
+	c.mu.Lock()
+	cert, ok := c.entries[string(der)]
+	c.mu.Unlock()
+	if ok {
+		return cert, nil
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		return homeCert{}, err
+	}
+	cert = homeCert{
+		pin: handoff.KeyPin(parsed.RawSubjectPublicKeyInfo),
+		pem: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+	}
+	// Bound retained bytes as well as entries per connection. Larger
+	// certificates are still valid, just not worth keeping.
+	if len(der) <= 4096 {
+		c.mu.Lock()
+		if c.entries == nil || len(c.entries) >= 16 {
+			c.entries = make(map[string]homeCert)
+		}
+		c.entries[string(der)] = cert
+		c.mu.Unlock()
+	}
+	return cert, nil
+}
+
 func makeHomeUnaryInterceptor(presented *atomic.Pointer[tls.Certificate], sawHandoff *atomic.Bool) grpc.UnaryClientInterceptor {
+	var certs homeCertCache
 	return func(ctx context.Context, method string, request, reply any, connection *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
 		var reached peer.Peer
 		err := invoke(ctx, method, request, reply, connection, append(options, grpc.Peer(&reached))...)
@@ -1235,19 +1273,16 @@ func makeHomeUnaryInterceptor(presented *atomic.Pointer[tls.Certificate], sawHan
 					}
 				}
 				if rawCert := resp.GetServerCert(); len(rawCert) > 0 {
-					parsed, parseErr := x509.ParseCertificate(rawCert)
+					cert, parseErr := certs.parse(rawCert)
 					if parseErr != nil {
 						releaseLeaked()
 						return fmt.Errorf("parse handoff server public certificate: %w", parseErr)
 					}
-					if wantPin := resp.GetServerKeySha256(); wantPin != "" && handoff.KeyPin(parsed.RawSubjectPublicKeyInfo) != wantPin {
+					if wantPin := resp.GetServerKeySha256(); wantPin != "" && cert.pin != wantPin {
 						releaseLeaked()
 						return fmt.Errorf("handoff server public certificate SPKI does not match server_key_sha256")
 					}
-					RecordCloneServerPubCertPEM(ctx, string(pem.EncodeToMemory(&pem.Block{
-						Type:  "CERTIFICATE",
-						Bytes: rawCert,
-					})))
+					RecordCloneServerPubCertPEM(ctx, cert.pem)
 				} else if resp.GetRoutingKey() != "" {
 					releaseLeaked()
 					return errors.New("handoff CloneResponse missing server_cert public certificate")
