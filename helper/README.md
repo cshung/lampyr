@@ -123,19 +123,23 @@ still waiting for its slot takes it out of the queue, and it answers
 
 ## Ports
 
-A guest's listening socket is a host socket, bound where the app asks. Its
-port comes from `--port-range` (default `10000-19999`), which must lie
-outside the kernel's ephemeral ports, so no guest's bind to port 0 and no
-outgoing connection can take it. A port belongs to one fiber at a time.
-Before a fiber is reported serving, every listener on its port must be
-this helper's own, and one of them must take connections to 127.0.0.1,
-where the endpoint connects (on 127.0.0.1 or 0.0.0.0, either v4-mapped
-too, such as `::ffff:0.0.0.0`, or on `::` without `IPV6_V6ONLY`, which
-the kernel reports with the listener or, from the /proc tables, the
+A guest's listening socket is a host socket, bound on 127.0.0.1 at a port
+the host picks, whatever address and port the app asks for
+(hyperlight-unikraft's `SandboxBuilder::redirect_listeners`), so an app
+that binds `0.0.0.0` is reachable only through its endpoint, never through
+the host's other interfaces. The app sees the address and port it asked
+for. The guest's port, the one it may bind and is told in `PORT`, comes
+from `--port-range` (default `10000-19999`), which must lie
+outside the kernel's ephemeral ports, and belongs to one fiber at a time.
+Before a fiber is reported serving, every listener on its redirected host
+port must be this helper's own, and one of them must take connections to
+127.0.0.1, where the endpoint connects (on 127.0.0.1, or v4-mapped
+`::ffff:127.0.0.1`, as the kernel reports with the listener or, from the
+/proc tables, the
 socket is asked, and bound to no device or to `lo`),
-or the fiber fails to start: a port left free on 127.0.0.1 is any
-process's to bind, even beside a listener bound to another device, by a
-socket bound to `lo`. Every connection its endpoint
+or the fiber fails to start. The guest does not run while this is
+checked, so the listener hyperlight-unikraft reports for it is its own.
+Every connection its endpoint
 takes then checks, before it reaches the port and after, that those are
 still the same sockets and still listening, and that the ones taking its
 connections are still bound to no device or to `lo` (Linux lets a
@@ -146,10 +150,12 @@ Another address on the port, such as 127.0.0.2 or `::1`, can still be
 bound, but takes none of them. The exception is `SO_REUSEPORT`: if the
 guest sets it, a process running as the helper's own user that sets it too
 can bind the port and take every connection, which such a process could do
-to the helper directly anyway. If the guest replaces its listener, a
-connection made across the change is dropped, since it may have reached
-another process's listener in between, and the first check is made again
-for the next ones. A park resumed while an earlier resume of it or its
+to the helper directly anyway. If the guest replaces its listener, the
+endpoint refuses every connection until the helper, between the guest's
+steps, finds the new one and arms the endpoint with it: redirected ports
+are the kernel's ephemeral ones, picked for every fiber of the helper
+alike, so a listener found on the old port after the guest's has gone may
+be another fiber's guest's. A park resumed while an earlier resume of it or its
 parked original lives, or onto a port something else took or outside the
 helper's range, is an `ERROR`. Whether a park may be resumed again once
 those have ended is fiberd's call, since fiberd owns parks.
@@ -170,11 +176,6 @@ Guests get no network egress: their endpoint is reached from the host, and
 without egress no fiber can reach another's port.
 
 ## Limits
-
-- Apps that bind `0.0.0.0` are reachable on the host's other interfaces
-  too, not only through their endpoint, as with a guest run by `hluk` on its
-  own. Keep the host's network policy closed to the port range until
-  hyperlight-unikraft can bind guest listeners to loopback.
 
 - `W`, what a fiber dirtied since the warm snapshot, is
   hyperlight-unikraft's count (`AppSandbox::dirty_bytes`) since its

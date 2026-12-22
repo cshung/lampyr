@@ -3,14 +3,14 @@
 
 //! The TCP ports this helper's guests listen on.
 //!
-//! A guest's listening socket is a host socket at the address the app asks
-//! for, and a resumed guest re-binds the port it had when it was parked. So
-//! a port belongs to one fiber at a time, it comes from a range the kernel
-//! never hands out itself (no guest's bind to port 0, and no outgoing
-//! connection, can land on it), and before a fiber is reported serving,
-//! every listener on its port must be this process's. With all three, the
-//! listener a fiber's endpoint reaches is that fiber's guest, or the fiber
-//! fails to start.
+//! A guest's listening socket is a host socket on 127.0.0.1 at a port the
+//! host picks (fiber.rs, `guest_listens`), whatever the app asks for; the
+//! port here is the one the guest may bind, and a resumed guest binds the
+//! port it had when it was parked. So a port belongs to one fiber at a
+//! time, it comes from a range the kernel never hands out itself, and
+//! before a fiber is reported serving, every listener on its redirected
+//! port must be this process's. With all three, the listener a fiber's
+//! endpoint reaches is that fiber's guest, or the fiber fails to start.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

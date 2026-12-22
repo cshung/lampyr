@@ -28,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use hyperlight_unikraft::hyperlight_host::hypervisor::InterruptHandle;
 use hyperlight_unikraft::{AppSandbox, Exec, ListenPorts, Mount, SandboxBuilder, Snapshot, Yield};
 use serde::{Deserialize, Serialize};
@@ -627,10 +627,13 @@ struct Live {
     sandbox: AppSandbox,
     /// The guest's port, held for as long as the guest lives.
     port: Claim,
-    /// The guest's listeners as restore found them, until the first bind
-    /// takes them: finding them is a large part of a birth under a burst,
-    /// and once is enough.
-    listeners: Option<Listeners>,
+    /// Where the host listens for the guest on its port: 127.0.0.1 and a
+    /// port the host picked (`guest_listens`).
+    guest: SocketAddr,
+    /// The record of the guest's listener at `guest` the endpoint was last
+    /// armed with, or restore took: finding them is a large part of a
+    /// birth under a burst, and once is enough.
+    listeners: Option<Arc<Listeners>>,
     /// Its open connections, whichever of its bridges took them.
     splices: Splices,
     /// What the fiber dirtied before its sandbox last began counting:
@@ -1021,8 +1024,7 @@ fn restore(
                     .as_ref()
                     .map(warm::WarmScratch::as_path)
                     .unwrap_or(&spec.scratch);
-                let sandbox = builder
-                    .listen_ports(ListenPorts::from_ports([claim.port]))
+                let sandbox = guest_listens(builder, claim.port)
                     .mount(Mount::ro(mount_source, INCARNATION_MOUNT))
                     .echo_output(true)
                     .output_limit(0)
@@ -1063,8 +1065,7 @@ fn restore(
                 SandboxBuilder::from_snapshot_dir(dir.join("snapshot")).context("load the park")?;
             let builder = spec.bindings.apply(builder, false, policy);
             let handed = shared.clone();
-            let sandbox = builder
-                .listen_ports(ListenPorts::from_ports([claim.port]))
+            let sandbox = guest_listens(builder, claim.port)
                 .mount(Mount::ro(&spec.scratch, INCARNATION_MOUNT))
                 .echo_output(true)
                 .output_limit(0)
@@ -1085,14 +1086,15 @@ fn restore(
     }
 
     // Serving means the app's listener takes a connection. The guest's
-    // listener is a host socket, so the handshake completes as soon as it
-    // listens.
-    let guest = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    // listener is a host socket, bound at the redirect address when the
+    // guest listens, so the handshake completes as soon as it does.
     loop {
         if killed(cmds, ctl, &spec.fence) {
             return Ok(None);
         }
-        let listening = TcpStream::connect_timeout(&guest, Duration::from_millis(5)).is_ok();
+        let listening = sandbox
+            .listen_addr(port)
+            .filter(|guest| TcpStream::connect_timeout(guest, Duration::from_millis(5)).is_ok());
         // fiberd has given up on a fiber past its deadline, so a late one
         // is an error, not a CLONED.
         if Instant::now() > until {
@@ -1101,20 +1103,24 @@ fn restore(
                 spec.deadline
             );
         }
-        if listening {
-            // No other fiber holds the port, and no guest's ephemeral bind
-            // can land in the range, so this process's listeners on it are
-            // this guest's. A listener of any other process could take the
-            // endpoint's connections, and is refused.
-            let Some(listeners) = Listeners::of(port)? else {
-                bail!("port {port} is served by another process, not this fiber's guest");
+        if let Some(guest) = listening {
+            // The guest does not run between steps, so the socket
+            // hyperlight-unikraft bound at `guest` for it is still its own:
+            // no other socket can bind that address while it listens. A
+            // listener of any other process could take the endpoint's
+            // connections, and is refused.
+            let Some(listeners) = Listeners::of(guest.port())? else {
+                bail!(
+                    "{guest}, the guest's port {port}, is served by another process, not this fiber's guest"
+                );
             };
             let recycle = recycle_guard.take();
             return Ok(Some((
                 Live {
                     sandbox,
                     port: claim,
-                    listeners: Some(listeners),
+                    guest,
+                    listeners: Some(Arc::new(listeners)),
                     splices: Splices::default(),
                     dirtied_before,
                     said: Said::default(),
@@ -1137,6 +1143,17 @@ fn restore(
             Yield::Blocked { .. } => {}
         }
     }
+}
+
+/// The guest may listen on `port` alone, and its listener's host socket is
+/// bound on the helper's loopback at a port the host picks, whatever
+/// address the guest binds: a guest that binds 0.0.0.0 is reachable only
+/// through its endpoint, never through the Pod's interfaces. A restore
+/// binds it again at a new port, which `AppSandbox::listen_addr` gives.
+fn guest_listens(builder: SandboxBuilder, port: u16) -> SandboxBuilder {
+    builder
+        .listen_ports(ListenPorts::from_ports([port]))
+        .redirect_listeners(Ipv4Addr::LOCALHOST)
 }
 
 fn claim_fresh_evicting(
@@ -1246,7 +1263,10 @@ fn serve(
                                 return ("exit:0".to_string(), None);
                             }
                             // A sync park keeps its fiber: it serves again,
-                            // before fiberd hears the park failed.
+                            // before fiberd hears the park failed. The
+                            // snapshot may have entered the guest, so its
+                            // listener is found again first.
+                            refresh(&mut live);
                             let rebound = bind(endpoint, &mut live);
                             if let Some(error) = error {
                                 ctl.say(error);
@@ -1282,7 +1302,9 @@ fn serve(
         // the guest can return the same Blocked, so the two cannot be told
         // apart, and an idle step is long enough for the read not to cost.
         let end = match stepped {
-            Ok(Yield::Blocked { .. }) => match live.report(ctl, fence) {
+            Ok(Yield::Blocked { .. }) => match follow(endpoint, &mut live, &mut bridge)
+                .and_then(|()| live.report(ctl, fence))
+            {
                 Ok(next) => {
                     wait = next;
                     continue;
@@ -1335,50 +1357,56 @@ fn parked(ctl: &Ctl, fence: &str, cmds: &Receiver<Msg>) -> String {
     }
 }
 
-/// The fiber's endpoint, spliced to its guest's port. Every connection is
-/// checked before and after it reaches the port: the guest's listening
-/// sockets must be the ones it had, or, if it has made new ones, every
-/// listener on the port must be this process's, and the record must not
-/// change across the connect. Otherwise the connection is dropped.
+/// The fiber's endpoint, spliced to its guest's listener. Every connection
+/// is checked before and after it reaches the listener: the guest's
+/// listening socket must be the one `live` records, or the connection is
+/// dropped. The tables are never read here: a record that has closed arms
+/// an endpoint that refuses every connection until `refresh` finds the
+/// guest's new listener and the endpoint is armed again (`follow`).
 fn bind(endpoint: &Path, live: &mut Live) -> Result<Bridge> {
-    let port = live.port.port;
-    let guest = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let check = guest_check(port, live.listeners.take())?;
+    let guest = live.guest;
+    ensure!(
+        guest.ip().is_loopback(),
+        "the guest's listener is on {guest}, not the helper's loopback"
+    );
+    let record = live.listeners.clone();
+    let check = move || record.as_ref().is_some_and(|l| l.still_open()).then_some(0);
     Bridge::bind(endpoint, guest, &live.splices, check).context("bind endpoint")
 }
 
-/// The bridge's check of the guest's listeners on `port`: the generation of
-/// the record of them, which is new each time they change, or None when
-/// they are not this process's alone. Checking an unchanged record costs
-/// two system calls per listener, or three where sockets are told apart
-/// by inode, and one more for each that takes the endpoint's connections
-/// (Listeners); a changed one reads the socket tables.
-///
-/// `taken` is the record restore made, which starts the check while every
-/// listener in it is still open: no other socket can have bound the port
-/// since on an address the endpoint's connections reach (the guarantee the
-/// check relies on between connections), so the record still holds. One
-/// on another address, such as 127.0.0.2, would fail a new reading of the
-/// tables but takes none of those connections. Otherwise they are read.
-fn guest_check(
-    port: u16,
-    taken: Option<Listeners>,
-) -> Result<impl Fn() -> Option<u64> + Send + Sync + 'static> {
-    let known = match taken.filter(Listeners::still_open) {
-        Some(known) => known,
-        None => Listeners::of(port)?
-            .context("the guest's listener is gone, or not this process's alone")?,
+/// Record the guest's listener when it has one other than the one `live`
+/// records: a guest that listens anew is bound at a new port of the host's
+/// choosing, or at the same one once the old has closed. True when the
+/// record changed. Only between steps, so the listener at the address
+/// hyperlight-unikraft gives is the guest's own, and only at that address:
+/// redirected ports are the kernel's ephemeral ones, picked for every
+/// sandbox of this process alike, so whatever listens on a port the
+/// guest's listener has left may be another fiber's guest, which the
+/// tables would show as this process's own. One that is not this
+/// process's alone leaves the record as it was.
+fn refresh(live: &mut Live) -> bool {
+    let Some(guest) = live.sandbox.listen_addr(live.port.port) else {
+        return false;
     };
-    let record = Mutex::new((known, 0u64));
-    Ok(move || {
-        let mut record = record.lock().unwrap_or_else(|e| e.into_inner());
-        if record.0.still_open() {
-            return Some(record.1);
-        }
-        let now = Listeners::of(port).ok().flatten()?;
-        *record = (now, record.1 + 1);
-        Some(record.1)
-    })
+    if guest == live.guest && live.listeners.as_ref().is_some_and(|l| l.still_open()) {
+        return false;
+    }
+    let Some(listeners) = Listeners::of(guest.port()).ok().flatten() else {
+        return false;
+    };
+    live.guest = guest;
+    live.listeners = Some(Arc::new(listeners));
+    true
+}
+
+/// Arm the endpoint again, between steps, when the guest has a new
+/// listener (`refresh`).
+fn follow(endpoint: &Path, live: &mut Live, bridge: &mut Option<Bridge>) -> Result<()> {
+    if bridge.is_some() && refresh(live) {
+        drop(bridge.take());
+        *bridge = Some(bind(endpoint, live)?);
+    }
+    Ok(())
 }
 
 /// Write the sandbox, its port and its W into `dir`, which fiberd made
@@ -1487,76 +1515,11 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::test_port;
     use crate::restores::Restores;
     use std::io::{ErrorKind, Read};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use tempfile::TempDir;
-
-    /// A new listener on the port is a new record, so a connection made
-    /// across the change is not approved.
-    #[test]
-    fn a_changed_listener_is_a_new_generation() {
-        // A port of the default range, as it is bound again once free.
-        let claim = test_port();
-        let port = claim.port;
-        let first = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-        let check = guest_check(port, None).unwrap();
-        let generation = check().unwrap();
-        assert_eq!(check(), Some(generation));
-        drop(first);
-        let second = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-        let changed = check().unwrap();
-        assert_ne!(changed, generation);
-        assert_eq!(check(), Some(changed));
-        drop(second);
-        assert_eq!(check(), None);
-    }
-
-    /// The record restore took starts the check while it is still open,
-    /// and one that went stale since is not trusted: the tables are read.
-    #[test]
-    fn the_check_starts_from_restore_s_record_only_while_it_is_open() {
-        // A port of the default range, as it is bound again once free.
-        let claim = test_port();
-        let port = claim.port;
-        let first = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-        // Nothing listens on `empty`, so only a check that started from
-        // the record, which is another port's, can approve it.
-        let empty_claim = test_port();
-        let empty = empty_claim.port;
-        let taken = Listeners::of(port).unwrap().unwrap();
-        assert!(
-            guest_check(empty, Some(taken)).unwrap()().is_some(),
-            "the check read the tables, not the record"
-        );
-
-        let stale = Listeners::of(port).unwrap().unwrap();
-        drop(first);
-        assert!(
-            guest_check(port, Some(stale)).is_err(),
-            "a stale record approved a port nothing listens on"
-        );
-
-        let stale = {
-            let gone = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            Listeners::of(gone.local_addr().unwrap().port())
-                .unwrap()
-                .unwrap()
-        };
-        let second = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-        let check = guest_check(port, Some(stale)).unwrap();
-        // A check that started from the stale record would find it closed
-        // and read the tables only now, as a second generation.
-        assert_eq!(
-            check(),
-            Some(0),
-            "the check started from the stale record, not the tables"
-        );
-        drop(second);
-        assert_eq!(check(), None);
-    }
 
     /// The first W is always said; after it, a changed one at most every
     /// W_EVERY, and an unchanged one not at all.
