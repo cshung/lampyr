@@ -396,6 +396,168 @@ fn clone_serve_park_resume_kill() {
     assert!(!log.contains(SEED), "the seed reached the log");
 }
 
+/// The TCP sockets `pid` listens on: each one's address, from the socket
+/// tables of its network namespace, kept when one of its descriptors is
+/// that socket.
+fn listening_sockets(pid: u32) -> Vec<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let owned: std::collections::BTreeSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter_map(|l| {
+            let l = l.to_string_lossy().into_owned();
+            Some(l.strip_prefix("socket:[")?.strip_suffix(']')?.to_string())
+        })
+        .collect();
+    let mut found = Vec::new();
+    for table in ["tcp", "tcp6"] {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // Listening (0A), and this process's.
+            if f[3] != "0A" || !owned.contains(f[9]) {
+                continue;
+            }
+            let (addr, port) = f[1].split_once(':').unwrap();
+            let port = u16::from_str_radix(port, 16).unwrap();
+            // Each 32-bit word of the address is in host (little-endian) order.
+            let words: Vec<u32> = (0..addr.len() / 8)
+                .map(|i| {
+                    u32::from_str_radix(&addr[i * 8..i * 8 + 8], 16)
+                        .unwrap()
+                        .swap_bytes()
+                })
+                .collect();
+            let ip = match words[..] {
+                [v4] => IpAddr::V4(Ipv4Addr::from(v4)),
+                [a, b, c, d] => {
+                    let bits = (u128::from(a) << 96)
+                        | (u128::from(b) << 64)
+                        | (u128::from(c) << 32)
+                        | u128::from(d);
+                    IpAddr::V6(Ipv6Addr::from(bits))
+                }
+                _ => panic!("{line}"),
+            };
+            found.push(SocketAddr::new(ip, port));
+        }
+    }
+    found
+}
+
+/// An address of this host other than loopback, as the Pod's would be: the
+/// one a datagram to a documentation address would leave from, found
+/// without sending one.
+fn host_address() -> std::net::IpAddr {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe
+        .connect("192.0.2.1:9")
+        .expect("this host has a route off loopback");
+    let ip = probe.local_addr().unwrap().ip();
+    assert!(!ip.is_loopback() && !ip.is_unspecified(), "{ip}");
+    ip
+}
+
+/// The fiber at `endpoint` serves, and its guest, which binds 0.0.0.0 as
+/// the docs/examples apps do, is reachable through the endpoint alone:
+/// every socket the helper listens on is on loopback, and none takes a
+/// connection to the host's own address.
+fn assert_served_on_loopback_only(helper: &Helper, endpoint: &Path, path: &str) {
+    assert_served(endpoint, path);
+    let listening = listening_sockets(helper.child.id());
+    assert!(!listening.is_empty(), "the guest listens nowhere");
+    let host = host_address();
+    for addr in listening {
+        let loopback = match addr.ip() {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        assert!(loopback, "the helper listens on {addr}, off loopback");
+        let direct = std::net::SocketAddr::new(host, addr.port());
+        assert!(
+            std::net::TcpStream::connect_timeout(&direct, Duration::from_secs(1)).is_err(),
+            "the guest's listener took a connection to {direct}"
+        );
+    }
+}
+
+/// hyperlight-dev/lampyr#154: a guest's listeners are bound on the helper's
+/// loopback, wherever the guest binds them, for a fresh sandbox, a resumed
+/// one and a warm slot restored in place, and the endpoint still reaches
+/// them.
+#[test]
+fn guest_listeners_are_on_the_helper_s_loopback_alone() {
+    let template = template();
+    let runs = tempfile::tempdir().unwrap();
+    let mut helper = Helper::start_with_env(
+        &template,
+        &["--warm-pool=1", "--metrics-listen=off"],
+        &[("LAMPYR_HELPER_WARM_IGNORE_CGROUP", "1")],
+    );
+    assert!(helper.line().starts_with("READY "));
+
+    // Fresh: the helper's first restore, its timing probe, which is never
+    // recycled into the warm pool.
+    let a = runs.path().join("a");
+    helper.send(&format!("CLONE g/8/1 {} 60000 - 1 {SEED}", a.display()));
+    assert_eq!(helper.reply(), "CLONED g/8/1");
+    assert_served_on_loopback_only(&helper, &a, "/fresh");
+
+    // Resumed from a park.
+    let park = runs.path().join("park");
+    std::fs::create_dir(&park).unwrap();
+    helper.send(&format!("PARK g/8/1 {} 0", park.display()));
+    assert!(helper.reply().starts_with("PARKED g/8/1 "));
+    assert_eq!(helper.reply(), "EXITED g/8/1 exit:0");
+    let b = runs.path().join("b");
+    helper.send(&format!(
+        "RESUME g/8/2 {} {} 60000 2 {SEED}",
+        park.display(),
+        b.display()
+    ));
+    assert_eq!(helper.reply(), "CLONED g/8/2");
+    assert_served_on_loopback_only(&helper, &b, "/resumed");
+    helper.send("KILL g/8/2");
+    assert_eq!(helper.reply(), "EXITED g/8/2 exit:137");
+
+    // A warm slot: a killed clone's sandbox, restored in place, then taken
+    // by the next clone, which keeps the slot's scratch directory.
+    let c = runs.path().join("c");
+    helper.send(&format!("CLONE g/8/3 {} 60000 - 1 {SEED}", c.display()));
+    assert_eq!(helper.reply(), "CLONED g/8/3");
+    helper.send("KILL g/8/3");
+    assert_eq!(helper.reply(), "EXITED g/8/3 exit:137");
+    let warm = helper._work.path().join("fibers/warm");
+    let deadline = std::time::Instant::now() + LINE_TIMEOUT;
+    while !helper.log().contains("ready") || !helper.log().contains("helper: warm slot") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no warm slot became ready; log:\n{}",
+            helper.log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let slots = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect()
+    };
+    let idle = slots(&warm);
+    assert_eq!(idle.len(), 1, "expected one warm slot");
+    let d = runs.path().join("d");
+    helper.send(&format!("CLONE g/8/4 {} 60000 - 2 {SEED}", d.display()));
+    assert_eq!(helper.reply(), "CLONED g/8/4");
+    assert_eq!(slots(&warm), idle, "the clone did not take the warm slot");
+    assert_served_on_loopback_only(&helper, &d, "/warm");
+    helper.send("KILL g/8/4");
+    assert_eq!(helper.reply(), "EXITED g/8/4 exit:137");
+}
+
 /// A fiber reads who it is, and its payload, from a mount it cannot write;
 /// and a resumed one reads its own incarnation, not its parked original's.
 #[test]
