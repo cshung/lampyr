@@ -173,6 +173,16 @@ func (t *Table) Replace(rules []RouteRule) {
 }
 
 func (t *Table) Lookup(id string) (RouteRule, bool) {
+	rule, ok := t.lookupReadOnly(id)
+	if !ok {
+		return RouteRule{}, false
+	}
+	return cloneRouteRule(rule), true
+}
+
+// Stage and Replace publish deep copies and never mutate them. Request
+// handlers may retain these rules across reloads but must not edit them.
+func (t *Table) lookupReadOnly(id string) (RouteRule, bool) {
 	t.mu.RLock()
 	rule, ok := t.rules[id]
 	if !ok {
@@ -181,10 +191,7 @@ func (t *Table) Lookup(id string) (RouteRule, bool) {
 		}
 	}
 	t.mu.RUnlock()
-	if !ok {
-		return RouteRule{}, false
-	}
-	return cloneRouteRule(rule), true
+	return rule, ok
 }
 
 // StableRouteID derives a deterministic, NUL-delimited content-addressed route

@@ -408,7 +408,7 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			return
 		}
 	} else {
-		rule, ok = h.Table.Lookup(routeID)
+		rule, ok = h.Table.lookupReadOnly(routeID)
 		if !ok {
 			http.Error(w, "Knative Route is not ready", http.StatusServiceUnavailable)
 			return
@@ -808,7 +808,7 @@ func (h *WebSocketHandler) lookupOrderedRule(orderedList string, request *http.R
 		if id == "" {
 			continue
 		}
-		cand, ok := h.Table.Lookup(id)
+		cand, ok := h.Table.lookupReadOnly(id)
 		if !ok {
 			continue
 		}

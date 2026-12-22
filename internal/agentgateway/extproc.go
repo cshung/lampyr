@@ -247,7 +247,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	if routeID == "" {
 		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Route selection\n", ""))
 	}
-	rule, ok := s.Table.Lookup(routeID)
+	rule, ok := s.Table.lookupReadOnly(routeID)
 	if !ok {
 		return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Route is not ready\n", ""))
 	}
