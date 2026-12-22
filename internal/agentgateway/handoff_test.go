@@ -66,7 +66,7 @@ func buildTestDNSQuery(t *testing.T, id uint16, qname string, qtype uint16) []by
 	return msg
 }
 
-func generateTestClientKeyPair(t *testing.T, priv *ecdsa.PrivateKey, cn string, serial int64) ([]byte, []byte, tls.Certificate) {
+func generateTestClientKeyPair(t testing.TB, priv *ecdsa.PrivateKey, cn string, serial int64) ([]byte, []byte, tls.Certificate) {
 	t.Helper()
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(serial),
@@ -93,7 +93,7 @@ func generateTestClientKeyPair(t *testing.T, priv *ecdsa.PrivateKey, cn string, 
 	return certPEM, keyPEM, pair
 }
 
-func newTestGrantServerIdentity(t *testing.T, seedByte byte, grantUID string) (handoff.Identity, string) {
+func newTestGrantServerIdentity(t testing.TB, seedByte byte, grantUID string) (handoff.Identity, string) {
 	t.Helper()
 	key := make([]byte, 32)
 	for i := range key {
@@ -633,11 +633,102 @@ func (r *handoffFakeResolver) Forget(string, string, string) {}
 func (r *handoffFakeResolver) Retain(map[string]bool)        {}
 func (r *handoffFakeResolver) Close() error                  { return nil }
 
-func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) {
+type benchmarkHandoffStream struct {
+	*blockingSendServerStream
+	finished bool
+}
+
+func (s *benchmarkHandoffStream) Send(resp *extprocv3.ProcessingResponse) error {
+	s.finished = resp.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetEndOfStream()
+	return nil
+}
+
+// Measure a warm handoff request through the last response chunk, without
+// including gRPC transport or guest execution.
+func BenchmarkReuseHandoffExtProc(b *testing.B) {
+	id, pin := newTestGrantServerIdentity(b, 42, "grant-handoff-1")
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		b.Fatal(err)
 	}
+	store, pair := testHandoffStore(b, priv)
+	defer store.Close()
+	fc := &handoffFakeFiberClient{
+		endpoint: "10.244.2.19:8485", serverPubCertPEM: string(id.CertPEM), serverPin: pin, callerCert: &pair,
+	}
+	router, err := fiberdintegration.NewRouter(&handoffFakeResolver{client: fc}, b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer router.Close()
+	router.CacheReuseEndpoints = true
+	store.AttachRouter(router)
+	router.SetRevisions(map[string]fiberdintegration.RevisionRoute{
+		"default/hello": {
+			Kind: "revision", Namespace: "default", Revision: "hello", UID: "rev-1", Routed: true,
+			Handoff: true, Timeout: "30s", ContainerConcurrency: new(int64),
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+		},
+	})
+	if err := store.EnsureRevisionUIDTrusted(b.Context(), "default/hello", "rev-1", fc.serverPubCertPEM); err != nil {
+		b.Fatal(err)
+	}
+	server := ExtProcServer{Router: router, Table: NewTable(), HandoffDNS: NewHandoffDNS(nil), HandoffTLS: store}
+	rule := RouteRule{
+		ID: "r", Hostnames: []string{"hello.default.localhost"}, PathPrefix: "/",
+		Append: map[string]string{"K-Original-Host": "hello.default.localhost"},
+		Splits: []WeightedSplit{{
+			Namespace: "default", Revision: "hello", Percent: 100, Reuse: true, Handoff: true,
+			AppendHeaders: map[string]string{"Knative-Serving-Revision": "hello"},
+		}},
+	}
+	server.Table.Replace([]RouteRule{rule})
+	_, gen := store.Config().RouteRootAndID(rule.Splits)
+	meta, err := structpb.NewStruct(map[string]any{"id": rule.ID, "tlsGen": gen})
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := &extprocv3.ProcessingRequest{
+		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": meta}},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+			EndOfStream: true, Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+				{Key: ":method", RawValue: []byte("GET")}, {Key: ":path", RawValue: []byte("/benchmark")},
+			}},
+		}},
+	}
+	resp := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extprocv3.HttpHeaders{},
+	}}
+	body := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseBody{
+		ResponseBody: &extprocv3.HttpBody{Body: make([]byte, 52), EndOfStream: true},
+	}}
+	run := func() {
+		stream := &benchmarkHandoffStream{blockingSendServerStream: &blockingSendServerStream{
+			ctx: b.Context(), reqs: make(chan *extprocv3.ProcessingRequest, 3),
+		}}
+		stream.reqs <- req
+		stream.reqs <- resp
+		stream.reqs <- body
+		close(stream.reqs)
+		if err := server.Process(stream); err != nil {
+			b.Fatal(err)
+		}
+		if !stream.finished {
+			b.Fatal("handoff response did not reach the last chunk")
+		}
+	}
+	run()
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+	if fc.clones != 1 || fc.attaches != b.N {
+		b.Fatalf("expected one clone and %d attaches, got %d clones and %d attaches", b.N, fc.clones, fc.attaches)
+	}
+}
+
+func testHandoffStore(t testing.TB, priv *ecdsa.PrivateKey) (*HandoffTLSStore, tls.Certificate) {
+	t.Helper()
 	certDir := t.TempDir()
 	cert1, key1, pair1 := generateTestClientKeyPair(t, priv, "fiber-router", 1)
 	srcCert := filepath.Join(certDir, "tls.crt")
@@ -652,6 +743,16 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	return tlsStore, pair1
+}
+
+func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsStore, pair1 := testHandoffStore(t, priv)
+	srcCert, srcKey := tlsStore.srcCert, tlsStore.srcKey
 	var reloads atomic.Int32
 	tlsStore.OnReload = func(context.Context) error {
 		reloads.Add(1)
