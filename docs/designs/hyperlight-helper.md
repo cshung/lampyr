@@ -69,13 +69,14 @@ Fiberd's API to fiber-router.
 
 The app's own port comes from the helper's range, 10000-19999 by default,
 outside the kernel's ephemeral ports and Fiberd's endpoint range. A port
-belongs to one Fiber at a time, and a Fiber serves only once every listener on
-its port is the helper's own; each connection checks those listeners are still
-the guest's. Guests get no network egress, so a Fiber cannot reach another's
-port. Apps that bind `0.0.0.0` are still reachable on the Pod's address until
-hyperlight-unikraft can bind guest listeners to loopback
-([hyperlight-unikraft#255](https://github.com/hyperlight-dev/hyperlight-unikraft/issues/255));
-the Pod's NetworkPolicy keeps that range closed meanwhile.
+belongs to one Fiber at a time. hyperlight-unikraft binds the app's
+listener at the Fiber's own loopback address, `127.1.<high>.<low>` of that
+port, at a port the host picks, whatever address the app binds, so an app
+that binds `0.0.0.0` is reachable only through its endpoint, never on the
+Pod's address. A Fiber serves only once its listener is there and every
+listener on that host port is the helper's own; each connection checks
+that listener is still the guest's. Guests get no network egress, so a
+Fiber cannot reach another's port.
 
 ## Who a Fiber is
 

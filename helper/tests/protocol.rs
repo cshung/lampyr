@@ -462,21 +462,24 @@ fn host_address() -> std::net::IpAddr {
 
 /// The fiber at `endpoint` serves, and its guest, which binds 0.0.0.0 as
 /// the docs/examples apps do, is reachable through the endpoint alone:
-/// every socket the helper listens on is on loopback, and none takes a
-/// connection to the host's own address.
+/// every socket the helper listens on is on a fiber's own loopback
+/// address, 127.1.x.y, and none takes a connection to the host's own
+/// address.
 fn assert_served_on_loopback_only(helper: &Helper, endpoint: &Path, path: &str) {
     assert_served(endpoint, path);
     let listening = listening_sockets(helper.child.id());
     assert!(!listening.is_empty(), "the guest listens nowhere");
     let host = host_address();
     for addr in listening {
-        let loopback = match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4.is_loopback(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-            }
+        let fiber_s_own = |v4: std::net::Ipv4Addr| matches!(v4.octets(), [127, 1, _, _]);
+        let own = match addr.ip() {
+            std::net::IpAddr::V4(v4) => fiber_s_own(v4),
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(fiber_s_own),
         };
-        assert!(loopback, "the helper listens on {addr}, off loopback");
+        assert!(
+            own,
+            "the helper listens on {addr}, not a fiber's own loopback address"
+        );
         let direct = std::net::SocketAddr::new(host, addr.port());
         assert!(
             std::net::TcpStream::connect_timeout(&direct, Duration::from_secs(1)).is_err(),
