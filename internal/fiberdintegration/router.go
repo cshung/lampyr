@@ -205,6 +205,9 @@ const (
 	LeaseUpstreamFailed
 	LeaseEvictIfIdle
 	LeaseDestroySlot
+	// LeaseInvalidateEndpoint forces the next acquisition to check with
+	// the Home without destroying the session or a shared recheck.
+	LeaseInvalidateEndpoint
 )
 
 type clonedFiber struct {
@@ -2227,6 +2230,8 @@ selectSlot:
 			seatProxying = false
 		}
 		switch outcome {
+		case LeaseInvalidateEndpoint:
+			selected.endpointVerified = false
 		case LeaseClientCanceled:
 			if slotCap == 1 {
 				selected.endpointVerified = false

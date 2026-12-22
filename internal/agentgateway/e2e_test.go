@@ -867,6 +867,10 @@ type e2eHandoffHome struct {
 	expectedDER   []byte
 	byRoutingKey  map[string]string // routingKey -> fiberID
 	sessions      map[string]string
+	parkedSession string
+	staleDials    atomic.Int32
+	failedReads   atomic.Int32
+	failedWrites  atomic.Int32
 	clones        int
 	attaches      int
 	running       int
@@ -905,6 +909,17 @@ func startE2EHandoffHome(t *testing.T, hostIP string, seedByte byte, grantUID st
 		MaxVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{srvCert},
 		ClientAuth:   tls.RequireAnyClientCert,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			h.mu.Lock()
+			_, known := h.byRoutingKey[strings.TrimSuffix(hello.ServerName, handoff.Suffix)]
+			h.mu.Unlock()
+			if !known {
+				h.staleDials.Add(1)
+				_ = hello.Conn.Close() // fiberd rejects an unknown SNI before TLS
+				return nil, errors.New("unknown handoff key")
+			}
+			return nil, nil
+		},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 || !bytes.Equal(rawCerts[0], h.expectedDER) {
 				h.rejectedConns.Add(1)
@@ -952,6 +967,22 @@ func startE2EHandoffHome(t *testing.T, hostIP string, seedByte byte, grantUID st
 				srv := &http.Server{
 					Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						n := connReqs.Add(1)
+						if r.Header.Get("X-Retry-Attempt") != "" {
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						switch r.URL.Path {
+						case "/reuse":
+							if n == 5 {
+								w.Header().Set("Connection", "close")
+							}
+						case "/abort-read":
+							h.failedReads.Add(1)
+							panic(http.ErrAbortHandler)
+						case "/abort-write":
+							h.failedWrites.Add(1)
+							panic(http.ErrAbortHandler)
+						}
 						if r.URL.Path == "/pkg.Handoff/Echo" {
 							w.Header().Set("Content-Type", "application/grpc")
 							w.Header().Set("Trailer", "Grpc-Status")
@@ -1048,13 +1079,18 @@ func (h *e2eHandoffHome) Clone(ctx context.Context, _, session string, _ time.Du
 	rkey := fmt.Sprintf("rk%s%016d", strings.ReplaceAll(h.grantUID, "-", ""), h.clones)
 	h.byRoutingKey[rkey] = fiberID
 	h.sessions[fiberID] = fiberID
+	kind := consumer.Create
 	if session != "" {
 		h.sessions[session] = fiberID
+		if session == h.parkedSession {
+			h.parkedSession = ""
+			kind = consumer.Resume
+		}
 	}
 	return consumer.Fiber{
 		ID:              fiberID,
 		Endpoint:        "tcp://" + h.endpoint,
-		Kind:            consumer.Create,
+		Kind:            kind,
 		RoutingKey:      rkey,
 		ServerKeySHA256: h.id.KeySHA256,
 		Fence:           consumer.Fence{GrantUID: h.grantUID, Epoch: 1, Seq: h.seq},
@@ -1198,13 +1234,14 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 			Routed:    true,
 		},
 		{
-			Kind:      "revision",
-			Namespace: "default",
-			Revision:  "reuse-handoff",
-			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
-			Handoff:   true,
-			Timeout:   "30s",
-			Routed:    true,
+			Kind:                 "revision",
+			Namespace:            "default",
+			Revision:             "reuse-handoff",
+			Execution:            project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+			ContainerConcurrency: new(int64),
+			Handoff:              true,
+			Timeout:              "30s",
+			Routed:               true,
 		},
 		{
 			Kind:      "revision",
@@ -1372,12 +1409,13 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	}
 
 	grpcSrv := grpc.NewServer()
-	extprocv3.RegisterExternalProcessorServer(grpcSrv, &ExtProcServer{
+	processor := &ExtProcServer{
 		Router:     router,
 		Table:      table,
 		HandoffDNS: dns,
 		HandoffTLS: tlsStore,
-	})
+	}
+	processor.Register(grpcSrv)
 	go func() { _ = grpcSrv.Serve(extProcLis) }()
 	t.Cleanup(grpcSrv.Stop)
 
@@ -1532,6 +1570,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/reuse", httpPort), nil)
 		req.Host = "reuse-ho.default.localhost"
+		req.Header.Set("X-Retry-Attempt", "1") // not a gateway retry
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("reuse HANDOFF GET #%d: %v", i, err)
@@ -1552,8 +1591,75 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	clonesDelta := home1.clones - clonesBeforeReuse
 	attachesDelta := home1.attaches - attachesBeforeReuse
 	home1.mu.Unlock()
-	if clonesDelta != 0 || attachesDelta != 5 {
-		t.Fatalf("warm reuse HANDOFF clonesDelta=%d attachesDelta=%d, want 0 and 5", clonesDelta, attachesDelta)
+	if clonesDelta != 0 || attachesDelta != 0 {
+		t.Fatalf("warm reuse HANDOFF clonesDelta=%d attachesDelta=%d, want 0 and 0", clonesDelta, attachesDelta)
+	}
+
+	// The last response closed the pooled connection. Simulate a park
+	// before Watch has reported the departure, forcing a stale SNI dial.
+	home1.mu.Lock()
+	for session, fiber := range home1.sessions {
+		if session != fiber {
+			home1.parkedSession = session
+			delete(home1.sessions, session)
+		}
+	}
+	clear(home1.byRoutingKey)
+	home1.mu.Unlock()
+	request := func(method, path, accept string, want int) http.Header {
+		t.Helper()
+		req, err := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", httpPort, path), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "reuse-ho.default.localhost"
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("%s %s: %d %s (%v), want %d", method, path, resp.StatusCode, body, err, want)
+		}
+		return resp.Header
+	}
+	headers := request("GET", "/recover", "", 200)
+	if got := headers.Get("X-Fiberd-Clone"); got != "RESUME" || home1.staleDials.Load() != 1 {
+		t.Fatalf("recovery kind=%q stale dials=%d, want RESUME after one stale dial", got, home1.staleDials.Load())
+	}
+	request("HEAD", "/warm", "", 200)
+	home1.mu.Lock()
+	attachesDelta = home1.attaches - attachesBeforeReuse
+	home1.mu.Unlock()
+	if attachesDelta != 0 || localProxyHits.Load() != localBeforeReuse {
+		t.Fatal("warm HEAD or recovery used an extra attach or the local proxy")
+	}
+	request("GET", "/events", "text/event-stream", 200)
+	request("POST", "/abort-write", "", 502)
+	home1.mu.Lock()
+	attachesDelta = home1.attaches - attachesBeforeReuse
+	home1.mu.Unlock()
+	if attachesDelta != 2 || home1.failedWrites.Load() != 1 {
+		t.Fatalf("SSE and POST: %d attaches, %d POST deliveries, want 2 and 1", attachesDelta, home1.failedWrites.Load())
+	}
+	request("GET", "/warm", "", 200)
+	request("GET", "/abort-read", "", 502)
+	if got := home1.failedReads.Load(); got != 2 {
+		t.Fatalf("GET delivered %d times, want the original and one retry", got)
+	}
+	home1.mu.Lock()
+	afterFailure := home1.attaches
+	home1.mu.Unlock()
+	request("GET", "/after-failure", "", 200)
+	home1.mu.Lock()
+	rechecks := home1.attaches - afterFailure
+	home1.mu.Unlock()
+	if rechecks != 1 {
+		t.Fatalf("after retry failed, got %d attaches, want one check of the original session", rechecks)
 	}
 
 	// 3. Cold + warm zero-loopback h2c HANDOFF to a SECOND Home Pod (`home2` with

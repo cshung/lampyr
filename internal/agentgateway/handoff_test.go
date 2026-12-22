@@ -33,6 +33,7 @@ import (
 	"github.com/Azure/fiberd/pkg/handoff"
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/project"
@@ -633,7 +634,7 @@ func (r *handoffFakeResolver) Forget(string, string, string) {}
 func (r *handoffFakeResolver) Retain(map[string]bool)        {}
 func (r *handoffFakeResolver) Close() error                  { return nil }
 
-func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) {
+func TestExtProcHandoffRegistersDNSAndVerifiesWithoutRetryPolicy(t *testing.T) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -808,9 +809,7 @@ func TestExtProcHandoffRegistersDNSReloadsTrustAndSkipsWarmAttach(t *testing.T) 
 		t.Fatalf("DNS resolved IP = %s, want 10.244.2.19", gotIP)
 	}
 
-	// Warm reuse request verifies fiber-1 via Clone(ATTACH) (so asynchronously
-	// parked reuse sessions resume cleanly) without spawning a second Fiber or
-	// triggering TLS reloads!
+	// Without retry metadata, verify even a cached endpoint before dialing.
 	target2 := sendOneRequest("")
 	if target2 != wantTarget {
 		t.Fatalf("second fiberTarget = %q, want %q", target2, wantTarget)
@@ -1354,6 +1353,134 @@ func TestHandoffPerRevisionPubCertIsolationAndConfirmedCertSequencing(t *testing
 		Roots:   revAPool,
 	}); err == nil {
 		t.Fatal("route-rev-a backendTLS.root trusted Grant B's certificate (cross-grant impersonation)")
+	}
+}
+
+func TestReadRetryRejectsRotatedIdentityAndKeepsSession(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, key, pair := generateTestClientKeyPair(t, priv, "fiber-router", 1)
+	dir := t.TempDir()
+	srcCert, srcKey := filepath.Join(dir, "client.crt"), filepath.Join(dir, "client.key")
+	writePair := func(cert, key []byte) {
+		t.Helper()
+		if err := os.WriteFile(srcCert, cert, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcKey, key, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePair(cert, key)
+	store, err := NewHandoffTLSStore(filepath.Join(dir, "tls"), srcCert, srcKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id, pin := newTestGrantServerIdentity(t, 55, "grant-handoff-1")
+	fc := &handoffFakeFiberClient{
+		endpoint: "10.244.4.12:8485", serverPubCertPEM: string(id.CertPEM), serverPin: pin, callerCert: &pair,
+	}
+	router, err := fiberdintegration.NewRouter(&handoffFakeResolver{client: fc}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	router.CacheReuseEndpoints = true
+	router.SetRevisions(map[string]fiberdintegration.RevisionRoute{
+		"default/demo": {
+			Namespace: "default", Revision: "demo", Kind: "revision", Handoff: true, Routed: true,
+			Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"}, Timeout: "30s",
+		},
+	})
+	acquire := func() *fiberdintegration.Lease {
+		t.Helper()
+		lease, failure := router.BeginAcquisition(t.Context(), "default", "demo", "GET", "/")
+		if failure != nil {
+			t.Fatal(failure)
+		}
+		return lease
+	}
+	acquire().Finish(200, fiberdintegration.LeaseOK)
+	lease := acquire()
+	if !lease.Cached() {
+		t.Fatal("expected a warm lease")
+	}
+	server := ExtProcServer{HandoffTLS: store, HandoffDNS: NewHandoffDNS(nil)}
+	entry, err := store.resolvePubCertEntry(fc.serverPubCertPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.reads.Store("read", pendingRead{
+		lease: lease, revision: "default/demo", deadline: lease.Deadline,
+		tls: matchedHandoffTLS{roots: map[string]bool{entry.hash: true}, leaf: pair.Certificate[0]},
+	})
+	cert, key, rotated := generateTestClientKeyPair(t, priv, "fiber-router", 2)
+	writePair(cert, key)
+	fc.mu.Lock()
+	clear(fc.sessions)
+	fc.callerCert = &rotated
+	fc.mu.Unlock()
+	check := func(attempt string, want int) {
+		t.Helper()
+		meta, _ := structpb.NewStruct(map[string]any{"lease": "read", "attempt": attempt})
+		resp, err := server.Check(t.Context(), &authv3.CheckRequest{
+			Attributes: &authv3.AttributeContext{MetadataContext: &corev3.Metadata{
+				FilterMetadata: map[string]*structpb.Struct{"lampyr": meta},
+			}},
+		})
+		if err != nil || int(resp.GetDeniedResponse().GetStatus().GetCode()) != want || resp.DynamicMetadata != nil {
+			t.Fatalf("attempt %s: got %v, %v, want denial %d without a target", attempt, resp, err, want)
+		}
+	}
+	check("2", 502)
+	check("1", 503)
+	check("1", 502)                                       // the first retry consumed the reference
+	lease.Finish(502, fiberdintegration.LeaseDestroySlot) // gateway closed ext_proc without a response
+	store.bgWG.Wait()
+	if !store.MatchesConfirmedClientLeaf(&rotated) {
+		t.Fatal("retry denial did not refresh the rotated caller certificate")
+	}
+	next := acquire()
+	if next.FiberID != "fiber-2" || next.CallerCert == nil || !bytes.Equal(next.CallerCert.Certificate[0], rotated.Certificate[0]) {
+		next.Finish(500, fiberdintegration.LeaseDestroySlot)
+		t.Fatalf("lost the reverified Fiber or its caller identity: %s", next.FiberID)
+	}
+	next.Finish(200, fiberdintegration.LeaseOK)
+
+	// An ambiguous disconnect on the same single-seat Fiber must not
+	// let a second request run alongside a possibly live handler.
+	single := acquire()
+	server.reads.Store("read", pendingRead{
+		lease: single, revision: "default/demo", deadline: single.Deadline,
+		tls: matchedHandoffTLS{roots: map[string]bool{entry.hash: true}, leaf: rotated.Certificate[0]},
+	})
+	check("1", 502)
+	single.Finish(502, fiberdintegration.LeaseDestroySlot)
+	replacement := acquire()
+	replacement.Finish(200, fiberdintegration.LeaseOK)
+	if replacement.FiberID == single.FiberID {
+		t.Fatal("ambiguous disconnect left a single-seat Fiber in service")
+	}
+
+	// Reverify can also finish the lease itself, before Check has a
+	// replacement target to compare against the old one.
+	router.AcquireTimeout = 10 * time.Millisecond
+	expired := acquire()
+	if !expired.Cached() {
+		t.Fatal("expected the replacement to be cached")
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, failure := expired.ReverifyAfterFailure(t.Context()); failure == nil {
+		t.Fatal("expected recheck past its acquisition deadline to fail")
+	}
+	router.AcquireTimeout = fiberdintegration.DefaultAcquireTimeout
+	afterTimeout := acquire()
+	defer afterTimeout.Finish(200, fiberdintegration.LeaseOK)
+	if afterTimeout.FiberID == expired.FiberID {
+		t.Fatal("failed recheck returned a possibly busy single-seat Fiber to service")
 	}
 }
 

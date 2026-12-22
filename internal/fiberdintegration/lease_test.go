@@ -296,6 +296,53 @@ func TestLeaseDeadlineMatchesEarlierClientDeadline(t *testing.T) {
 	}
 }
 
+func TestHandoffStreamEndsWhileSharedReverifyIsPending(t *testing.T) {
+	router, _, rev := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	rev.ContainerConcurrency = new(int64)
+	rev.Handoff = true
+	router.SetRevisions(map[string]RevisionRoute{rev.Namespace + "/" + rev.Revision: rev})
+	home := &blockingValidReverifyHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: &handoffFakeHome{endpoint: "127.0.0.1:8485"}},
+		},
+		entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	router.homes = testHomeResolver{client: home}
+	unblock := sync.OnceFunc(func() { close(home.release) })
+	defer unblock()
+	acquire := func() *Lease {
+		t.Helper()
+		l, fail := router.BeginAcquisition(t.Context(), rev.Namespace, rev.Revision, "GET", "/")
+		if fail != nil {
+			t.Fatal(fail)
+		}
+		return l
+	}
+	acquire().Finish(200, LeaseOK)
+	leader, follower := acquire(), acquire()
+	defer follower.Finish(200, LeaseOK)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		leader.Reverify(t.Context())
+	}()
+	select {
+	case <-home.entered:
+	case <-time.After(time.Second):
+		t.Fatal("recheck never reached the Home")
+	}
+	leader.Finish(502, LeaseInvalidateEndpoint)
+	<-done
+	if !router.hasLiveReuseFiber(rev.Namespace, rev.Revision, follower.FiberID) {
+		t.Fatal("closing ext_proc during recheck destroyed the shared slot")
+	}
+	unblock()
+	if checked, fail := follower.Reverify(t.Context()); fail != nil || checked.FiberID != follower.FiberID {
+		t.Fatalf("second reader lost its Fiber: %q, %v", checked.FiberID, fail)
+	}
+}
+
 func TestLeaseDestroyOutcomeWinsConcurrentFinishDuringReverify(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	router.CacheReuseEndpoints = true
@@ -2393,6 +2440,3 @@ func TestCloneInterceptorRejectsInvalidServerCertAndReleasesOnce(t *testing.T) {
 		t.Fatalf("Release calls after lease1 drained = %v, want [\"grant-1/1/200\"]", gotFinal)
 	})
 }
-
-
-

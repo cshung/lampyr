@@ -5,18 +5,19 @@ package agentgateway
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/Azure/fiberd/pkg/handoff"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	filterextprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
@@ -32,6 +33,8 @@ import (
 // or returning the Fiber slot when the HTTP response or stream ends.
 type ExtProcServer struct {
 	extprocv3.UnimplementedExternalProcessorServer
+	authv3.UnimplementedAuthorizationServer
+	reads      sync.Map // opaque request reference -> pendingRead, only while ext_proc holds the lease
 	Router     *fiberdintegration.Router
 	Table      *Table
 	HandoffDNS *HandoffDNS
@@ -214,6 +217,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	var method, path, origHost string
+	retryPolicy := extractRouteMetaString(first, "retryRead")
+	retryRead := retryPolicy == "1" && reqHeaders.GetEndOfStream()
 	inTrace := propagation.MapCarrier{}
 	if hm := reqHeaders.GetHeaders(); hm != nil {
 		for _, hv := range hm.Headers {
@@ -227,12 +232,19 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			case "k-original-host":
 				origHost = v
 			default:
+				if k == "upgrade" || k == "transfer-encoding" ||
+					(k == "content-length" && v != "0") ||
+					(k == "accept" && strings.Contains(strings.ToLower(v), "text/event-stream")) ||
+					(k == "content-type" && strings.HasPrefix(strings.ToLower(v), "application/grpc")) {
+					retryRead = false
+				}
 				if !strings.HasPrefix(k, ":") {
 					inTrace[k] = v
 				}
 			}
 		}
 	}
+	retryRead = retryRead && (method == http.MethodGet || method == http.MethodHead)
 	if method == "" {
 		method = http.MethodGet
 	}
@@ -264,12 +276,13 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		routeDeadline = time.Now().Add(rule.Timeout)
 	}
 
-	// ext_proc cannot invoke Lease.Reverify after returning RequestHeaders, so
-	// BeginUpgradeAcquisition synchronously verifies/resumes reuse sessions via
-	// Clone(ATTACH) while agentgateway keeps TLS 1.3 connections pooled per
-	// `<routing_key>.fiberd` SNI with zero local HTTP proxy hop.
+	retryRead = retryRead && split.Handoff && split.Reuse && matchedTLSGen != "" &&
+		s.HandoffTLS != nil && s.HandoffDNS != nil
 	acqCtx := fiberdintegration.WithRouteTimeout(traceCtx, rule.Timeout)
 	acquireOnce := func() (*fiberdintegration.Lease, *fiberdintegration.AcquireFailure) {
+		if retryRead {
+			return s.Router.BeginAcquisition(acqCtx, split.Namespace, split.Revision, method, path)
+		}
 		return s.Router.BeginUpgradeAcquisition(acqCtx, split.Namespace, split.Revision, method, path)
 	}
 	lease, failure := acquireOnce()
@@ -317,26 +330,15 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	fiberTarget := lease.EndpointHostPort
-	cloneKind := lease.CloneKind
-	cloneMS := lease.CloneMS
 	if lease.IsHandoff() {
-		routingKey := lease.RoutingKey
-		endpointHostPort := lease.EndpointHostPort
 		serverPubCertPEM := lease.ServerPubCertPEM
-		hostIP, portStr, splitErr := net.SplitHostPort(endpointHostPort)
-		if splitErr != nil || hostIP == "" || portStr == "" {
+		var err error
+		fiberTarget, err = s.handoffTarget(lease.RoutingKey, lease.EndpointHostPort, effectiveDeadline)
+		if err != nil {
 			recordedStatus = http.StatusBadGateway
 			outcome = fiberdintegration.LeaseDestroySlot
 			return stream.Send(immediateError(http.StatusBadGateway, "Fiberd returned an invalid handoff endpoint\n", ""))
 		}
-		if s.HandoffDNS != nil {
-			if dnsErr := s.HandoffDNS.Register(routingKey, hostIP, effectiveDeadline); dnsErr != nil {
-				recordedStatus = http.StatusBadGateway
-				outcome = fiberdintegration.LeaseDestroySlot
-				return stream.Send(immediateError(http.StatusBadGateway, "failed to register handoff DNS route\n", ""))
-			}
-		}
-		fiberTarget = routingKey + handoff.Suffix + ":" + portStr
 		if s.HandoffTLS != nil {
 			splitKey := split.Namespace + "/" + split.Revision
 			if !s.HandoffTLS.MatchesRevisionUID(splitKey, lease.RevisionUID) {
@@ -402,6 +404,16 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			"fiberTarget": structpb.NewStringValue(fiberTarget),
 		},
 	}
+	cachedRead := retryRead && lease.Cached()
+	if cachedRead {
+		ref := rand.Text()
+		s.reads.Store(ref, pendingRead{
+			lease: lease, revision: split.Namespace + "/" + split.Revision,
+			tls: matchedTLS, deadline: effectiveDeadline,
+		})
+		defer s.reads.Delete(ref)
+		dynMeta.Fields["lease"] = structpb.NewStringValue(ref)
+	}
 
 	var setReq []*corev3.HeaderValueOption
 	for _, k := range sortedHeaderKeys(rule.Append) {
@@ -447,6 +459,13 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		},
 		SetHeaders: setReq,
 	}
+	if retryPolicy != "" {
+		// Only agentgateway may set the attempt number, after ext_proc.
+		reqMutation.RemoveHeaders = append(reqMutation.RemoveHeaders, "x-retry-attempt")
+		reqMutation.SetHeaders = slices.DeleteFunc(setReq, func(h *corev3.HeaderValueOption) bool {
+			return h.Header.Key == "x-retry-attempt"
+		})
+	}
 
 	if err := sender.send(reqCtx, deadlineTimer.C, &extprocv3.ProcessingResponse{
 		DynamicMetadata: dynMeta,
@@ -475,12 +494,15 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		return err
 	}
 
-	cloneHeaders := []*corev3.HeaderValueOption{
-		headerOption("x-fiberd-clone-ms", strconv.FormatInt(cloneMS, 10)),
-		headerOption("x-fiberd-clone", cloneKind),
-	}
+	return s.awaitResponse(stream, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cachedRead, &recordedStatus, &outcome)
+}
 
-	return s.awaitResponse(stream, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cloneHeaders, &recordedStatus, &outcome)
+func cloneHeaders(lease *fiberdintegration.Lease) []*corev3.HeaderValueOption {
+	kind, ms := lease.CloneResult()
+	return []*corev3.HeaderValueOption{
+		headerOption("x-fiberd-clone-ms", strconv.FormatInt(ms, 10)),
+		headerOption("x-fiberd-clone", kind),
+	}
 }
 
 func (s *ExtProcServer) awaitResponse(
@@ -490,7 +512,7 @@ func (s *ExtProcServer) awaitResponse(
 	lease *fiberdintegration.Lease,
 	effectiveDeadline time.Time,
 	deadlineTimer *time.Timer,
-	cloneHeaders []*corev3.HeaderValueOption,
+	cachedRead bool,
 	recordedStatus *int,
 	outcome *fiberdintegration.LeaseOutcome,
 ) error {
@@ -512,7 +534,9 @@ func (s *ExtProcServer) awaitResponse(
 	}()
 
 	timeoutOutcome := fiberdintegration.LeaseDestroySlot
-	if lease.AllowConcurrent {
+	if cachedRead && lease.AllowConcurrent {
+		timeoutOutcome = fiberdintegration.LeaseInvalidateEndpoint
+	} else if lease.AllowConcurrent {
 		timeoutOutcome = fiberdintegration.LeaseUpstreamFailed
 	}
 
@@ -527,7 +551,7 @@ func (s *ExtProcServer) awaitResponse(
 				http.StatusGatewayTimeout,
 				"the Revision's timeout passed before its Fiber answered\n",
 				"",
-				cloneHeaders...,
+				cloneHeaders(lease)...,
 			))
 			shortTimer.Stop()
 			return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
@@ -551,6 +575,9 @@ func (s *ExtProcServer) awaitResponse(
 				} else if !lease.AllowConcurrent {
 					*recordedStatus = http.StatusBadGateway
 					*outcome = fiberdintegration.LeaseDestroySlot
+				} else if cachedRead {
+					*recordedStatus = http.StatusBadGateway
+					*outcome = fiberdintegration.LeaseInvalidateEndpoint
 				} else if errors.Is(res.err, io.EOF) && !lease.Cached() {
 					*recordedStatus = 499
 					*outcome = fiberdintegration.LeaseClientCanceled
@@ -580,7 +607,7 @@ func (s *ExtProcServer) awaitResponse(
 
 		*recordedStatus = status
 		respMutation := &extprocv3.HeaderMutation{
-			SetHeaders: cloneHeaders,
+			SetHeaders: cloneHeaders(lease),
 		}
 
 		if respHeaders.GetEndOfStream() {

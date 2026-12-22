@@ -98,7 +98,7 @@ func leaseCompletionSeverity(status int, outcome LeaseOutcome) int {
 	switch outcome {
 	case LeaseClientCanceled:
 		outcomeSeverity = 2
-	case LeaseUpstreamFailed:
+	case LeaseUpstreamFailed, LeaseInvalidateEndpoint:
 		outcomeSeverity = 3
 	case LeaseDestroySlot:
 		outcomeSeverity = 4
@@ -212,10 +212,31 @@ func (lease *Lease) Cached() bool {
 	return lease.wasCached && lease.reverified.EndpointHostPort == ""
 }
 
+// CloneResult reports the acquisition that supplied the final upstream target.
+func (lease *Lease) CloneResult() (string, int64) {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.reverified.EndpointHostPort != "" {
+		return lease.reverified.CloneKind, lease.reverified.CloneMS
+	}
+	return lease.CloneKind, lease.CloneMS
+}
+
 // Reverify synchronously verifies a cached reuse slot via Clone(ATTACH) and
 // returns an immutable ReverifiedLease snapshot without mutating exported Lease
 // fields.
 func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFailure) {
+	return lease.reverify(ctx, false)
+}
+
+// ReverifyAfterFailure differs from an idle pool miss: the guest may
+// already be running the request. Do not return a single-seat Fiber to
+// service if the check fails before establishing a new incarnation.
+func (lease *Lease) ReverifyAfterFailure(ctx context.Context) (ReverifiedLease, *AcquireFailure) {
+	return lease.reverify(ctx, true)
+}
+
+func (lease *Lease) reverify(ctx context.Context, afterFailure bool) (ReverifiedLease, *AcquireFailure) {
 	lease.mu.Lock()
 	if lease.finished {
 		lease.mu.Unlock()
@@ -272,7 +293,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 	if err != nil {
 		lease.recordAcquireFailure(err, totalAcquired)
 		outcome := LeaseOK
-		if !keepRunning {
+		if !keepRunning || (afterFailure && !lease.AllowConcurrent) {
 			outcome = LeaseDestroySlot
 		}
 		failStatus := http.StatusServiceUnavailable
@@ -621,7 +642,8 @@ func IsCachedPoolMiss(err error) bool {
 
 // BeginAcquisition acquires or reuses a Fiber for namespace/revisionName without
 // proxying HTTP bytes, returning a Lease whose EndpointHostPort a gateway
-// routes to. When CacheReuseEndpoints is enabled, callers MUST pair cached
+// routes to. HANDOFF reads may use a per-incarnation SNI pool with a
+// lease-bound recheck on retry. For DIRECT, callers MUST pair cached
 // Leases (Lease.Cached() == true) with FiberID-keyed idle-only pooling
 // (Router.HTTP1Transport / Router.H2CTransport + WithFiberPoolContext) and call
 // Lease.Reverify on every pool miss (IsCachedPoolMiss) before dialing a new TCP

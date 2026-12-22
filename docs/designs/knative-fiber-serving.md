@@ -101,6 +101,24 @@ memory and `agentgateway` has activated the corresponding `config.yaml`
 generation. Local `ly dev` continues to load route definitions from its
 workspace directory.
 
+### Warm HANDOFF reads
+
+For a bodyless GET or HEAD on a reuse Revision, `ext_proc` can return the
+cached `<routing-key>.fiberd` address without calling fiberd. If the
+connection fails before response headers arrive, agentgateway may try once
+more within the original deadline. Its backend `extAuthz` check asks the
+same router to reverify the held lease. A parked Fiber can resume with a
+new routing key. The retry must still match the original Revision and TLS
+configuration. With `containerConcurrency: 1`, the retry requires a new
+Fiber incarnation because the previous handler could still be running.
+
+A handler can receive the request twice if it ran but the connection closed
+before it replied. Use a write method for operations with side effects.
+Application status codes never trigger this retry. Requests with bodies,
+WebSocket upgrades, gRPC, and requests advertising `text/event-stream`
+keep their existing verification path. An interrupted response stream is
+not replayed.
+
 ## Revision backend feasibility gate
 
 The upstream Route reconciler routes each traffic target to a Kubernetes Service

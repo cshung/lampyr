@@ -22,7 +22,6 @@ import (
 	"syscall"
 	"time"
 
-	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/hyperlight-dev/lampyr/internal/agentgateway"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/sharedhome"
@@ -301,13 +300,14 @@ func main() {
 			grpc.InitialWindowSize(1<<20),
 			grpc.InitialConnWindowSize(1<<20),
 		)
-		extprocv3.RegisterExternalProcessorServer(grpcServer, &agentgateway.ExtProcServer{
+		processor := &agentgateway.ExtProcServer{
 			Router:     router,
 			Table:      table,
 			HandoffDNS: handoffDNS,
 			HandoffTLS: handoffTLS,
 			BaseCtx:    agwReqCtx,
-		})
+		}
+		processor.Register(grpcServer)
 		go func() {
 			if err := grpcServer.Serve(extLis); err != nil {
 				log.Printf("ext_proc server: %v", err)

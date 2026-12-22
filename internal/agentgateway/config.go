@@ -764,10 +764,31 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				"alpn":         []string{},
 			}
 		}
+		target := "extproc.fiberTarget"
+		if allFiberHandoff && hasReuse {
+			// Route ext_proc runs once, but backend extAuthz runs before the
+			// dynamic target is reevaluated on each attempt. Never retry a
+			// status returned by the application.
+			routePolicies["retry"] = map[string]any{
+				"attempts": 1, "codes": []int{}, "precondition": readRetryPrecondition,
+			}
+			if rule.Timeout > 0 {
+				routePolicies["timeout"] = map[string]string{"requestTimeout": rule.Timeout.String()}
+			}
+			// The gateway strips Transfer-Encoding before evaluating retry.
+			// Stream unknown-length bodies without retaining bytes for replay.
+			routePolicies["buffer"] = map[string]any{"request": map[string]any{
+				"maxBytes": 0, "failureMode": "failOpen",
+			}}
+			routeMetaContext["retryRead"] = readRetryPrecondition + ` ? "1" : "0"`
+			backendPolicies["extAuthz"] = readRetryPolicy(opts.ExtProcAddr, rule.Timeout)
+			backendPolicies["requestHeaderModifier"] = map[string]any{"remove": []string{"x-retry-attempt"}}
+			target = `default(extauthz.newTarget, extproc.fiberTarget)`
+		}
 		backendEntry := map[string]any{
 			"weight": 1,
 			"dynamic": map[string]any{
-				"target": "extproc.fiberTarget",
+				"target": target,
 			},
 			"policies": backendPolicies,
 		}
