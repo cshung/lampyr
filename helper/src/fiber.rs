@@ -20,7 +20,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -1024,7 +1024,7 @@ fn restore(
                     .as_ref()
                     .map(warm::WarmScratch::as_path)
                     .unwrap_or(&spec.scratch);
-                let sandbox = guest_listens(builder, claim.port)
+                let sandbox = guest_listens(builder, &claim)
                     .mount(Mount::ro(mount_source, INCARNATION_MOUNT))
                     .echo_output(true)
                     .output_limit(0)
@@ -1065,7 +1065,7 @@ fn restore(
                 SandboxBuilder::from_snapshot_dir(dir.join("snapshot")).context("load the park")?;
             let builder = spec.bindings.apply(builder, false, policy);
             let handed = shared.clone();
-            let sandbox = guest_listens(builder, claim.port)
+            let sandbox = guest_listens(builder, &claim)
                 .mount(Mount::ro(&spec.scratch, INCARNATION_MOUNT))
                 .echo_output(true)
                 .output_limit(0)
@@ -1104,15 +1104,12 @@ fn restore(
             );
         }
         if let Some(guest) = listening {
-            // The guest does not run between steps, so the socket
-            // hyperlight-unikraft bound at `guest` for it is still its own:
-            // no other socket can bind that address while it listens. A
-            // listener of any other process could take the endpoint's
-            // connections, and is refused.
-            let Some(listeners) = Listeners::of(guest.port())? else {
-                bail!(
-                    "{guest}, the guest's port {port}, is served by another process, not this fiber's guest"
-                );
+            // The guest does not run between steps, and its listeners are
+            // at the fiber's own address, so a listener of this process
+            // there is its guest's. A listener of any other process could
+            // take the endpoint's connections, and is refused.
+            let Some(listeners) = guest_listeners(guest, &claim)? else {
+                bail!("{guest}, the guest's port {port}, is not this fiber's guest's alone");
             };
             let recycle = recycle_guard.take();
             return Ok(Some((
@@ -1145,15 +1142,29 @@ fn restore(
     }
 }
 
-/// The guest may listen on `port` alone, and its listener's host socket is
-/// bound on the helper's loopback at a port the host picks, whatever
-/// address the guest binds: a guest that binds 0.0.0.0 is reachable only
-/// through its endpoint, never through the Pod's interfaces. A restore
-/// binds it again at a new port, which `AppSandbox::listen_addr` gives.
-fn guest_listens(builder: SandboxBuilder, port: u16) -> SandboxBuilder {
+/// The guest may listen on `claim`'s port alone, and its listener's host
+/// socket is bound at the fiber's own loopback address (`Claim::loopback`)
+/// at a port the host picks, whatever address the guest binds: a guest
+/// that binds 0.0.0.0 is reachable only through its endpoint, never
+/// through the Pod's interfaces. A restore binds it again at a new port,
+/// which `AppSandbox::listen_addr` gives.
+fn guest_listens(builder: SandboxBuilder, claim: &Claim) -> SandboxBuilder {
     builder
-        .listen_ports(ListenPorts::from_ports([port]))
-        .redirect_listeners(Ipv4Addr::LOCALHOST)
+        .listen_ports(ListenPorts::from_ports([claim.port]))
+        .redirect_listeners(claim.loopback())
+}
+
+/// The listeners at `guest`, where hyperlight-unikraft says the fiber's
+/// guest listens, if they are the guest's: at the fiber's own loopback
+/// address, this process's, and taking the endpoint's connections.
+/// hyperlight-unikraft can still name a listener the guest has shut down,
+/// whose port the kernel has freed; at the fiber's own address no other
+/// fiber's guest can take it, and another process's listener is refused.
+fn guest_listeners(guest: SocketAddr, claim: &Claim) -> Result<Option<Listeners>> {
+    match guest.ip() {
+        IpAddr::V4(ip) if ip == claim.loopback() => Listeners::at(ip, guest.port()),
+        _ => Ok(None),
+    }
 }
 
 fn claim_fresh_evicting(
@@ -1366,8 +1377,8 @@ fn parked(ctl: &Ctl, fence: &str, cmds: &Receiver<Msg>) -> String {
 fn bind(endpoint: &Path, live: &mut Live) -> Result<Bridge> {
     let guest = live.guest;
     ensure!(
-        guest.ip().is_loopback(),
-        "the guest's listener is on {guest}, not the helper's loopback"
+        guest.ip() == IpAddr::V4(live.port.loopback()),
+        "the guest's listener is on {guest}, not the fiber's own loopback address"
     );
     let record = live.listeners.clone();
     let check = move || record.as_ref().is_some_and(|l| l.still_open()).then_some(0);
@@ -1377,13 +1388,9 @@ fn bind(endpoint: &Path, live: &mut Live) -> Result<Bridge> {
 /// Record the guest's listener when it has one other than the one `live`
 /// records: a guest that listens anew is bound at a new port of the host's
 /// choosing, or at the same one once the old has closed. True when the
-/// record changed. Only between steps, so the listener at the address
-/// hyperlight-unikraft gives is the guest's own, and only at that address:
-/// redirected ports are the kernel's ephemeral ones, picked for every
-/// sandbox of this process alike, so whatever listens on a port the
-/// guest's listener has left may be another fiber's guest, which the
-/// tables would show as this process's own. One that is not this
-/// process's alone leaves the record as it was.
+/// record changed. Only between steps, and only at the fiber's own
+/// address (`guest_listeners`). One that is not the guest's alone leaves
+/// the record as it was.
 fn refresh(live: &mut Live) -> bool {
     let Some(guest) = live.sandbox.listen_addr(live.port.port) else {
         return false;
@@ -1391,7 +1398,7 @@ fn refresh(live: &mut Live) -> bool {
     if guest == live.guest && live.listeners.as_ref().is_some_and(|l| l.still_open()) {
         return false;
     }
-    let Some(listeners) = Listeners::of(guest.port()).ok().flatten() else {
+    let Some(listeners) = guest_listeners(guest, &live.port).ok().flatten() else {
         return false;
     };
     live.guest = guest;

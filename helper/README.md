@@ -123,39 +123,43 @@ still waiting for its slot takes it out of the queue, and it answers
 
 ## Ports
 
-A guest's listening socket is a host socket, bound on 127.0.0.1 at a port
-the host picks, whatever address and port the app asks for
-(hyperlight-unikraft's `SandboxBuilder::redirect_listeners`), so an app
-that binds `0.0.0.0` is reachable only through its endpoint, never through
-the host's other interfaces. The app sees the address and port it asked
-for. The guest's port, the one it may bind and is told in `PORT`, comes
-from `--port-range` (default `10000-19999`), which must lie
-outside the kernel's ephemeral ports, and belongs to one fiber at a time.
-Before a fiber is reported serving, every listener on its redirected host
-port must be this helper's own, and one of them must take connections to
-127.0.0.1, where the endpoint connects (on 127.0.0.1, or v4-mapped
-`::ffff:127.0.0.1`, as the kernel reports with the listener or, from the
-/proc tables, the
+A guest's listening socket is a host socket, bound on the fiber's own
+loopback address at a port the host picks, whatever address and port the
+app asks for (hyperlight-unikraft's `SandboxBuilder::redirect_listeners`),
+so an app that binds `0.0.0.0` is reachable only through its endpoint,
+never through the host's other interfaces. The app sees the address and
+port it asked for. The guest's port, the one it may bind and is told in
+`PORT`, comes from `--port-range` (default `10000-19999`), which must lie
+outside the kernel's ephemeral ports, and belongs to one fiber at a time;
+the fiber's loopback address is `127.1.<high>.<low>` of that port, so it
+is the fiber's own too. Linux routes all of `127.0.0.0/8` to `lo`.
+The host's ports are the kernel's ephemeral ones, picked for every fiber
+of the helper alike, and hyperlight-unikraft still names a listener the
+guest has shut down without closing, though the kernel has freed its
+port. At an address of the fiber's own, no other fiber's guest can take
+that port, so a listener of this helper's there is the fiber's guest's.
+Before a fiber is reported serving, its listener must be at that address,
+every listener on its host port must be this helper's own, and one of
+them must take connections to the fiber's address, where the endpoint
+connects (on it, or v4-mapped, as the kernel reports with the listener
+or, from the /proc tables, the
 socket is asked, and bound to no device or to `lo`),
-or the fiber fails to start. The guest does not run while this is
-checked, so the listener hyperlight-unikraft reports for it is its own.
+or the fiber fails to start.
 Every connection its endpoint
 takes then checks, before it reaches the port and after, that those are
-still the same sockets and still listening, and that the ones taking its
-connections are still bound to no device or to `lo` (Linux lets a
+still the same sockets and still listening, and still bound to no device
+or to `lo` (Linux lets a
 listening socket move to another device, though the guest cannot ask it
 to); while they are, Linux lets no other socket bind the port where the
 endpoint's connections would reach it.
-Another address on the port, such as 127.0.0.2 or `::1`, can still be
+Another address on the port, such as another fiber's or `::1`, can still be
 bound, but takes none of them. The exception is `SO_REUSEPORT`: if the
 guest sets it, a process running as the helper's own user that sets it too
 can bind the port and take every connection, which such a process could do
 to the helper directly anyway. If the guest replaces its listener, the
 endpoint refuses every connection until the helper, between the guest's
-steps, finds the new one and arms the endpoint with it: redirected ports
-are the kernel's ephemeral ones, picked for every fiber of the helper
-alike, so a listener found on the old port after the guest's has gone may
-be another fiber's guest's. A park resumed while an earlier resume of it or its
+steps, finds the new one at the fiber's address and arms the endpoint
+with it. A park resumed while an earlier resume of it or its
 parked original lives, or onto a port something else took or outside the
 helper's range, is an `ERROR`. Whether a park may be resumed again once
 those have ended is fiberd's call, since fiberd owns parks.
