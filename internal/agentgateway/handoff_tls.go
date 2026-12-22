@@ -657,13 +657,10 @@ func (s *HandoffTLSStore) ObserveClonedHandoffFiberWithUID(revKey, revUID, serve
 			return
 		}
 		_, isDeferred := s.deferredRotations[revKey]
-		confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
-		matchesDiskLeaf := callerCert != nil && len(callerCert.Certificate) > 0 && bytes.Equal(callerCert.Certificate[0], s.clientLeafDER)
-		hasFn := s.HasUnrotatedSlots
 		hasCaller := callerCert != nil && len(callerCert.Certificate) > 0
-		matchesConfirmed := (!isDeferred && !hasCaller) || (hasCaller && bytes.Equal(callerCert.Certificate[0], confirmedLeaf))
+		matchesConfirmed := (!isDeferred && !hasCaller) || (hasCaller && bytes.Equal(callerCert.Certificate[0], s.confirmedLeafDER))
 		if !matchesConfirmed {
-			if matchesDiskLeaf {
+			if hasCaller && bytes.Equal(callerCert.Certificate[0], s.clientLeafDER) {
 				if revKey != "" {
 					s.pendingLeafObs[revKey] = pendingLeafObservation{
 						revKey:           revKey,
@@ -679,8 +676,9 @@ func (s *HandoffTLSStore) ObserveClonedHandoffFiberWithUID(revKey, revUID, serve
 				s.TriggerSyncClientCertAsync()
 				return
 			}
+			deferRotation := revKey != "" && hasCaller && len(s.confirmedLeafDER) > 0
 			s.mu.Unlock()
-			if revKey != "" && hasCaller && len(confirmedLeaf) > 0 {
+			if deferRotation {
 				s.deferRevisionDirectTLSWithUID(revKey, revUID)
 			}
 			return
@@ -696,6 +694,8 @@ func (s *HandoffTLSStore) ObserveClonedHandoffFiberWithUID(revKey, revUID, serve
 		// concurrent NotifyRevisionSlotDrained on the last draining slot cannot
 		// miss `deferredPendingCert`.
 		s.deferredPendingCert[revKey] = serverPubCertPEM
+		confirmedLeaf := append([]byte(nil), s.confirmedLeafDER...)
+		hasFn := s.HasUnrotatedSlots
 		s.mu.Unlock()
 
 		stillUnrotated := hasFn != nil && len(confirmedLeaf) > 0 && hasFn(revKey, confirmedLeaf)
@@ -1217,7 +1217,6 @@ func (s *HandoffTLSStore) TriggerEnsureRevisionUIDTrustedAsync(revKey, revUID, s
 	if err != nil {
 		return
 	}
-	flightKey := revKey + "|" + revUID + "|" + entry.hash
 	s.mu.Lock()
 	if !s.matchesOrBindsUIDLocked(revKey, revUID) ||
 		s.isRevisionEntryConfirmedLocked(revKey, entry) ||
@@ -1225,6 +1224,7 @@ func (s *HandoffTLSStore) TriggerEnsureRevisionUIDTrustedAsync(revKey, revUID, s
 		s.mu.Unlock()
 		return
 	}
+	flightKey := revKey + "|" + revUID + "|" + entry.hash
 	if s.inflight[flightKey] {
 		s.rerunInflight[flightKey] = true
 		s.mu.Unlock()
