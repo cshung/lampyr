@@ -139,8 +139,11 @@ guest has shut down without closing, though the kernel has freed its
 port. At an address of the fiber's own, no other fiber's guest can take
 that port, so a listener of this helper's there is the fiber's guest's.
 Before a fiber is reported serving, its listener must be at that address,
-every listener on its host port must be this helper's own, and one of
-them must take connections to the fiber's address, where the endpoint
+no other process's listener on its host port may take connections to the
+fiber's address (one on it or on `0.0.0.0`, v4-mapped or not, or on `::`
+not known to be IPv6-only; the kernel picks the fiber's port from those
+free at its address, which another address may hold), and one of this
+helper's listeners there must take them, where the endpoint
 connects (on it, or v4-mapped, as the kernel reports with the listener
 or, from the /proc tables, the
 socket is asked, and bound to no device or to `lo`),
