@@ -321,12 +321,14 @@ fn cookies_readable() -> bool {
 }
 
 impl Listeners {
-    /// None when `port` has no listener, or one that is not this process's,
-    /// or when none of them takes the connections the endpoint makes to
-    /// `ip`. The kernel names each listener on the port, and this
-    /// process's descriptors name its own. A listener of another process
-    /// on any address of the port could take the endpoint's connections,
-    /// so one is enough to refuse. And if this process's listeners are all
+    /// None when `port` has no listener, or one of another process's that
+    /// may take the endpoint's connections to `ip`, or when none of them
+    /// takes those connections. The kernel names each listener on the
+    /// port, and this process's descriptors name its own. A listener of
+    /// another process that may take the endpoint's connections
+    /// (`may_take`) is enough to refuse; one on another address is not, as
+    /// the kernel picks `ip`'s port from those free at `ip`, which another
+    /// address may hold. And if this process's listeners are all
     /// on other addresses (another fiber's, say), `ip` on the port is free
     /// for any process to bind, so they are not enough to approve. Only
     /// the ones that take the endpoint's connections are held: another
@@ -382,7 +384,13 @@ impl Listeners {
                 .into_iter()
                 .find_map(|(id, protocols)| Some((*mine.get(&id)?, protocols)))
             else {
-                return Ok(None);
+                // Another process's, or this process's closed since: one
+                // on an address the endpoint's connections cannot reach is
+                // nothing to the endpoint.
+                if may_take(l.addr, l.v6only, ip) {
+                    return Ok(None);
+                }
+                continue;
             };
             // Each socket is one listener (a dual-stack one is named once,
             // in the IPv6 dump). Two named by one inode are a number come
@@ -686,10 +694,7 @@ fn takes_loopback(fd: RawFd, addr: IpAddr, v6only: Option<bool>) -> bool {
 /// Linux refuses to bind one with IPV6_V6ONLY set, or to set it once
 /// bound.
 fn takes(fd: RawFd, addr: IpAddr, v6only: Option<bool>, ip: Ipv4Addr) -> bool {
-    let v4_takes = |v4: Ipv4Addr| v4 == ip || v4.is_unspecified();
     match addr {
-        IpAddr::V4(v4) => v4_takes(v4),
-        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(v4_takes) => true,
         IpAddr::V6(v6) if v6.is_unspecified() => match v6only {
             Some(only) => !only,
             None => {
@@ -701,8 +706,28 @@ fn takes(fd: RawFd, addr: IpAddr, v6only: Option<bool>, ip: Ipv4Addr) -> bool {
                 rustix::net::sockopt::ipv6_v6only(fd).is_ok_and(|only| !only)
             }
         },
-        IpAddr::V6(_) => false,
+        addr => reaches(addr, ip),
     }
+}
+
+/// Whether a listener of another process on `addr` may take connections
+/// to `ip`: as `takes`, but one on `::` whose IPV6_V6ONLY is not known
+/// cannot be asked, so it may.
+fn may_take(addr: IpAddr, v6only: Option<bool>, ip: Ipv4Addr) -> bool {
+    match addr {
+        IpAddr::V6(v6) if v6.is_unspecified() => v6only != Some(true),
+        addr => reaches(addr, ip),
+    }
+}
+
+/// Whether connections to `ip` reach a listener on `addr`, other than
+/// `::`: `ip` or 0.0.0.0, v4-mapped or not.
+fn reaches(addr: IpAddr, ip: Ipv4Addr) -> bool {
+    let v4 = match addr {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    v4.is_some_and(|v4| v4 == ip || v4.is_unspecified())
 }
 
 /// Whether a listener of this process bound to `device` takes connections
@@ -1084,6 +1109,51 @@ mod tests {
             "another fiber's listener passed for this fiber's guest's"
         );
         assert!(Listeners::at(theirs, port).unwrap().is_some());
+    }
+
+    /// The kernel picks the port of a fiber's own address from those free
+    /// there, which another process may hold on another address. Its
+    /// listener there cannot take the endpoint's connections, so it does
+    /// not refuse the guest's; one that may take them does.
+    #[test]
+    fn another_process_s_listener_refuses_only_where_it_may_take_the_connections() {
+        let ours = Ipv4Addr::new(127, 1, 0, 7);
+        let own = TcpListener::bind((ours, 0)).unwrap();
+        let port = own.local_addr().unwrap().port();
+        // No descriptor of this process has its cookie or inode.
+        let theirs = |addr: IpAddr, v6only: Option<bool>| Found {
+            cookie: Some(u64::MAX),
+            inode: u64::MAX,
+            addr,
+            device: Some(0),
+            v6only,
+        };
+        let with = |other: Found| Listeners::named(ours, port, &[reported(&own), other]).unwrap();
+        let v4 = |ip: Ipv4Addr| (IpAddr::V4(ip), None);
+        let mapped = |ip: Ipv4Addr| (IpAddr::V6(ip.to_ipv6_mapped()), Some(false));
+        let any6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        for (addr, v6only) in [
+            v4(Ipv4Addr::LOCALHOST),
+            v4(Ipv4Addr::new(127, 1, 0, 8)),
+            mapped(Ipv4Addr::LOCALHOST),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), Some(false)),
+            (any6, Some(true)),
+        ] {
+            assert!(with(theirs(addr, v6only)).is_some(), "{addr} refused");
+        }
+        for (addr, v6only) in [
+            v4(ours),
+            v4(Ipv4Addr::UNSPECIFIED),
+            mapped(ours),
+            mapped(Ipv4Addr::UNSPECIFIED),
+            (any6, Some(false)),
+            (any6, None),
+        ] {
+            assert!(
+                with(theirs(addr, v6only)).is_none(),
+                "{addr} ({v6only:?}) approved"
+            );
+        }
     }
 
     #[test]
