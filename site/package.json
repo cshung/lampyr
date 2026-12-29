@@ -32,5 +32,10 @@
   },
   "allowScripts": {
     "esbuild": true
+  },
+  "overrides": {
+    "svgo": {
+      "css-select": "^7.0.0"
+    }
   }
 }
