@@ -186,14 +186,46 @@ def host_headers(headers=None):
     return {**({"Host": "service.default.localhost"} if VM else {}), **(headers or {})}
 
 
-def call(port, path, method="GET", body=None, headers=None):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
-        connection.request(method, path, body=body, headers=host_headers(headers))
-        response = connection.getresponse()
-        return response.status, {key.lower(): value for key, value in response.getheaders()}, response.read()
-    finally:
-        connection.close()
+NO_FIBER = b"no Fiber is available for this Revision\n"
+
+
+def no_fiber(method, status, headers, body):
+    """Whether ly dev refused the request before any handler saw it.
+
+    ly dev boots a fresh VM for each request within the router's acquire
+    deadline, which a slow host can miss. A HEAD answer carries no body, so
+    its declared length stands for it.
+    """
+    if not VM or status != 503:
+        return False
+    if method == "HEAD":
+        return headers.get("content-length") == str(len(NO_FIBER))
+    return body == NO_FIBER
+
+
+def call(port, path, method="GET", body=None, headers=None, attempts=3):
+    for attempt in range(attempts):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request(method, path, body=body, headers=host_headers(headers))
+            response = connection.getresponse()
+            result = (response.status, {key.lower(): value for key, value in response.getheaders()},
+                      response.read())
+        finally:
+            connection.close()
+        # No handler ran, so the request is sent again; a refusal every time
+        # stands, and fails the contract that asserted on it.
+        if not no_fiber(method, *result):
+            return result
+        # Logged so CI shows whether a slow host needed the retry and whether
+        # it rescued the request.
+        if attempt == attempts - 1:
+            print(f"ly dev had no Fiber for {method} {path}; giving up after {attempts} attempts",
+                  file=sys.stderr, flush=True)
+            return result
+        print(f"ly dev had no Fiber for {method} {path}; retrying ({attempt + 2}/{attempts})",
+              file=sys.stderr, flush=True)
+        time.sleep(0.5)
 
 
 def oversized_status(port, path, size):
